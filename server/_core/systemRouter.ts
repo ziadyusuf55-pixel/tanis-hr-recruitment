@@ -3,6 +3,11 @@ import { notifyOwner } from "./notification";
 import { adminProcedure, publicProcedure, router } from "./trpc";
 
 export const systemRouter = router({
+  /** Batch 6 item 14: audit-log write failures since the server started (owner/admin). */
+  auditHealth: adminProcedure.query(async () => {
+    const { auditHealth } = await import("../audit");
+    return auditHealth();
+  }),
   health: publicProcedure
     .input(
       z.object({

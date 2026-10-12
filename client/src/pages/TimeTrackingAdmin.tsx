@@ -61,6 +61,8 @@ type HoursSummaryRow = {
   role: string | null;
   startDate: string | null;
   ptoHrs: number;
+  /** Approved UNPAID leave — not PTO; still part of unplanned hours. */
+  unpaidLeaveHrs?: number;
   unplannedHrs: number;
   lateEarly: number;
   status: string;
@@ -787,12 +789,12 @@ export default function TimeTrackingAdmin() {
               onClick={() => {
                 const rows = hoursSummary as HoursSummaryRow[];
                 const esc = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
-                const header = ["Employee", "Quantum Client", "Role", "Start Date", "Scheduled (H:MM)", "Shift (H:MM)", "Worked (H:MM)", "PTO (H:MM)", "Unplanned (H:MM)", "Sched. Hrs (decimal)", "Shift Hrs (decimal)", "Worked Hrs (decimal)", "PTO Hrs (decimal)", "Unplanned Hrs (decimal)", "Late / Early", "Status"];
+                const header = ["Employee", "Quantum Client", "Role", "Start Date", "Scheduled (H:MM)", "Shift (H:MM)", "Worked (H:MM)", "PTO (H:MM)", "Unpaid leave (H:MM)", "Unplanned (H:MM)", "Sched. Hrs (decimal)", "Shift Hrs (decimal)", "Worked Hrs (decimal)", "PTO Hrs (decimal)", "Unpaid leave Hrs (decimal)", "Unplanned Hrs (decimal)", "Late / Early", "Status"];
                 const sorted = [...rows].sort((a, b) => (a.role ?? "zzz").localeCompare(b.role ?? "zzz") || a.name.localeCompare(b.name));
                 const csvRows = [header.join(","), ...sorted.map(r => [
                   esc(r.name), esc(r.clientName ?? ""), esc(r.role ?? ""), esc(fmtUS(r.startDate)),
-                  hhmm(r.scheduledHrs), hhmm(r.shiftHrs), hhmm(r.workedHrs), hhmm(r.ptoHrs), hhmm(r.unplannedHrs),
-                  r.scheduledHrs, r.shiftHrs, r.workedHrs, r.ptoHrs, r.unplannedHrs, r.lateEarly, esc(r.status),
+                  hhmm(r.scheduledHrs), hhmm(r.shiftHrs), hhmm(r.workedHrs), hhmm(r.ptoHrs), hhmm(r.unpaidLeaveHrs ?? 0), hhmm(r.unplannedHrs),
+                  r.scheduledHrs, r.shiftHrs, r.workedHrs, r.ptoHrs, r.unpaidLeaveHrs ?? 0, r.unplannedHrs, r.lateEarly, esc(r.status),
                 ].join(","))];
                 const blob = new Blob(["﻿" + csvRows.join("\n")], { type: "text/csv;charset=utf-8" });
                 const url = URL.createObjectURL(blob);
@@ -855,7 +857,8 @@ export default function TimeTrackingAdmin() {
                     <ColHead className="text-right" title="Scheduled" hint="shift length × work days" />
                     <ColHead className="text-right" title="Shift" hint="clocked in → out" />
                     <ColHead className="text-right" title="Worked" hint="shift − all AUX" />
-                    <ColHead className="text-right" title="PTO" hint="approved leave" />
+                    <ColHead className="text-right" title="PTO" hint="approved paid leave" />
+                    <ColHead className="text-right" title="Unpaid leave" hint="approved, not PTO" />
                     <ColHead className="text-right" title="Unplanned" hint="sched − worked − PTO" />
                     <TableHead className="text-right">Late/Early</TableHead>
                     <TableHead>Status</TableHead>
@@ -863,9 +866,9 @@ export default function TimeTrackingAdmin() {
                 </TableHeader>
                 <TableBody>
                   {hoursLoading ? (
-                    <TableRow><TableCell colSpan={11} className="text-center text-muted-foreground py-8">Loading…</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={12} className="text-center text-muted-foreground py-8">Loading…</TableCell></TableRow>
                   ) : (hoursSummary as HoursSummaryRow[]).length === 0 ? (
-                    <TableRow><TableCell colSpan={11} className="text-center text-muted-foreground py-8">No data for {hoursMonth}.</TableCell></TableRow>
+                    <TableRow><TableCell colSpan={12} className="text-center text-muted-foreground py-8">No data for {hoursMonth}.</TableCell></TableRow>
                   ) : (() => {
                     const rows = [...(hoursSummary as HoursSummaryRow[])].sort((a, b) => (a.role ?? "zzz").localeCompare(b.role ?? "zzz") || a.name.localeCompare(b.name));
                     const groups: Array<[string, HoursSummaryRow[]]> = hoursGroupByRole
@@ -903,6 +906,9 @@ export default function TimeTrackingAdmin() {
                             {row.ptoHrs > 0 ? <span className="text-blue-600">{hhmm(row.ptoHrs)}</span> : <span className="text-muted-foreground">0:00</span>}
                           </TableCell>
                           <TableCell className="text-right font-mono text-sm">
+                            {(row.unpaidLeaveHrs ?? 0) > 0 ? <span className="text-amber-700">{hhmm(row.unpaidLeaveHrs)}</span> : <span className="text-muted-foreground">0:00</span>}
+                          </TableCell>
+                          <TableCell className="text-right font-mono text-sm">
                             {row.unplannedHrs > 0 ? <span className="text-red-600 font-semibold">{hhmm(row.unplannedHrs)}</span> : <span className="text-muted-foreground">0:00</span>}
                           </TableCell>
                           <TableCell className="text-right font-mono text-sm">
@@ -933,7 +939,7 @@ export default function TimeTrackingAdmin() {
                               <span className="text-xs font-mono font-semibold">{hhmm(groupWorked)}</span>
                               {groupUtil != null && <span className={`ml-1 text-xs ${groupUtil >= 90 ? "text-emerald-600" : groupUtil >= 75 ? "text-amber-500" : "text-red-500"}`}>({groupUtil}%)</span>}
                             </TableCell>
-                            <TableCell colSpan={4} />
+                            <TableCell colSpan={5} />
                           </TableRow>,
                         ] : []),
                         ...list.map(renderRow),
@@ -943,7 +949,7 @@ export default function TimeTrackingAdmin() {
                 </TableBody>
               </Table>
               <p className="text-[11px] text-muted-foreground mt-3">
-                All times are H:MM. Scheduled = daily shift length × scheduled work days. Shift = total clocked time (clock-in → clock-out). Worked = Shift minus all AUX (break, lunch, bathroom, …); the % under it is Worked ÷ Scheduled. PTO = approved leave days × daily shift length. Unplanned = Scheduled − Worked − PTO. Late / Early = attendance exceptions in the month.
+                All times are H:MM. Scheduled = daily shift length × scheduled work days. Shift = total clocked time (clock-in → clock-out). Worked = Shift minus all AUX (break, lunch, bathroom, …); the % under it is Worked ÷ Scheduled. PTO = approved PAID leave (casual/annual) days × daily shift length. Unpaid leave is shown separately and is not PTO. Unplanned = Scheduled − Worked − PTO (so it includes unpaid leave). Late / Early = attendance exceptions in the month.
               </p>
             </CardContent>
           </Card>

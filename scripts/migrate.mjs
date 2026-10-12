@@ -68,6 +68,17 @@ try {
   } else throw e;
 }
 
+// Applied migrations are never re-run. When one had to be corrected for FRESH databases, the edit is
+// listed here (old → new sha256) with the forward migration that repairs databases that already ran it.
+const REVIEWED_EDITS = {
+  "0017_audit_fixes.sql": {
+    from: "292972b25c8dd110006378361a0658cac2ed9dfb47c1e7a8b9483a4b43e54bcf",
+    to: "324d8af981d44e83348b271976bddc44f8e3535ea5997e7103bbfd7902c71614",
+    note: "step 11 no longer promotes viewer → bd",
+    forwardFix: "0026_undo_viewer_bd_promotion.sql",
+  },
+};
+
 let ran = 0, skipped = 0, baselined = 0;
 for (const f of files) {
   const num = f.slice(0, 4);
@@ -77,7 +88,14 @@ for (const f of files) {
   if (ONLY && num !== ONLY) { skipped++; continue; }
 
   if (applied.has(f)) {
-    if (applied.get(f) !== hash) console.warn(`⚠  ${f} was edited after it was applied (hash differs). Leaving it alone.`);
+    if (applied.get(f) !== hash) {
+      const reviewed = REVIEWED_EDITS[f];
+      if (reviewed && reviewed.from === applied.get(f) && reviewed.to === hash) {
+        console.log(`ℹ  ${f}: reviewed post-apply edit (${reviewed.note}). Forward fix: ${reviewed.forwardFix}. Not re-run.`);
+      } else {
+        console.warn(`⚠  ${f} was edited after it was applied (hash differs). Leaving it alone.`);
+      }
+    }
     skipped++; continue;
   }
 

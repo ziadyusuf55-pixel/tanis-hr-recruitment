@@ -250,6 +250,12 @@ export default function AgentPortal() {
     }
   }, [isSuccess, isFetching, agent, navigate]);
 
+  // Batch 6 item 8: a forced password change is enforced by the server; send the agent to the change screen
+  // instead of showing a portal whose every request would be refused.
+  useEffect(() => {
+    if (agent && (agent as { mustChangePassword?: boolean }).mustChangePassword) navigate("/agent/change-password");
+  }, [agent, navigate]);
+
     // Auto-mark orientation shown on first visit (no popup)
   const { data: orientationData } = trpc.orientation.getStatus.useQuery(
     undefined,

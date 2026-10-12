@@ -890,16 +890,26 @@ export async function getAgentCredentialByTraineeCode(traineeCode: string) {
 export async function upsertAgentCredential(candidateId: number, traineeCode: string, passwordHash: string, mustChangePassword = true) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  const { agentCredentials } = await import("../drizzle/schema");
-  // Try insert first, update if exists
-  const existing = await getAgentCredentialByCandidateId(candidateId);
-  if (existing) {
-    await db.update(agentCredentials)
-      .set({ traineeCode, passwordHash, mustChangePassword })
-      .where(eq(agentCredentials.candidateId, candidateId));
-  } else {
-    await db.insert(agentCredentials).values({ candidateId, traineeCode, passwordHash, mustChangePassword });
-  }
+  const { agentCredentials, workforceAgents } = await import("../drizzle/schema");
+  // Batch 6 item 8: sessions now require token candidateId == credential == workforce candidateId.
+  // The workforce row is authoritative, so an HR reset REPAIRS a mismatched credential instead of
+  // leaving the agent locked out.
+  const [wf] = await db.select({ candidateId: workforceAgents.candidateId }).from(workforceAgents).where(eq(workforceAgents.traineeCode, traineeCode)).limit(1);
+  const cid = wf?.candidateId ?? candidateId;
+  await db.transaction(async (tx) => {
+    const [byCode] = await tx.select().from(agentCredentials).where(eq(agentCredentials.traineeCode, traineeCode)).for("update").limit(1);
+    const [byCid] = await tx.select().from(agentCredentials).where(eq(agentCredentials.candidateId, cid)).for("update").limit(1);
+    if (byCode) {
+      if (byCode.candidateId !== cid && byCid && byCid.id !== byCode.id) {
+        throw Object.assign(new Error(`Candidate ${cid} already has portal credentials under ${byCid.traineeCode}. Fix that agent's record first.`), { code: "CONFLICT" });
+      }
+      await tx.update(agentCredentials).set({ candidateId: cid, passwordHash, mustChangePassword }).where(eq(agentCredentials.id, byCode.id));
+    } else if (byCid) {
+      await tx.update(agentCredentials).set({ traineeCode, passwordHash, mustChangePassword }).where(eq(agentCredentials.id, byCid.id));
+    } else {
+      await tx.insert(agentCredentials).values({ candidateId: cid, traineeCode, passwordHash, mustChangePassword });
+    }
+  });
 }
 /** Kill every live portal session for an agent (used after an HR password reset / regeneration). */
 export async function revokeAgentSessions(traineeCode: string) {
@@ -1186,12 +1196,13 @@ export async function countUnreadAgentRequests(openId?: string) {
   if (!db) return 0;
   if (openId) {
     // Per-user: count requests where this user's openId is NOT in readByUsers
-    const rows = await db.execute(sql`
+    // Batch 7 fix: execute() resolves to [rows, fields] — rows[0] used to be the whole row array, so the
+    // per-user unread badge always counted 0.
+    const [first] = rowsOf<{ count: number | string }>(await db.execute(sql`
       SELECT COUNT(*) as count FROM agent_requests
       WHERE NOT JSON_CONTAINS(COALESCE(readByUsers, JSON_ARRAY()), ${JSON.stringify(openId)}, '$')
-    `) as unknown as Array<Record<string, unknown>>;
-    const first = Array.isArray(rows) ? rows[0] : (rows as unknown as { rows: unknown[] }).rows?.[0];
-    return Number((first as Record<string, unknown>)?.count ?? 0);
+    `));
+    return Number(first?.count ?? 0);
   }
   // Legacy fallback
   const rows = await db
@@ -2535,15 +2546,26 @@ async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input) {
   const { payrollRecords } = await import("../drizzle/schema");
   // Leaver-safe keying: a bare CRDTS whose history was archived resolves to its label.
   data = { ...data, crdts: await resolveCrdtsForWrite(data.crdts, data.agentCode, exec) };
-  const byCrdts = await exec.select({ id: payrollRecords.id }).from(payrollRecords)
-    .where(and(eq(payrollRecords.crdts, data.crdts), eq(payrollRecords.month, data.month))).limit(1);
-  const byCode = !byCrdts.length && data.agentCode
+  // Batch 6 item 13: decide the OWNER first, then only ever update that owner's row (or an unowned legacy
+  // row). A reused CRDTS must never overwrite — or be skipped because of — a leaver's row for the month.
+  const workforceAgentId = await resolveWorkforceAgentIdForWrite(data.crdts, data.agentCode, exec, data.month);
+  const mineOrUnowned = workforceAgentId != null
+    ? or(eq(payrollRecords.workforceAgentId, workforceAgentId), isNull(payrollRecords.workforceAgentId))
+    : isNull(payrollRecords.workforceAgentId);
+  const byOwner = workforceAgentId != null
     ? await exec.select({ id: payrollRecords.id }).from(payrollRecords)
-        .where(and(eq(payrollRecords.agentCode, data.agentCode), eq(payrollRecords.month, data.month))).limit(1)
+        .where(and(eq(payrollRecords.workforceAgentId, workforceAgentId), eq(payrollRecords.month, data.month))).limit(1)
     : [];
-  const existingId = byCrdts[0]?.id ?? byCode[0]?.id ?? null;
+  const byCrdts = !byOwner.length ? await exec.select({ id: payrollRecords.id }).from(payrollRecords)
+    .where(and(eq(payrollRecords.crdts, data.crdts), eq(payrollRecords.month, data.month), mineOrUnowned)).limit(1) : [];
+  const byCode = !byOwner.length && !byCrdts.length && data.agentCode
+    ? await exec.select({ id: payrollRecords.id }).from(payrollRecords)
+        .where(and(eq(payrollRecords.agentCode, data.agentCode), eq(payrollRecords.month, data.month), mineOrUnowned)).limit(1)
+    : [];
+  const existingId = byOwner[0]?.id ?? byCrdts[0]?.id ?? byCode[0]?.id ?? null;
   const toStr = (v?: number) => v != null ? String(v) : null;
   const vals = {
+    workforceAgentId,
     crdts: data.crdts,
     alias: data.alias,
     agentCode: data.agentCode,
@@ -2570,7 +2592,7 @@ async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input) {
   if (existingId != null) {
     // Commission is entered manually in the Salary tab — a payroll re-upload must never wipe it.
     // An ABSENT commission column keeps the stored value; an explicit number (including 0) is a correction and wins.
-    const [existingFull] = await exec.select({ commissionEgp: payrollRecords.commissionEgp, coachingBonus: payrollRecords.coachingBonus, paymentStatus: payrollRecords.paymentStatus })
+    const [existingFull] = await exec.select({ commissionEgp: payrollRecords.commissionEgp, coachingBonus: payrollRecords.coachingBonus, paymentStatus: payrollRecords.paymentStatus, workforceAgentId: payrollRecords.workforceAgentId })
       .from(payrollRecords).where(eq(payrollRecords.id, existingId)).limit(1);
     // A row already marked PAID is settled history — a re-upload must not rewrite
     // what the agent was paid against. Unmark it first if a correction is really needed.
@@ -2585,7 +2607,7 @@ async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input) {
     const preservedBonus = data.coachingBonus == null ? Number(existingFull?.coachingBonus ?? 0) || 0 : 0;
     if (preservedBonus && data.netPay != null) netPay = String(Math.round((data.netPay + preservedBonus) * 100) / 100);
     await exec.update(payrollRecords)
-      .set({ ...vals, netPay, commissionEgp, coachingBonus, recordUpdatedAt: sql`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
+      .set({ ...vals, workforceAgentId: existingFull?.workforceAgentId ?? vals.workforceAgentId, netPay, commissionEgp, coachingBonus, recordUpdatedAt: sql`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
       .where(eq(payrollRecords.id, existingId));
     // A partially-paid row whose owed total changed must get its status re-derived.
     await recomputePaymentStatus(existingId, exec);
@@ -2632,7 +2654,7 @@ export async function getPayrollRecordWithAdjustments(id: number, exec?: DbExec)
   const monthAdj = identity.size
     ? await db.select().from(payrollAdjustments).where(eq(payrollAdjustments.month, rec.month))
     : [];
-  const adjustments = monthAdj.filter(a => adjMatchesIdentity(a.crdts, identity));
+  const adjustments = monthAdj.filter(a => adjOwnedBy(a, rec.workforceAgentId, identity)); // Batch 6 item 13
   return { record: rec, adjustments };
 }
 
@@ -2725,13 +2747,15 @@ export async function getPayrollStatusPage(month: string) {
     uploadedBy: payrollRecords.uploadedBy,
     uploadedAt: payrollRecords.uploadedAt,
     recordUpdatedAt: payrollRecords.recordUpdatedAt, // M-13: required for optimistic-lock in updateRecord
+    workforceAgentId: payrollRecords.workforceAgentId, // Batch 6 item 13
   })
   .from(payrollRecords)
   .where(eq(payrollRecords.month, month));
   // F10: match payroll rows to agents by ANY of their dialer ids (not exact string equality),
   // so "114070" finds the agent stored as "114063,114070". F19: roster fetched ONCE and indexed.
-  const roster = await db.select({ crdts: workforceAgents.crdts, traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus, fullName: workforceAgents.fullName })
+  const roster = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts, traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus, fullName: workforceAgents.fullName })
     .from(workforceAgents).where(isNotNull(workforceAgents.crdts));
+  const agentByWid = new Map(roster.map(a => [a.id, a]));
   const agentById = new Map<string, typeof roster[number]>();
   for (const a of roster) for (const id of crdtsCandidates(String(a.crdts))) if (!agentById.has(id)) agentById.set(id, a);
   const rosterCrdtsList = roster.map(a => a.crdts);
@@ -2765,13 +2789,22 @@ export async function getPayrollStatusPage(month: string) {
   for (const a of advRows) { if (!advByCode.has(a.traineeCode)) advByCode.set(a.traineeCode, []); advByCode.get(a.traineeCode)!.push(a); }
   return rows.map(r0 => {
     const own = crdtsCandidates(String(r0.crdts ?? ""));
-    const agent = own.map(id => agentById.get(id)).find(Boolean) ?? null;
+    // Batch 6 item 13: an owned row maps to its owner — never to whoever holds the number now.
+    const wid = (r0 as { workforceAgentId?: number | null }).workforceAgentId ?? null;
+    const agent = (wid != null ? agentByWid.get(wid) : own.map(id => agentById.get(id)).find(Boolean)) ?? null;
     const r = { ...r0, traineeCode: agent?.traineeCode ?? null, agentStatus: agent?.agentStatus ?? null, fullName: agent?.fullName ?? null };
     // ONE widening rule — identical to getPayrollRecordWithAdjustments / mark-paid math.
     const identity = widenCrdtsAgainst(String(r0.crdts ?? ""), rosterCrdtsList);
     const seen = new Set<number>();
     const adjustments: typeof allAdj = [];
-    identity.forEach(id => (adjById.get(id) ?? []).forEach(a => { if (!seen.has(a.id)) { seen.add(a.id); adjustments.push(a); } }));
+    identity.forEach(id => (adjById.get(id) ?? []).forEach(a => {
+      if (seen.has(a.id)) return;
+      if (a.workforceAgentId != null && a.workforceAgentId !== (wid ?? agent?.id ?? -1)) return; // someone else's
+      seen.add(a.id); adjustments.push(a);
+    }));
+    for (const a of allAdj) { // owned adjustments whose CRDTS no longer matches (e.g. stored under a later label)
+      if (a.workforceAgentId != null && a.workforceAgentId === (wid ?? agent?.id) && !seen.has(a.id)) { seen.add(a.id); adjustments.push(a); }
+    }
     const advances = (r.traineeCode ? advByCode.get(r.traineeCode) : undefined) ?? [];
     return {
       ...r,
@@ -2794,7 +2827,20 @@ export async function setPayrollStatus(id: number, status: "pending" | "paid") {
   } as never).where(eq(payrollRecords.id, id));
 }
 
-export async function getMyPayrollRecordByCrdts(crdts: string, month: string) {
+/** Batch 6 item 13: a row belongs to an agent when it carries their workforce id, or — legacy rows
+ *  with no owner yet — when its CRDTS matches. A row owned by SOMEONE ELSE never matches. */
+export function ownedBy(table: { workforceAgentId: any; crdts: any }, workforceAgentId: number | null | undefined, ids: string[]) {
+  const legacy = ids.length ? and(isNull(table.workforceAgentId), inArray(table.crdts, ids)) : undefined;
+  if (workforceAgentId == null) return legacy ?? sql`1=0`;
+  return legacy ? or(eq(table.workforceAgentId, workforceAgentId), legacy) : eq(table.workforceAgentId, workforceAgentId);
+}
+/** Adjustment ownership with the widened identity rule for legacy (unowned) rows. */
+export function adjOwnedBy(a: { workforceAgentId?: number | null; crdts: string | null }, workforceAgentId: number | null | undefined, identity: Set<string>): boolean {
+  if (a.workforceAgentId != null) return workforceAgentId != null && a.workforceAgentId === workforceAgentId;
+  return adjMatchesIdentity(a.crdts, identity);
+}
+
+export async function getMyPayrollRecordByCrdts(crdts: string, month: string, workforceAgentId?: number | null) {
   const db = await getDb();
   if (!db) return null;
   const { payrollRecords, payrollAdjustments } = await import("../drizzle/schema");
@@ -2807,7 +2853,7 @@ export async function getMyPayrollRecordByCrdts(crdts: string, month: string) {
   if (!cands.length) return null;
   const identity = new Set(await expandCrdtsIdentity(crdts));
   const rows = await db.select().from(payrollRecords)
-    .where(and(inArray(payrollRecords.crdts, cands), eq(payrollRecords.month, month)))
+    .where(and(ownedBy(payrollRecords, workforceAgentId, cands), eq(payrollRecords.month, month)))
     .orderBy(desc(payrollRecords.id));
   if (rows.length > 1) {
     // Two salary rows for one agent in one cycle is a data error — never pick one arbitrarily.
@@ -2816,7 +2862,7 @@ export async function getMyPayrollRecordByCrdts(crdts: string, month: string) {
   const record = rows[0] ?? null;
   if (!record) return null;
   const monthAdj = await db.select().from(payrollAdjustments).where(eq(payrollAdjustments.month, month));
-  const adjustments = monthAdj.filter(a => adjMatchesIdentity(a.crdts, identity));
+  const adjustments = monthAdj.filter(a => adjOwnedBy(a, workforceAgentId ?? record.workforceAgentId, identity));
   return { ...record, adjustments };
 }
 
@@ -2867,7 +2913,7 @@ export function adjMatchesIdentity(adjCrdts: string | null | undefined, identity
   return crdtsCandidates(String(adjCrdts)).some(x => identity.has(x));
 }
 
-export async function getMyPayrollMonthsByCrdts(crdts: string) {
+export async function getMyPayrollMonthsByCrdts(crdts: string, workforceAgentId?: number | null) {
   const db = await getDb();
   if (!db) return [];
   const { payrollRecords } = await import("../drizzle/schema");
@@ -2875,7 +2921,7 @@ export async function getMyPayrollMonthsByCrdts(crdts: string) {
   if (!cands.length) return [];
   const rows = await db.selectDistinct({ month: payrollRecords.month })
     .from(payrollRecords)
-    .where(inArray(payrollRecords.crdts, cands))
+    .where(ownedBy(payrollRecords, workforceAgentId, cands))
     .orderBy(desc(payrollRecords.month));
   return rows.map(r => r.month);
 }
@@ -3616,22 +3662,36 @@ export async function getNextAvailableTraineeCode(): Promise<string> {
 // hand and never reused: `trainee_code_ledger` holds every code ever issued (PK), so allocation is atomic
 // and a released code can never be handed out again.
 
-/** Sequential trainee code: T-1, T-2, T-3 … based on the highest
- *  numeric suffix already in the ledger.  Existing codes are preserved.
- *  Falls back to T-1 when the ledger is empty.                          */
+/** mysql2's execute() resolves to [rows, fields]; some drivers return rows directly. Return the rows. */
+function rowsOf<T>(res: unknown): T[] {
+  const r = res as unknown[];
+  return (Array.isArray(r) && Array.isArray(r[0]) ? r[0] : r) as T[];
+}
+
+/**
+ * Sequential agent ID — the SHORT series T-1, T-2, T-3 … (owner decision, Oct 2026).
+ * Legacy codes were random T-10000…T-99999; they keep working and are never reused, but they do not
+ * push the series up: only 1–4 digit codes count toward the next number. If the series ever reaches a
+ * number that is already taken (e.g. T-10000 held by a legacy agent), it skips to the next free one.
+ */
 async function nextTraineeCode(): Promise<string> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   const { traineeCodeLedger } = await import("../drizzle/schema");
   const { sql } = await import("drizzle-orm");
-  // MAX() of the numeric suffix from codes matching 'T-<digits>' pattern.
-  const [row] = await db.execute(sql`
+  // Batch 7 fix: execute() resolves to [rows, fields] — the old code read it as the rows, so maxNum was
+  // always undefined → every allocation computed T-1, collided, and finally failed.
+  const [row] = rowsOf<{ maxNum: number | string | null }>(await db.execute(sql`
     SELECT MAX(CAST(SUBSTRING(code, 3) AS UNSIGNED)) AS maxNum
     FROM ${traineeCodeLedger}
-    WHERE code REGEXP '^T-[0-9]+$'
-  `) as unknown as Array<{ maxNum: number | null }>;
-  const next = (row?.maxNum ?? 0) + 1;
-  return `T-${next}`;
+    WHERE code REGEXP '^T-[0-9]{1,4}$'
+  `));
+  let n = Number(row?.maxNum ?? 0) + 1;
+  for (let guard = 0; guard < 5000; guard++, n++) {
+    const code = `T-${n}`;
+    if (!(await traineeCodeInUse(code))) return code;
+  }
+  throw new Error("Could not find a free agent ID");
 }
 
 /** Codes present in ANY table (defensive — the ledger should already cover them after 0021). */
@@ -3707,6 +3767,34 @@ export async function releaseTraineeCode(code: string | null | undefined): Promi
   else await db.insert(traineeCodeLedger).values({ code, candidateId: null, source: "released", assignedAt: Date.now(), releasedAt: Date.now() });
 }
 
+/**
+ * Batch 7: sequential staff code for management/non-agent records: MGMT-1, MGMT-2, …
+ * Legacy codes were "MGMT-" + 6 timestamp digits; only 1–5 digit codes count toward the sequence,
+ * so the new numbers stay small and can never collide with a legacy one (the ledger PK guarantees it).
+ */
+export async function allocateManagementCode(): Promise<string> {
+  const db = await getDb();
+  if (!db) throw new Error("Database not available");
+  const { traineeCodeLedger } = await import("../drizzle/schema");
+  const { sql } = await import("drizzle-orm");
+  for (let attempt = 0; attempt < 50; attempt++) {
+    const [row] = rowsOf<{ maxNum: number | string | null }>(await db.execute(sql`
+      SELECT MAX(CAST(SUBSTRING(code, 6) AS UNSIGNED)) AS maxNum FROM ${traineeCodeLedger}
+      WHERE code REGEXP '^MGMT-[0-9]{1,5}$'
+    `));
+    const code = `MGMT-${Number(row?.maxNum ?? 0) + 1}`;
+    try {
+      await db.insert(traineeCodeLedger).values({ code, candidateId: null, source: "management", assignedAt: Date.now() });
+      return code;
+    } catch (e) {
+      const err = e as { code?: string; errno?: number; cause?: { code?: string; errno?: number } };
+      const dup = err?.code === "ER_DUP_ENTRY" || err?.errno === 1062 || err?.cause?.code === "ER_DUP_ENTRY" || err?.cause?.errno === 1062;
+      if (!dup) throw e;
+    }
+  }
+  throw new Error("Could not allocate a staff code — please try again");
+}
+
 /** Legacy name kept for callers: allocates a new random ID (no owner yet). */
 export async function generateUniqueTraineeCode(): Promise<string> {
   return allocateTraineeCode(null, "operations");
@@ -3743,6 +3831,71 @@ export async function settleAgent(traineeCode: string, settled: boolean): Promis
 
 // ─── CRDTS archive + effective-dated separations ────────────────────────────
 // Tables keyed by CRDTS whose history must be relabeled when a number is freed.
+/** Batch 6 item 13: history that is attributed by workforceAgentId and must never be relabelled. */
+const FINANCIAL_HISTORY_TABLES = new Set(["payrollRecords", "payrollAdjustments"]);
+
+/**
+ * Batch 6 item 13: the immutable owner (workforce_agents.id) a new history row belongs to.
+ *  1. an explicit agent/trainee code that exists → that agent;
+ *  2. otherwise the ONE non-leaver who currently holds any of the row's dialer ids;
+ *  3. otherwise the ONE agent whose crdts field holds the exact (possibly archived) label;
+ * ambiguous or unknown → null (never guess).
+ */
+export async function resolveWorkforceAgentIdForWrite(crdtsRaw: string | null | undefined, agentCode?: string | null, exec?: DbExec, periodKey?: string | null): Promise<number | null> {
+  const db = exec ?? await getDb();
+  if (!db) return null;
+  const { workforceAgents, crdtsArchive } = await import("../drizzle/schema");
+  const code = String(agentCode ?? "").trim();
+  if (code) {
+    const [byCode] = await db.select({ id: workforceAgents.id }).from(workforceAgents).where(eq(workforceAgents.traineeCode, code)).limit(1);
+    if (byCode) return byCode.id;
+  }
+  const raw = String(crdtsRaw ?? "").trim();
+  if (!raw) return null;
+  const entries = crdtsCandidates(raw).filter(e => !e.includes(",")); // individual ids (the full string is also a candidate)
+  const roster = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts })
+    .from(workforceAgents).where(isNotNull(workforceAgents.crdts));
+  const owners = new Set<number>();
+  for (const e of entries.length ? entries : [raw]) {
+    const holders = roster.filter(a => crdtsCandidates(String(a.crdts)).includes(e));
+    if (/\(\d+\)\s*$/.test(e)) { if (holders.length !== 1) return null; owners.add(holders[0]!.id); continue; }
+    let reuse: Array<{ previousAgentId: number | null; archivedAt: number }> = [];
+    try { reuse = await db.select({ previousAgentId: crdtsArchive.previousAgentId, archivedAt: crdtsArchive.archivedAt }).from(crdtsArchive).where(eq(crdtsArchive.crdts, e)); } catch { reuse = []; }
+    if (!reuse.length) { if (holders.length !== 1) return null; owners.add(holders[0]!.id); continue; }
+    // The number was reused: decide by the PERIOD the row covers, never by "whoever holds it now".
+    const span = periodSpanMs(periodKey);
+    if (!span) return null;
+    const sorted = reuse.slice().sort((x, y) => x.archivedAt - y.archivedAt);
+    const before = sorted.find(r => span.end <= r.archivedAt);
+    if (before) { if (before.previousAgentId == null) return null; owners.add(before.previousAgentId); continue; }
+    if (span.start >= sorted[sorted.length - 1]!.archivedAt && holders.length === 1) { owners.add(holders[0]!.id); continue; }
+    return null; // the period straddles a hand-over → ambiguous
+  }
+  return owners.size === 1 ? Array.from(owners)[0]! : null;
+}
+
+/** [start, end) of the period a history row covers: "YYYY-MM" = the 26th→25th pay cycle, "YYYY-MM-DD" = that day. */
+export function periodSpanMs(periodKey: string | null | undefined): { start: number; end: number } | null {
+  const k = String(periodKey ?? "").trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(k)) { const s0 = Date.parse(`${k}T00:00:00Z`); return Number.isFinite(s0) ? { start: s0, end: s0 + 86_400_000 } : null; }
+  if (/^\d{4}-\d{2}$/.test(k)) {
+    const [y, m] = k.split("-").map(Number) as [number, number];
+    return { start: Date.UTC(y, m - 2, 26), end: Date.UTC(y, m - 1, 26) };
+  }
+  return null;
+}
+
+/** The one workforce agent whose crdts field holds exactly these entries (null if none or several). */
+export async function workforceIdForCrdtsField(crdts: string): Promise<number | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const { workforceAgents } = await import("../drizzle/schema");
+  const want = crdtsCandidates(crdts).filter(e => !e.includes(","));
+  const rows = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts }).from(workforceAgents).where(isNotNull(workforceAgents.crdts));
+  const hits = rows.filter(r => want.length > 0 && want.every(w => crdtsCandidates(String(r.crdts)).includes(w)));
+  return hits.length === 1 ? hits[0]!.id : null;
+}
+
 const CRDTS_DATA_TABLES = [
   "payrollRecords", "coachingSessions", "agentViolations", "agentPerformance",
   "adherenceLog", "qualityLog", "cycleStats", "cycleDeductions", "cycleOT",
@@ -3762,9 +3915,10 @@ export async function archiveAgentCrdts(traineeCode: string): Promise<void> {
   if (!db) return;
   const schema = await import("../drizzle/schema");
   const { workforceAgents } = schema;
-  const row = await db.select({ crdts: workforceAgents.crdts })
+  const row = await db.select({ crdts: workforceAgents.crdts, id: workforceAgents.id })
     .from(workforceAgents).where(eq(workforceAgents.traineeCode, traineeCode)).limit(1);
   const raw = row[0]?.crdts;
+  const leaverId = row[0]?.id ?? null;
   if (!raw) return;
   const nums = String(raw).split(",").map(x => x.trim()).filter(Boolean);
   await db.transaction(async (tx) => {
@@ -3784,6 +3938,15 @@ export async function archiveAgentCrdts(traineeCode: string): Promise<void> {
       for (const t of CRDTS_DATA_TABLES) {
         const tbl: any = (schema as any)[t];
         if (!tbl || !tbl.crdts) continue;
+        // Batch 6 item 13: attribute the leaver's history to their IMMUTABLE workforce id while we still
+        // know who held the number — before it can be reused.
+        if (tbl.workforceAgentId && leaverId != null) {
+          await tx.update(tbl).set({ workforceAgentId: leaverId }).where(and(eq(tbl.crdts, num), isNull(tbl.workforceAgentId)));
+        }
+        // Financial history is NEVER relabelled any more: payslips, payroll and adjustments resolve
+        // ownership by workforceAgentId. Operational tables still get the legacy "(k)" label until
+        // their reads are moved to workforceAgentId (documented in the Batch 6 report).
+        if (FINANCIAL_HISTORY_TABLES.has(t)) continue;
         await tx.update(tbl).set({ crdts: label }).where(eq(tbl.crdts, num));
       }
       newNums.push(label);
@@ -4077,7 +4240,10 @@ export async function createAdvance(input: {
   if (!db) throw new Error("DB unavailable");
   const { agentAdvances } = await import("../drizzle/schema");
   const now = Date.now();
+  const { workforceAgents: _waAdv } = await import("../drizzle/schema");
+  const [_advOwner] = await db.select({ id: _waAdv.id }).from(_waAdv).where(eq(_waAdv.traineeCode, input.traineeCode)).limit(1);
   await db.insert(agentAdvances).values({
+    workforceAgentId: _advOwner?.id ?? null, // Batch 6 item 13
     traineeCode: input.traineeCode,
     amountEgp:   input.amountEgp,
     issuedDate:  input.issuedDate,
@@ -4397,7 +4563,10 @@ export async function createLeaveRequestRow(input: {
     throw new Error("A pending or approved leave request already covers one of those dates for this agent");
   }
 
+  const { workforceAgents: _waLv } = await import("../drizzle/schema");
+  const [_lvOwner] = await db.select({ id: _waLv.id }).from(_waLv).where(eq(_waLv.traineeCode, input.traineeCode)).limit(1);
   const [r] = await db.insert(leaveRequests).values({
+    workforceAgentId: _lvOwner?.id ?? null, // Batch 6 item 13
     traineeCode: input.traineeCode,
     requesterName: input.requesterName ?? null,
     startDate: input.startDate, endDate: input.endDate, days,

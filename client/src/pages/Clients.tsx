@@ -7,7 +7,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { toast } from "sonner";
-import { PlusCircle, Building2, Pencil, LayoutDashboard } from "lucide-react";
+import { PlusCircle, Building2, Pencil, LayoutDashboard, Trash2 } from "lucide-react";
+import { useAuth } from "@/_core/hooks/useAuth";
 import { useLocation } from "wouter";
 
 type Client = {
@@ -37,6 +38,10 @@ export default function Clients() {
   // ── Modals
   const [showCreate, setShowCreate] = useState(false);
   const [editing, setEditing] = useState<Client | null>(null);
+  const [deleting, setDeleting] = useState<Client | null>(null);
+  // Batch 7: deleting a client is for managers (owner/admin always) — same as create/edit; the server enforces it.
+  const { user: me } = useAuth();
+  const canManageClients = ["owner", "admin", "manager"].includes((me as { role?: string } | null)?.role ?? "");
 
   // ── Create / Edit form
   const [form, setForm] = useState({ name: "", shortCode: "", colorHex: DEFAULT_COLOR });
@@ -66,6 +71,16 @@ export default function Clients() {
       utils.clients.list.invalidate();
       setEditing(null);
       toast.success("Client updated");
+    },
+    onError: (e) => toast.error(e.message),
+  });
+
+  const deleteMut = trpc.clients.delete.useMutation({
+    onSuccess: (r) => {
+      utils.clients.list.invalidate();
+      utils.campaigns.list.invalidate();
+      setDeleting(null);
+      toast.success(r.campaignsUnassigned ? `Client deleted — ${r.campaignsUnassigned} campaign(s) moved to Unassigned` : "Client deleted");
     },
     onError: (e) => toast.error(e.message),
   });
@@ -130,6 +145,11 @@ export default function Clients() {
                   <Button size="sm" variant="ghost" onClick={() => openEdit(c)}>
                     <Pencil className="w-3.5 h-3.5" />
                   </Button>
+                  {canManageClients && (
+                    <Button size="sm" variant="ghost" className="text-destructive hover:text-destructive" title="Delete client" onClick={() => setDeleting(c)}>
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </Button>
+                  )}
                 </div>
               </div>
 
@@ -164,6 +184,25 @@ export default function Clients() {
           </div>
         </div>
       )}
+
+      {/* ── Delete confirmation */}
+      <Dialog open={!!deleting} onOpenChange={(o) => { if (!o) setDeleting(null); }}>
+        <DialogContent className="max-w-sm">
+          <DialogHeader><DialogTitle className="flex items-center gap-2 text-destructive"><Trash2 className="w-4 h-4" /> Delete client</DialogTitle></DialogHeader>
+          {deleting && (
+            <div className="space-y-2 text-sm py-1">
+              <p>Delete <strong>{deleting.name}</strong>? This cannot be undone.</p>
+              <p className="text-muted-foreground">Its campaigns are kept and moved to <em>Unassigned</em>, so their history stays. Its positions list is removed. A client whose campaigns still have active agents cannot be deleted — move those agents first.</p>
+            </div>
+          )}
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setDeleting(null)}>Cancel</Button>
+            <Button variant="destructive" disabled={deleteMut.isPending} onClick={() => deleting && deleteMut.mutate({ id: deleting.id })}>
+              {deleteMut.isPending ? "Deleting…" : "Delete client"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
 
       {/* ── Create modal */}
       <Dialog open={showCreate} onOpenChange={setShowCreate}>

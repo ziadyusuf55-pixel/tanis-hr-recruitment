@@ -23,6 +23,7 @@ import {
   DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
+import { useAuth } from "@/_core/hooks/useAuth";
 
 const BRAND = "#8B1A1A";
 
@@ -80,6 +81,9 @@ export default function AgentProfilePage() {
   const [separationReason, setSeparationReason] = useState("");
   const [separationEffectiveDate, setSeparationEffectiveDate] = useState("");
   const [deleteDialog, setDeleteDialog] = useState(false);
+  // Batch 7: permanent delete is allowed for owner/admin, HR, managers and ops managers (server-enforced).
+  const { user: _me } = useAuth();
+  const canForceDelete = ["owner", "admin", "hr", "manager", "ops_manager"].includes((_me as { role?: string } | null)?.role ?? "");
   const [resetPwDialog, setResetPwDialog] = useState(false);
   const [newPwResult, setNewPwResult] = useState<string | null>(null);
 
@@ -438,12 +442,14 @@ export default function AgentProfilePage() {
                       <DropdownMenuSeparator />
                     </>
                   )}
+                  {canForceDelete && (
                   <DropdownMenuItem
                     className="gap-2 text-destructive focus:text-destructive focus:bg-destructive/10"
                     onClick={() => setDeleteDialog(true)}
                   >
                     <Trash2 className="h-4 w-4" /> Force Delete (Permanent)
                   </DropdownMenuItem>
+                  )}
                 </DropdownMenuContent>
               </DropdownMenu>
             </div>

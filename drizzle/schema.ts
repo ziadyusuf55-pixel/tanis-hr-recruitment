@@ -239,6 +239,8 @@ export type InsertAgentCredential = typeof agentCredentials.$inferInsert;
  */
 export const payrollRecords = mysqlTable("payroll_records", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   candidateId: int("candidateId"),                              // optional legacy link — nullable
   agentCode: varchar("agentCode", { length: 100 }),             // traineeCode (company ID)
   crdts: varchar("crdts", { length: 100 }),                     // dialer ID — primary matching key
@@ -287,6 +289,8 @@ export type InsertPayrollRecord = typeof payrollRecords.$inferInsert;
 // ─── Coaching Sessions ────────────────────────────────────────────────────────
 export const coachingSessions = mysqlTable("coaching_sessions", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   crdts: varchar("crdts", { length: 100 }).notNull(),           // agent dialer ID
   agentCode: varchar("agentCode", { length: 100 }),             // traineeCode
   alias: varchar("alias", { length: 100 }),
@@ -639,6 +643,28 @@ export type ScheduleChangeRequest = typeof scheduleChangeRequests.$inferSelect;
 export type InsertScheduleChangeRequest = typeof scheduleChangeRequests.$inferInsert;
 
 /**
+ * Batch 6 item 12 (migration 0029): a ONE-WEEK off-day override created when a swap is approved.
+ * Permanent off days on workforce_agents are never overwritten by a swap; schedules read
+ * "override for that week, else permanent". A future week's swap therefore has no effect
+ * until that week arrives, and nothing needs reverting afterwards.
+ */
+export const scheduleOverrides = mysqlTable("schedule_overrides", {
+  id: int("id").autoincrement().primaryKey(),
+  traineeCode: varchar("traineeCode", { length: 100 }).notNull(),
+  weekOf: varchar("weekOf", { length: 10 }).notNull(),           // Monday YYYY-MM-DD the override applies to
+  offDay1: int("offDay1"),
+  offDay2: int("offDay2"),
+  sourceRequestId: int("sourceRequestId"),                        // schedule_change_requests.id
+  createdBy: varchar("createdBy", { length: 255 }),
+  createdAt: bigint("createdAt", { mode: "number" }).notNull(),
+  cancelledAt: bigint("cancelledAt", { mode: "number" }),
+}, (t) => ({
+  uqAgentWeek: uniqueIndex("uq_sched_override_agent_week").on(t.traineeCode, t.weekOf),
+  weekIdx: index("idx_sched_override_week").on(t.weekOf),
+}));
+export type ScheduleOverride = typeof scheduleOverrides.$inferSelect;
+
+/**
  * Overtime availability — agents respond to overtime alerts for specific dates.
  */
 export const overtimeAvailability = mysqlTable("overtime_availability", {
@@ -711,6 +737,8 @@ export type InsertAgentSeparation = typeof agentSeparations.$inferInsert;
  */
 export const agentViolations = mysqlTable("agent_violations", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   agentCode: varchar("agentCode", { length: 100 }).notNull(),   // traineeCode
   crdts: varchar("crdts", { length: 100 }),                     // dialer ID
   date: varchar("date", { length: 10 }).notNull(),              // YYYY-MM-DD
@@ -742,6 +770,8 @@ export type InsertAgentViolation = typeof agentViolations.$inferInsert;
  */
 export const agentPerformance = mysqlTable("agent_performance", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   agentCode: varchar("agentCode", { length: 100 }),             // traineeCode (resolved from CRDTS)
   crdts: varchar("crdts", { length: 100 }).notNull(),           // primary matching key
   alias: varchar("alias", { length: 100 }),
@@ -764,6 +794,8 @@ export type InsertAgentPerformance = typeof agentPerformance.$inferInsert;
  */
 export const adherenceLog = mysqlTable("adherence_log", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   agentCode: varchar("agentCode", { length: 100 }),
   crdts: varchar("crdts", { length: 100 }),
   alias: varchar("alias", { length: 100 }),
@@ -789,6 +821,8 @@ export type InsertAdherenceLog = typeof adherenceLog.$inferInsert;
  */
 export const qualityLog = mysqlTable("quality_log", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   agentCode: varchar("agentCode", { length: 100 }),
   crdts: varchar("crdts", { length: 100 }),
   alias: varchar("alias", { length: 100 }),
@@ -814,6 +848,8 @@ export type InsertQualityLog = typeof qualityLog.$inferInsert;
  */
 export const cycleStats = mysqlTable("cycle_stats", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   crdts: varchar("crdts", { length: 100 }).notNull(),           // agent CRDTS
   agentCode: varchar("agentCode", { length: 100 }),             // T-XXXX
   alias: varchar("alias", { length: 100 }),
@@ -842,6 +878,8 @@ export type InsertCycleStats = typeof cycleStats.$inferInsert;
  */
 export const cycleDeductions = mysqlTable("cycle_deductions", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   crdts: varchar("crdts", { length: 100 }).notNull(),
   agentCode: varchar("agentCode", { length: 100 }),
   alias: varchar("alias", { length: 100 }),
@@ -866,6 +904,8 @@ export type InsertCycleDeductions = typeof cycleDeductions.$inferInsert;
  */
 export const cycleOT = mysqlTable("cycle_ot", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   crdts: varchar("crdts", { length: 100 }).notNull(),
   agentCode: varchar("agentCode", { length: 100 }),
   alias: varchar("alias", { length: 100 }),
@@ -943,6 +983,8 @@ export type InsertCoachingCase = typeof coachingCases.$inferInsert;
  */
 export const clientLogouts = mysqlTable("client_logouts", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   crdts: varchar("crdts", { length: 100 }).notNull(),
   agentCode: varchar("agentCode", { length: 100 }),
   alias: varchar("alias", { length: 100 }),
@@ -961,6 +1003,8 @@ export type InsertClientLogout = typeof clientLogouts.$inferInsert;
  */
 export const agentQualityFlags = mysqlTable("agent_quality_flags", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   crdts: varchar("crdts", { length: 100 }).notNull(),
   agentCode: varchar("agentCode", { length: 100 }),
   alias: varchar("alias", { length: 100 }),
@@ -1016,6 +1060,8 @@ export type IntegrationsToken = typeof integrationsTokens.$inferSelect;
  */
 export const commissions = mysqlTable("commissions", {
   id:               int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. */
+  workforceAgentId: int("workforceAgentId"),
   crdts:            varchar("crdts", { length: 50 }).notNull(),
   alias:            varchar("alias", { length: 255 }),
   commissionEgp:    decimal("commissionEgp", { precision: 10, scale: 2 }).notNull().default("0"),
@@ -1040,6 +1086,8 @@ export type InsertCommission = typeof commissions.$inferInsert;
  */
 export const commissionLeaderboard = mysqlTable("commission_leaderboard", {
   id:              int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. */
+  workforceAgentId: int("workforceAgentId"),
   cycleKey:        varchar("cycleKey", { length: 7 }).notNull(),   // YYYY-MM
   campaignName:    varchar("campaignName", { length: 100 }).notNull(),
   crdts:           varchar("crdts", { length: 50 }).notNull(),
@@ -1065,6 +1113,8 @@ export type InsertCommissionLeaderboard = typeof commissionLeaderboard.$inferIns
  */
 export const payrollAdjustments = mysqlTable("payroll_adjustments", {
   id:          int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   crdts:       varchar("crdts", { length: 50 }).notNull(),
   month:       varchar("month", { length: 7 }).notNull(),   // YYYY-MM pay cycle
   type:        mysqlEnum("type", ["bonus", "deduction"]).notNull(),
@@ -1076,6 +1126,35 @@ export const payrollAdjustments = mysqlTable("payroll_adjustments", {
   crdtsMonth: index("idx_padj_crdts_month").on(t.crdts, t.month),
 }));
 export type PayrollAdjustment = typeof payrollAdjustments.$inferSelect;
+
+/**
+ * Batch 6 item 5 (migration 0028): IMMUTABLE ledger of every payment action on a payroll record.
+ * Append-only — the application never updates or deletes rows (server/paymentEvents.ts exposes
+ * insert/select only, and a test enforces that). (idempotencyKey, payrollRecordId) is unique, so a
+ * retried request can never record the same payment twice.
+ */
+export const paymentEvents = mysqlTable("payment_events", {
+  id: int("id").autoincrement().primaryKey(),
+  payrollRecordId: int("payrollRecordId").notNull(),
+  workforceAgentId: int("workforceAgentId"),
+  crdts: varchar("crdts", { length: 500 }),
+  month: varchar("month", { length: 7 }),
+  eventType: mysqlEnum("eventType", ["partial", "bulk_partial", "mark_paid", "bulk_mark_paid", "pay_remaining", "unmark_paid"]).notNull(),
+  /** Money that moved in this action (negative for unmark_paid). */
+  amount: decimal("amount", { precision: 12, scale: 2 }).notNull(),
+  totalPaidAfter: decimal("totalPaidAfter", { precision: 12, scale: 2 }).notNull(),
+  owedAtEvent: decimal("owedAtEvent", { precision: 12, scale: 2 }),
+  idempotencyKey: varchar("idempotencyKey", { length: 100 }).notNull(),
+  actorOpenId: varchar("actorOpenId", { length: 64 }),
+  actorName: varchar("actorName", { length: 255 }),
+  requestId: varchar("requestId", { length: 64 }),
+  createdAt: bigint("createdAt", { mode: "number" }).notNull(),
+}, (t) => ({
+  uqKeyRecord: uniqueIndex("uq_payment_event_key_record").on(t.idempotencyKey, t.payrollRecordId),
+  recordIdx: index("idx_payment_event_record").on(t.payrollRecordId, t.createdAt),
+  agentIdx: index("idx_payment_event_agent").on(t.workforceAgentId),
+}));
+export type PaymentEvent = typeof paymentEvents.$inferSelect;
 export type InsertPayrollAdjustment = typeof payrollAdjustments.$inferInsert;
 
 /**
@@ -1085,6 +1164,8 @@ export type InsertPayrollAdjustment = typeof payrollAdjustments.$inferInsert;
  */
 export const trainerSalaries = mysqlTable("trainer_salaries", {
   id:          int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. */
+  workforceAgentId: int("workforceAgentId"),
   crdts:       varchar("crdts", { length: 50 }),             // linked agent CRDTS
   trainerName: varchar("trainerName", { length: 255 }).notNull(),
   month:       varchar("month", { length: 7 }).notNull(),   // YYYY-MM pay cycle
@@ -1247,6 +1328,8 @@ export type LeaveBalance = typeof leaveBalances.$inferSelect;
 
 export const leaveRequests = mysqlTable("leave_requests", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   traineeCode: varchar("traineeCode", { length: 100 }).notNull(),
   requesterName: varchar("requesterName", { length: 255 }),   // display name — set for staff/admin leave requests
   startDate: varchar("startDate", { length: 20 }).notNull(),  // YYYY-MM-DD
@@ -1434,9 +1517,15 @@ export const auditLog = mysqlTable("audit_log", {
   targetType: varchar("targetType", { length: 60 }),             // e.g. "agent"
   targetId: varchar("targetId", { length: 100 }),                // traineeCode / id
   detail: text("detail"),                                        // JSON or description
+  /** Batch 6 (migration 0027): request correlation + structured before/after values. */
+  actorRole: varchar("actorRole", { length: 40 }),
+  requestId: varchar("requestId", { length: 64 }),
+  beforeJson: text("beforeJson"),
+  afterJson: text("afterJson"),
   createdAt: bigint("createdAt", { mode: "number" }).notNull(),
 }, (t) => ({
   createdIdx: index("idx_audit_created").on(t.createdAt),
+  requestIdx: index("idx_audit_request").on(t.requestId),
   actionCreated: index("idx_audit_action_created").on(t.action, t.createdAt),
 }));
 export type AuditLogEntry = typeof auditLog.$inferSelect;
@@ -1519,6 +1608,8 @@ export const traineeCodeLedger = mysqlTable("trainee_code_ledger", {
 
 export const agentAdvances = mysqlTable("agent_advances", {
   id:          int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   traineeCode: varchar("traineeCode", { length: 100 }).notNull(),
   amountEgp:   decimal("amountEgp", { precision: 10, scale: 2 }).notNull(),
   issuedDate:  varchar("issuedDate", { length: 10 }).notNull(),   // YYYY-MM-DD
@@ -1544,6 +1635,8 @@ export type AgentAdvance = typeof agentAdvances.$inferSelect;
  */
 export const agentAuxLogs = mysqlTable("agent_aux_logs", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   traineeCode: varchar("traineeCode", { length: 100 }).notNull(),
   auxType: varchar("auxType", { length: 50 }).notNull(),
   startTime: bigint("startTime", { mode: "number" }).notNull(),
@@ -1565,6 +1658,8 @@ export type InsertAgentAuxLog = typeof agentAuxLogs.$inferInsert;
  */
 export const attendanceExceptions = mysqlTable("attendance_exceptions", {
   id: int("id").autoincrement().primaryKey(),
+  /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+  workforceAgentId: int("workforceAgentId"),
   traineeCode: varchar("traineeCode", { length: 100 }).notNull(),
   agentName: varchar("agentName", { length: 255 }),
   date: varchar("date", { length: 10 }).notNull(),
@@ -1589,6 +1684,8 @@ export const agentShifts = mysqlTable(
   "agent_shifts",
   {
     id: int("id").autoincrement().primaryKey(),
+    /** Batch 6 item 13 (migration 0030): immutable owner — workforce_agents.id. CRDTS can be reused; this cannot. */
+    workforceAgentId: int("workforceAgentId"),
     traineeCode: varchar("traineeCode", { length: 100 }).notNull(),
     /** UTC epoch ms when the agent clocked in */
     clockIn: bigint("clockIn", { mode: "number" }).notNull(),

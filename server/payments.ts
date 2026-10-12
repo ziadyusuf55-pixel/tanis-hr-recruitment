@@ -1,0 +1,113 @@
+/**
+ * ONE payment path for every payroll payment action (Batch 6 item 5).
+ *
+ * Runs INSIDE the caller's transaction:
+ *   1. lock the payroll row (SELECT … FOR UPDATE);
+ *   2. if an event with this idempotency key already exists for the row → it is a RETRY:
+ *      return the original outcome and change nothing;
+ *   3. compute what is owed on the same connection, apply the action, update the row;
+ *   4. append an immutable payment_events row (unique key+record backs step 2 under races).
+ */
+import { TRPCError } from "@trpc/server";
+import { eq, sql } from "drizzle-orm";
+import { payrollRecords } from "../drizzle/schema";
+import { finalPay } from "@shared/pay";
+import { findPaymentEvent, recordPaymentEvent, type PaymentEventType } from "./paymentEvents";
+
+export type PaymentAction =
+  | { kind: "partial"; amount: number }
+  | { kind: "bulk_partial"; amount: number }
+  | { kind: "mark_paid" | "bulk_mark_paid" | "pay_remaining" }
+  | { kind: "unmark_paid" };
+
+export type PaymentOutcome = {
+  recordId: number;
+  replayed: boolean;
+  skipped: boolean;
+  prevPaid: number;
+  totalPaid: number;
+  applied: number;
+  owed: number;
+  fullyPaid: boolean;
+};
+
+type Tx = any; // drizzle MySQL transaction
+
+const r2 = (n: number) => Math.round(n * 100) / 100;
+
+export async function applyPayment(tx: Tx, recordId: number, action: PaymentAction, idempotencyKey: string,
+  actor: { openId?: string | null; name?: string | null; email?: string | null }): Promise<PaymentOutcome> {
+  const [row] = await tx.select({
+    amountPaid: payrollRecords.amountPaid, paymentStatus: payrollRecords.paymentStatus,
+    crdts: payrollRecords.crdts, month: payrollRecords.month, workforceAgentId: payrollRecords.workforceAgentId,
+  }).from(payrollRecords).where(eq(payrollRecords.id, recordId)).for("update").limit(1);
+  if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Record not found" });
+  const prevPaid = parseFloat(String(row.amountPaid ?? "0")) || 0;
+
+  // Retry of an action that already happened → report it, apply nothing.
+  const existing = await findPaymentEvent(tx, idempotencyKey, recordId);
+  if (existing) {
+    // A key belongs to ONE action. Re-using it for a different action (or a different single-payment
+    // amount) is refused loudly instead of being silently "replayed" — the money would otherwise vanish.
+    const sameKind = existing.eventType === action.kind;
+    const sameAmount = action.kind !== "partial" || Math.abs(parseFloat(String(existing.amount)) - action.amount) < 0.005;
+    if (!sameKind || !sameAmount) {
+      throw new TRPCError({ code: "CONFLICT", message: "This payment key was already used for a different payment. Refresh the page and try again." });
+    }
+    const totalPaid = parseFloat(String(existing.totalPaidAfter)) || 0;
+    const owed = existing.owedAtEvent == null ? totalPaid : parseFloat(String(existing.owedAtEvent));
+    return { recordId, replayed: true, skipped: false, prevPaid: r2(totalPaid - parseFloat(String(existing.amount))), totalPaid, applied: parseFloat(String(existing.amount)), owed, fullyPaid: totalPaid >= owed - 0.005 };
+  }
+
+  const { getPayrollRecordWithAdjustments } = await import("./db");
+  const full = await getPayrollRecordWithAdjustments(recordId, tx);
+  if (!full) throw new TRPCError({ code: "NOT_FOUND", message: "Record not found" });
+  const owed = finalPay(full.record, full.adjustments);
+  const stillOwed = Math.max(0, owed - prevPaid);
+
+  let totalPaid: number | null;
+  switch (action.kind) {
+    case "partial":
+      if (action.amount > stillOwed + 0.005) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: `Amount exceeds the remaining balance (EGP ${stillOwed.toFixed(2)}).` });
+      }
+      totalPaid = prevPaid + action.amount;
+      break;
+    case "bulk_partial":
+      if (row.paymentStatus === "paid") return { recordId, replayed: false, skipped: true, prevPaid, totalPaid: prevPaid, applied: 0, owed, fullyPaid: true };
+      totalPaid = Math.min(prevPaid + action.amount, owed);
+      if (totalPaid <= prevPaid + 0.005) return { recordId, replayed: false, skipped: true, prevPaid, totalPaid: prevPaid, applied: 0, owed, fullyPaid: prevPaid >= owed - 0.005 };
+      break;
+    case "mark_paid":
+    case "bulk_mark_paid":
+    case "pay_remaining":
+      // Already paid in full → nothing moves, no ledger row (re-clicking "paid" is not a payment).
+      if (row.paymentStatus === "paid" && Math.abs(prevPaid - owed) < 0.005) {
+        return { recordId, replayed: false, skipped: true, prevPaid, totalPaid: prevPaid, applied: 0, owed, fullyPaid: true };
+      }
+      totalPaid = owed; // "paid" = the FULL amount owed (net + commission + adjustments)
+      break;
+    case "unmark_paid":
+      if (row.paymentStatus !== "paid" && prevPaid === 0) {
+        return { recordId, replayed: false, skipped: true, prevPaid, totalPaid: 0, applied: 0, owed, fullyPaid: false };
+      }
+      totalPaid = null;
+      break;
+  }
+  const after = totalPaid == null ? 0 : r2(totalPaid);
+  const fullyPaid = totalPaid != null && after >= owed - 0.005 && after > 0;
+  const paidBy = actor.name ?? actor.email ?? "Unknown Admin";
+  await tx.update(payrollRecords).set({
+    amountPaid: totalPaid == null ? null : after.toFixed(2),
+    paidBy: totalPaid == null ? null : paidBy,
+    paidAt: totalPaid == null ? null : Date.now(),
+    paymentStatus: fullyPaid ? "paid" : "pending",
+    recordUpdatedAt: sql`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})`,
+  } as never).where(eq(payrollRecords.id, recordId));
+  await recordPaymentEvent(tx, {
+    payrollRecordId: recordId, workforceAgentId: row.workforceAgentId ?? null, crdts: row.crdts, month: row.month,
+    eventType: action.kind as PaymentEventType, amount: r2(after - prevPaid), totalPaidAfter: after, owedAtEvent: owed,
+    idempotencyKey, actor,
+  });
+  return { recordId, replayed: false, skipped: false, prevPaid, totalPaid: after, applied: r2(after - prevPaid), owed, fullyPaid };
+}

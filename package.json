@@ -14,7 +14,9 @@
     "db:migrate:dry": "node scripts/migrate.mjs --dry-run",
     "db:baseline": "node scripts/migrate.mjs --baseline-through 0016",
     "db:push": "echo 'db:push is disabled: drizzle-kit would diff against a stale snapshot and try to recreate live tables. Use: pnpm db:migrate  (see drizzle/README.md)' && exit 1",
-    "db:generate": "drizzle-kit generate"
+    "db:generate": "drizzle-kit generate",
+    "test:integration:setup": "node scripts/it-setup.mjs",
+    "test:integration": "vitest run server/integration --no-file-parallelism"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1148.0",

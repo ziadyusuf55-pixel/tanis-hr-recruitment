@@ -1,4 +1,6 @@
 import { useState, useRef } from "react";
+import { useIdempotencyKeys } from "@/lib/idempotency";
+import { missingPayrollColumns, findDuplicatePayrollRows } from "@shared/payrollImport";
 import { QueryError } from "@/components/QueryError";
 import { currentCycleMonth } from "@/lib/cycle";
 import { trpc } from "@/lib/trpc";
@@ -130,21 +132,23 @@ export default function PayrollPage() {
   const pending = bulkTyped.filter(r => r.paymentStatus !== "paid");
   const paid = bulkTyped.filter(r => r.paymentStatus === "paid");
 
+  // Batch 6 item 5: every payment click carries an idempotency key; a retry re-sends the same key.
+  const idem = useIdempotencyKeys();
   const bulkMarkPaid = trpc.payrollV2.bulkMarkPaid.useMutation({
-    onSuccess: (r) => { toast.success(`${r.count} agents marked paid by ${r.paidBy}`); setSelectedIds(new Set()); refetchBulk(); },
-    onError: (e) => toast.error(e.message),
+    onSuccess: (r, v) => { idem.settle(v.idempotencyKey); toast.success(`${r.count} agents marked paid by ${r.paidBy}`); setSelectedIds(new Set()); refetchBulk(); },
+    onError: (e, v) => { idem.settleOnError(v.idempotencyKey, e); toast.error(e.message); },
   });
   const partialPay = trpc.payrollV2.partialPay.useMutation({
-    onSuccess: (r) => { toast.success(`Paid EGP ${r.totalPaid.toLocaleString()} — EGP ${r.remaining.toLocaleString()} remaining`); setPartialId(null); setPartialAmt(""); refetchBulk(); },
-    onError: (e) => toast.error(e.message),
+    onSuccess: (r, v) => { idem.settle(v.idempotencyKey); toast.success(`Paid EGP ${r.totalPaid.toLocaleString()} — EGP ${r.remaining.toLocaleString()} remaining`); setPartialId(null); setPartialAmt(""); refetchBulk(); },
+    onError: (e, v) => { idem.settleOnError(v.idempotencyKey, e); toast.error(e.message); },
   });
   const payRemaining = trpc.payrollV2.payRemaining.useMutation({
-    onSuccess: (r) => { toast.success(`Remaining paid by ${r.paidBy}`); refetchBulk(); },
-    onError: (e) => toast.error(e.message),
+    onSuccess: (r, v) => { idem.settle(v.idempotencyKey); toast.success(`Remaining paid by ${r.paidBy}`); refetchBulk(); },
+    onError: (e, v) => { idem.settleOnError(v.idempotencyKey, e); toast.error(e.message); },
   });
   const bulkPartialPay = trpc.payrollV2.bulkPartialPay.useMutation({
-    onSuccess: (r) => { toast.success(`EGP ${Number(bulkPartialAmt).toLocaleString()} paid to ${r.count} agents by ${r.paidBy}`); setSelectedIds(new Set()); setBulkPartialAmt(""); setShowBulkPartial(false); refetchBulk(); },
-    onError: (e) => toast.error(e.message),
+    onSuccess: (r, v) => { idem.settle(v.idempotencyKey); toast.success(`EGP ${Number(bulkPartialAmt).toLocaleString()} paid to ${r.count} agents by ${r.paidBy}`); setSelectedIds(new Set()); setBulkPartialAmt(""); setShowBulkPartial(false); refetchBulk(); },
+    onError: (e, v) => { idem.settleOnError(v.idempotencyKey, e); toast.error(e.message); },
   });
 
   // Previous month for stats comparison
@@ -254,8 +258,8 @@ export default function PayrollPage() {
     trpc.payrollV2.getStatusPage.useQuery({ month: statusMonth });
 
   const setStatusMutation = trpc.payrollV2.setStatus.useMutation({
-    onSuccess: () => { refetchStatus(); toast.success("Status updated"); },
-    onError: (e) => toast.error(e.message),
+    onSuccess: (_r, v) => { idem.settle(v.idempotencyKey); refetchStatus(); toast.success("Status updated"); },
+    onError: (e, v) => { idem.settleOnError(v.idempotencyKey, e); toast.error(e.message); },
   });
 
   const updateRecordMutation = trpc.payrollV2.updateRecord.useMutation({
@@ -281,6 +285,7 @@ export default function PayrollPage() {
   });
   const [uploadNote, setUploadNote] = useState<string>("");
   const [parsedRows, setParsedRows] = useState<ParsedRow[]>([]);
+  const [parsedColumns, setParsedColumns] = useState<string[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
   const [uploadWarnings, setUploadWarnings] = useState<Warning[]>([]);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -323,6 +328,10 @@ export default function PayrollPage() {
         const fmtRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(ws, { defval: null, raw: false });
 
         if (raw.length === 0) { setParseError("The file appears to be empty."); return; }
+        // Batch 6 item 6: the header row must carry every required column.
+        const headerRow = ((XLSX.utils.sheet_to_json<unknown[]>(ws, { header: 1, blankrows: false })[0] ?? []) as unknown[]).map(h => String(h ?? "").trim()).filter(Boolean);
+        const missingCols = missingPayrollColumns(headerRow);
+        if (missingCols.length) { setParseError(`Missing required column(s): ${missingCols.join(", ")}. Nothing was loaded.`); return; }
 
         const norm = (k: string) => k.toLowerCase().replace(/[\s()%_-]/g, "");
         const rejects: string[] = [];
@@ -392,7 +401,21 @@ export default function PayrollPage() {
 
         for (const r of rows) {
           if (r.baseSalary == null) rejects.push(`CRDTS ${r.crdts}: Base Salary is missing`);
+          if (r.workingHours == null) rejects.push(`CRDTS ${r.crdts}: Working Hours is missing`);
+          if (r.totalDeductions == null) rejects.push(`CRDTS ${r.crdts}: Total Deductions is missing`);
+          if (r.netPay == null) rejects.push(`CRDTS ${r.crdts}: NET PAY is missing`);
         }
+        // A row that names an employee (alias / agent code) but has no CRDTS is an error, not something to
+        // drop silently. A totals/summary row (no name, or labelled "Total") is ignored.
+        const pick = (r0: Record<string, unknown>, key: string) => { const f = Object.keys(r0).find(k => norm(k) === norm(key)); return f ? String(r0[f] ?? "").trim() : ""; };
+        const namedNoCrdts = raw.filter(r0 => {
+          if (pick(r0, "CRDTS")) return false;
+          const label = pick(r0, "Alias") || pick(r0, "Agent Code") || pick(r0, "Agent Name");
+          return !!label && !/^(grand\s*)?totals?$/i.test(label);
+        }).length;
+        if (namedNoCrdts > 0) rejects.push(`${namedNoCrdts} named row(s) have no CRDTS`);
+        // Duplicate employees are refused ("last row wins" hid mistakes).
+        rejects.push(...findDuplicatePayrollRows(rows));
         if (rejects.length > 0) {
           setParseError(`${rejects.length} problem(s) found (unreadable hours/amounts or missing salary) — nothing was loaded. Fix the sheet and re-upload. ${rejects.slice(0, 6).join("; ")}${rejects.length > 6 ? ` … +${rejects.length - 6} more` : ""}`);
           return;
@@ -402,6 +425,7 @@ export default function PayrollPage() {
           return;
         }
         setParsedRows(rows);
+        setParsedColumns(headerRow);
       } catch {
         setParseError("Failed to parse the file. Please use the Python-generated payroll file.");
       }
@@ -752,13 +776,13 @@ export default function PayrollPage() {
                                 </Button>
                                 {r.paymentStatus === "paid" ? (
                                   <Button variant="ghost" size="sm" className="text-xs h-7 text-amber-600 hover:text-amber-700"
-                                    onClick={() => setStatusMutation.mutate({ id: r.id, status: "pending" })}
+                                    onClick={() => setStatusMutation.mutate({ id: r.id, status: "pending", idempotencyKey: idem.keyFor("setStatus", [r.id, "pending"]) })}
                                     disabled={setStatusMutation.isPending}>
                                     Unmark
                                   </Button>
                                 ) : (
                                   <Button variant="ghost" size="sm" className="text-xs h-7 text-emerald-600 hover:text-emerald-700"
-                                    onClick={() => setStatusMutation.mutate({ id: r.id, status: "paid" })}
+                                    onClick={() => setStatusMutation.mutate({ id: r.id, status: "paid", idempotencyKey: idem.keyFor("setStatus", [r.id, "paid"]) })}
                                     disabled={setStatusMutation.isPending}>
                                     Mark Paid
                                   </Button>
@@ -881,7 +905,7 @@ export default function PayrollPage() {
               <div className="flex items-center gap-2 flex-wrap">
                 <Button size="sm" disabled={bulkMarkPaid.isPending} onClick={() => {
                   if (confirm(`Mark ${selectedIds.size} agent(s) as fully paid?`))
-                    bulkMarkPaid.mutate({ ids: Array.from(selectedIds), month: bulkMonth });
+                    { const ids = Array.from(selectedIds).sort((a, b) => a - b); bulkMarkPaid.mutate({ ids, month: bulkMonth, idempotencyKey: idem.keyFor("bulkMarkPaid", [ids, bulkMonth]) }); }
                 }} className="text-white" style={{ background: "oklch(0.55 0.18 145)" }}>
                   ✓ Mark {selectedIds.size} fully paid
                 </Button>
@@ -901,7 +925,7 @@ export default function PayrollPage() {
                         const a = parseFloat(bulkPartialAmt);
                         if (!a || a <= 0) return toast.error("Enter a valid amount");
                         if (!confirm(`Pay EGP ${a.toLocaleString()} to each of ${selectedIds.size} agents?`)) return;
-                        bulkPartialPay.mutate({ ids: Array.from(selectedIds), amountEach: a, month: bulkMonth });
+                        { const ids = Array.from(selectedIds).sort((x, y) => x - y); bulkPartialPay.mutate({ ids, amountEach: a, month: bulkMonth, idempotencyKey: idem.keyFor("bulkPartialPay", [ids, a, bulkMonth]) }); }
                       }}>
                       {bulkPartialPay.isPending ? "Paying…" : "Pay"}
                     </Button>
@@ -954,11 +978,11 @@ export default function PayrollPage() {
                         <td className="px-3 py-2">
                           {r.paymentStatus !== "paid" && (
                             <div className="flex items-center gap-1">
-                              {partial && <Button size="sm" variant="outline" className="h-7 text-xs" disabled={payRemaining.isPending} onClick={() => payRemaining.mutate({ id: r.id })}>Pay remaining</Button>}
+                              {partial && <Button size="sm" variant="outline" className="h-7 text-xs" disabled={payRemaining.isPending} onClick={() => payRemaining.mutate({ id: r.id, idempotencyKey: idem.keyFor("payRemaining", [r.id]) })}>Pay remaining</Button>}
                               {partialId === r.id ? (
                                 <div className="flex items-center gap-1">
                                   <input type="number" placeholder="Amount" value={partialAmt} onChange={e => setPartialAmt(e.target.value)} className="w-24 h-7 border rounded px-2 text-xs bg-background" />
-                                  <Button size="sm" className="h-7 text-xs text-white" style={{ background: "oklch(0.55 0.18 145)" }} disabled={partialPay.isPending} onClick={() => { const a = parseFloat(partialAmt); if (!a || a <= 0) return toast.error("Enter a valid amount"); partialPay.mutate({ id: r.id, amountPaid: a }); }}>Pay</Button>
+                                  <Button size="sm" className="h-7 text-xs text-white" style={{ background: "oklch(0.55 0.18 145)" }} disabled={partialPay.isPending} onClick={() => { const a = parseFloat(partialAmt); if (!a || a <= 0) return toast.error("Enter a valid amount"); partialPay.mutate({ id: r.id, amountPaid: a, idempotencyKey: idem.keyFor("partialPay", [r.id, a]) }); }}>Pay</Button>
                                   <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => { setPartialId(null); setPartialAmt(""); }}>✕</Button>
                                 </div>
                               ) : (
@@ -1717,7 +1741,7 @@ export default function PayrollPage() {
                     Clear
                   </Button>
                   <Button
-                    onClick={() => uploadMutation.mutate({ month: uploadMonth, rows: parsedRows })}
+                    onClick={() => uploadMutation.mutate({ month: uploadMonth, columns: parsedColumns, rows: parsedRows as Array<ParsedRow & { baseSalary: number; workingHours: number; totalDeductions: number; netPay: number }> })}
                     disabled={uploadMutation.isPending}
                     className="gap-1.5"
                   >

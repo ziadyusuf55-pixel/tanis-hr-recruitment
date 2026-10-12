@@ -149,7 +149,7 @@ SELECT p.`traineeCode`, p.`agentName`, p.`startDate`, p.`endDate`,
 UPDATE `users` u
   JOIN `bd_users` b ON b.`openId` = u.`openId` AND b.`active` = 1
    SET u.`role` = 'bd'
- WHERE u.`role` IN ('user', 'viewer');
+ WHERE u.`role` = 'user';  -- never 'viewer': viewer = removed (Batch 6 item 7; forward fix in 0026)
 
 -- 12. Leave type gains 'unpaid' (sick / emergency / unpaid PTO approves WITHOUT touching a balance).
 SET @q = IF((SELECT COUNT(*) FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'leave_requests' AND COLUMN_NAME = 'leaveType' AND COLUMN_TYPE NOT LIKE '%unpaid%') > 0,

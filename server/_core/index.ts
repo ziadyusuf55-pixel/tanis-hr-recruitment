@@ -8,6 +8,9 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { resolveAgentSession } from "./agentAuth";
+import { installBodyParsers, createDocUploadHandler } from "./httpGuards";
+import { isSlackApprover, parseSlackApprovers } from "./policy";
+import { requestIdMiddleware } from "./requestContext";
 import { sdk } from "./sdk";
 import { ENV } from "./env";
 import { createHmac, timingSafeEqual, randomBytes } from "crypto";
@@ -127,7 +130,7 @@ const runScheduleSwapRevert = async () => {
   try {
     const { getDb } = await import("../db");
     const { scheduleChangeRequests, workforceAgents } = await import("../../drizzle/schema");
-    const { and, eq, isNull, lte, isNotNull } = await import("drizzle-orm");
+    const { and, eq, isNull, isNotNull, or } = await import("drizzle-orm");
     const db = await getDb();
     if (!db) throw new Error("Database unavailable"); // F15: an outage is a failure, not a no-op
     const { businessDateKey } = await import("./time");
@@ -138,6 +141,9 @@ const runScheduleSwapRevert = async () => {
         eq(scheduleChangeRequests.status, "approved"),
         isNull(scheduleChangeRequests.revertedAt),
         isNotNull(scheduleChangeRequests.swapWeekOf),
+        // Batch 6 item 12: only LEGACY swaps (which overwrote permanent off days and stored the originals)
+        // need reverting. New swaps are week overrides and expire on their own.
+        or(isNotNull(scheduleChangeRequests.requesterOrigOff1), isNotNull(scheduleChangeRequests.targetOrigOff1)),
       ));
     for (const swap of dueReverts) {
       if (!swap.swapWeekOf) continue;
@@ -330,96 +336,20 @@ async function startServer() {
     next();
   });
 
-  // ── Reject oversized bodies early (before JSON parse) — blocks memory bombs ──
-  app.use((req, res, next) => {
-    const ct = req.headers["content-type"] ?? "";
-    const isUpload = req.path.startsWith("/api/upload") || req.path.includes("upload-doc");
-    const limit = isUpload ? 52_428_800 : 524_288; // 50 MB for uploads, 512 KB for everything else
-    const claimed = parseInt(req.headers["content-length"] ?? "0", 10);
-    if (claimed > limit) {
-      res.status(413).json({ error: "Request body too large." });
-      return;
-    }
-    next();
-  });
-
-  // Body parser limits are per-route (the Content-Length pre-check above is advisory only —
-  // a chunked request carries none). Upload routes get 50 MB; everything else 512 KB.
-  const bigJson = express.json({ limit: "50mb", verify: (req, _res, buf) => { (req as unknown as { rawBody?: Buffer }).rawBody = buf; } });
-  const smallJson = express.json({ limit: "512kb", verify: (req, _res, buf) => { (req as unknown as { rawBody?: Buffer }).rawBody = buf; } });
-  app.use((req, res, next) => {
-    const isUpload = req.path.startsWith("/api/upload") || req.path.includes("upload-doc") || req.path.startsWith("/api/trpc");
-    // tRPC keeps 50 MB only for its three upload-ish procedures; everything else there is small too.
-    if (req.path.startsWith("/api/trpc")) {
-      const BIG = ["candidates.uploadCv", "candidates.bulkImport", "requests.uploadAttachment", "documents.uploadFile", "documents.uploadForAgent", "workforce.setMyAvatar", "payrollV2.uploadPayrollV2", "commission.upload", "commission.uploadLeaderboard", "coaching.upload", "cycleTracker.upload", "academy"];
-      const procs = req.path.slice("/api/trpc/".length).split(",");
-      const needsBig = procs.some(p => BIG.some(b => p.startsWith(b)));
-      return (needsBig ? bigJson : smallJson)(req, res, next);
-    }
-    return (isUpload ? bigJson : smallJson)(req, res, next);
-  });
+  app.use(requestIdMiddleware);
+  installBodyParsers(app);
   app.use(express.urlencoded({ limit: "512kb", extended: true }));
   // OAuth callback under /api/oauth/callback
   registerOAuthRoutes(app);
 
   // Legacy migration endpoints removed — use drizzle-kit migrate instead
 
-    // File upload endpoint for agent documents
-  app.post("/api/upload-doc", async (req, res) => {
-    try {
-      // Auth: a live agent session OR a staff login. Anonymous uploads are refused.
-      const agent = await resolveAgentSession(req);
-      let staff = null;
-      if (!agent) { try { staff = await sdk.authenticateRequest(req); } catch { staff = null; } }
-      if (!agent && !staff) { res.status(401).json({ error: "Login required" }); return; }
-      const ownerKey = agent ? agent.traineeCode : `staff-${staff?.openId ?? "unknown"}`;
-      const busboy = (await import("busboy")).default;
-      const MAX_FILE_SIZE = 5 * 1024 * 1024; // 5MB
-      const ALLOWED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp", "application/pdf", "image/gif"]);
-      const bb = busboy({ headers: req.headers, limits: { fileSize: MAX_FILE_SIZE } });
-      const chunks: Buffer[] = [];
-      let mimeType = "application/octet-stream";
-      let fileName = "upload";
-      let fileTooLarge = false;
-      let typeRejected = false;
-      bb.on("file", (_field: string, file: NodeJS.ReadableStream, info: { filename: string; mimeType: string }) => {
-        mimeType = info.mimeType;
-        fileName = info.filename || "upload";
-        if (!ALLOWED_TYPES.has(mimeType.toLowerCase())) { typeRejected = true; file.resume(); return; }
-        file.on("data", (chunk: Buffer) => chunks.push(chunk));
-        file.on("limit", () => { fileTooLarge = true; chunks.length = 0; });
-      });
-      bb.on("finish", async () => {
-        try {
-          if (typeRejected) { res.status(415).json({ error: "File type not allowed. Use JPEG, PNG, WebP, GIF, or PDF." }); return; }
-          if (fileTooLarge) { res.status(413).json({ error: "File too large. Maximum size is 5MB." }); return; }
-          const { storagePut } = await import("../storage");
-          const buf = Buffer.concat(chunks);
-          // Never trust the client's MIME: sniff the magic bytes.
-          const sniffed = buf.subarray(0, 4).toString("hex");
-          const magicOk =
-            (mimeType.startsWith("image/jpeg") || mimeType === "image/jpg") ? sniffed.startsWith("ffd8ff") :
-            mimeType === "image/png"  ? sniffed === "89504e47" :
-            mimeType === "image/gif"  ? sniffed.startsWith("474946") :
-            mimeType === "image/webp" ? buf.subarray(0, 4).toString("ascii") === "RIFF" && buf.subarray(8, 12).toString("ascii") === "WEBP" :
-            mimeType === "application/pdf" ? buf.subarray(0, 5).toString("ascii") === "%PDF-" : false;
-          if (!magicOk) { res.status(415).json({ error: "File content does not match its type." }); return; }
-          const EXT: Record<string, string> = { "image/jpeg": "jpg", "image/jpg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "application/pdf": "pdf" };
-          const ext = EXT[mimeType.toLowerCase()] ?? "bin";
-          const safeOwner = ownerKey.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 64);
-          const key = `agent-docs/${safeOwner}/${Date.now()}-${randomBytes(6).toString("hex")}.${ext}`;
-          const { url } = await storagePut(key, buf, mimeType);
-          res.json({ url, key });
-        } catch (err) {
-          res.status(500).json({ error: String(err) });
-        }
-      });
-      bb.on("error", (err: Error) => res.status(500).json({ error: String(err) }));
-      req.pipe(bb);
-    } catch (err) {
-      res.status(500).json({ error: String(err) });
-    }
-  });
+    // File upload endpoint for agent documents (Batch 6 item 10: one file, bounded request)
+  app.post("/api/upload-doc", createDocUploadHandler({
+    resolveAgent: resolveAgentSession,
+    authenticateStaff: (req) => sdk.authenticateRequest(req),
+    storagePut: async (key, buf, mime) => (await import("../storage")).storagePut(key, buf, mime),
+  }));
 
   // Google OAuth initiate route
   app.get("/api/oauth/google", async (req, res) => {
@@ -1189,15 +1119,18 @@ async function startServer() {
           if (reqRow) {
             const cHook = process.env.SLACK_ADMIN_WEBHOOK;
             const target = statusMap[rxn];
-            // Only approvers may decide by reaction. SLACK_APPROVER_USER_IDS = comma-separated Slack user IDs
-            // (U0123…). When set, reactions from anyone else are ignored (and noted in the channel).
-            const approvers = (process.env.SLACK_APPROVER_USER_IDS ?? "").split(",").map(x => x.trim()).filter(Boolean);
+            // Batch 6 item 4: FAIL CLOSED. Only Slack user IDs listed in SLACK_APPROVER_USER_IDS may decide
+            // by reaction; with the variable empty or unset, NO reaction changes any request.
             const reactor = String(ev.user ?? "");
-            if (approvers.length && !approvers.includes(reactor)) {
-              if (cHook) fetch(cHook, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: `:no_entry: <@${reactor}> is not an approver — reaction on *${reqRow.traineeCode}*'s request ignored.` }) }).catch(() => {});
+            if (!isSlackApprover(process.env.SLACK_APPROVER_USER_IDS, reactor)) {
+              const why = parseSlackApprovers(process.env.SLACK_APPROVER_USER_IDS).length
+                ? `<@${reactor}> is not an approver`
+                : "no Slack approvers are configured (SLACK_APPROVER_USER_IDS)";
+              console.warn(`[slack] reaction ignored on request ${reqRow.id}: ${why}`);
+              if (cHook) fetch(cHook, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ text: `:no_entry: Reaction on *${reqRow.traineeCode}*'s request ignored — ${why}. Decide it in the Hub.` }) }).catch(() => {});
               return;
             }
-            const decidedBy = approvers.length ? `Slack <@${reactor}>` : "Slack reaction";
+            const decidedBy = `Slack <@${reactor}>`;
             // Leave needs a casual/annual/unpaid classification, which a reaction can't carry — those must be
             // decided in the Hub. Everything else goes through the SAME decision helper as the Hub button,
             // so attendance exceptions and request status stay in step.

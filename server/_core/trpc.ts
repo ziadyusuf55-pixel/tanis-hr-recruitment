@@ -1,5 +1,6 @@
 import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
+import { allowedDuringForcedPasswordChange } from "./policy";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
 
@@ -72,15 +73,24 @@ export function requireRole(...roles: HubRole[]) {
 }
 
 /** Agent-portal login (cookie already verified + revocation-checked in context). */
-const requireAgentSession = t.middleware(async ({ ctx, next }) => {
+const PASSWORD_CHANGE_MSG = "You must change your password before using the portal.";
+const requireAgentSession = t.middleware(async ({ ctx, next, path }) => {
   if (!ctx.agent) throw new TRPCError({ code: "UNAUTHORIZED", message: "Agent login required" });
+  // Batch 6 item 8: a forced password change is enforced HERE, not just in the UI.
+  if (ctx.agent.mustChangePassword && !allowedDuringForcedPasswordChange(path)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: PASSWORD_CHANGE_MSG });
+  }
   return next({ ctx: { ...ctx, agent: ctx.agent } });
 });
 
 /** Agent-portal session OR a staff login — for shared read-only data (presence, leaderboard). */
-const requireAgentOrStaff = t.middleware(async ({ ctx, next }) => {
-  if (!ctx.agent && !(ctx.user && isStaff(ctx.user.role))) {
+const requireAgentOrStaff = t.middleware(async ({ ctx, next, path }) => {
+  const staffOk = !!(ctx.user && isStaff(ctx.user.role));
+  if (!ctx.agent && !staffOk) {
     throw new TRPCError({ code: "UNAUTHORIZED", message: "Login required" });
+  }
+  if (!staffOk && ctx.agent?.mustChangePassword && !allowedDuringForcedPasswordChange(path)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: PASSWORD_CHANGE_MSG });
   }
   return next({ ctx });
 });
