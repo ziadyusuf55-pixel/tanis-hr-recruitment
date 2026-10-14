@@ -298,7 +298,7 @@ async function startServer() {
     res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
     res.setHeader("Permissions-Policy", "camera=(), microphone=(), geolocation=()");
     res.setHeader("Content-Security-Policy",
-      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; connect-src 'self' https:; font-src 'self' https:;"
+      "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: https:; connect-src 'self' https:; font-src 'self' https:;"
     );
     if (process.env.NODE_ENV === "production") {
       res.setHeader("Strict-Transport-Security", "max-age=15552000; includeSubDomains");
@@ -601,7 +601,7 @@ async function startServer() {
       const hrs = (v: unknown): number | null => { const h = toDecimalHours(v); return h == null ? null : round2(h); };
       // Pay cycle = 26th→25th (same rule as the UI). OT on the 26th–31st lands in the NEXT cycle, not the calendar month.
       const mon = (d: string) => cycleKeyFor(d);
-      let inserted = 0, skipped = 0, invalid = 0;
+      let inserted = 0, skipped = 0, invalid = 0, updated = 0;
       const rejected: Array<{ row: number; reason: string }> = [];
       // Resolve each sheet CRDTS once per batch: the real trainee code for the
       // agentCode column, and the archived label when the holder already left
@@ -648,7 +648,23 @@ async function startServer() {
             eq(agentViolations.type, type),
             eq(agentViolations.category, category),
           )).limit(1);
-          if (existing.length) { skipped++; continue; }
+          // Batch 10 (OPS-05): a row the sheet already pushed is UPDATED (status, approver, hours, deduction) —
+          // a violation approved or rejected later in the sheet no longer stays "pending" in the Hub forever.
+          if (existing.length) {
+            const ex = existing[0]!;
+            const stU = s(r.status).toLowerCase();
+            // A blank / "pending" cell never undoes a decision already recorded.
+            const nextStatus = stU === "approved" ? "approved" : stU === "rejected" ? "rejected" : null;
+            const hU = hrs(r.hours);
+            const patch: Record<string, unknown> = {};
+            if (nextStatus && ex.status !== nextStatus) { patch.status = nextStatus; patch.approvedAt = nextStatus === "approved" ? (ex.approvedAt ?? now) : null; }
+            if (s(r.approvedBy) && s(r.approvedBy) !== (ex.approvedBy ?? null)) patch.approvedBy = s(r.approvedBy);
+            if (hU != null && Math.abs(hU - (parseFloat(String(ex.hours ?? "0")) || 0)) > 0.0001) patch.hours = String(hU);
+            if (Math.abs(n(r.deduction) - (parseFloat(String(ex.deduction ?? "0")) || 0)) > 0.0001) patch.deduction = String(n(r.deduction));
+            if (Object.keys(patch).length) { await db.update(agentViolations).set(patch as never).where(eq(agentViolations.id, ex.id)); updated++; }
+            else skipped++;
+            continue;
+          }
           const bits = [s(r.details)];
           // offenseNo may be "N/A" or any non-numeric string from a spreadsheet formula — guard it
           const rawOffenseNo = s(r.offenseNo);
@@ -688,7 +704,16 @@ async function startServer() {
             eq(cycleOT.date, date),
             eq(cycleOT.otType, otType),
           )).limit(1);
-          if (existing.length) { skipped++; continue; }
+          if (existing.length) {
+            // Batch 10 (OPS-05): corrected hours / amount on a re-push update the stored row.
+            const ex = existing[0]!;
+            const patch: Record<string, unknown> = {};
+            if (Math.abs(otHours - (parseFloat(String(ex.hours ?? "0")) || 0)) > 0.0001) patch.hours = String(otHours);
+            if (Math.abs(n(r.egp) - (parseFloat(String(ex.egpAmount ?? "0")) || 0)) > 0.0001) patch.egpAmount = String(n(r.egp));
+            if (Object.keys(patch).length) { await db.update(cycleOT).set(patch as never).where(eq(cycleOT.id, ex.id)); updated++; }
+            else skipped++;
+            continue;
+          }
           await db.insert(cycleOT).values({
             crdts, agentCode: agentCodeVal, alias: s(r.alias) || null,
             date, cycleKey: mon(date), otType,
@@ -702,7 +727,22 @@ async function startServer() {
             eq(coachingSessions.crdts, crdts),
             eq(coachingSessions.sessionDate, date),
           )).limit(1);
-          if (existing.length) { skipped++; continue; }
+          if (existing.length) {
+            // Batch 10 (OPS-05): status / hours / bonus changed in the sheet → update the stored session.
+            const ex = existing[0]!;
+            const stU = s(r.status).toLowerCase();
+            // Only an explicit approved / rejected in the sheet moves the status. A blank or "pending" cell never
+            // undoes a decision made in the Hub (coaching.updateStatus).
+            const nextStatus = stU === "approved" ? "approved" : stU === "rejected" ? "rejected" : null;
+            const hU = hrs(r.hours);
+            const patch: Record<string, unknown> = {};
+            if (nextStatus && (ex as { status?: string }).status !== nextStatus) patch.status = nextStatus;
+            if (hU != null && Math.abs(hU - (parseFloat(String(ex.coachingHours ?? "0")) || 0)) > 0.0001) patch.coachingHours = String(hU);
+            if (Math.abs(n(r.egp) - (parseFloat(String(ex.bonusAmount ?? "0")) || 0)) > 0.0001) patch.bonusAmount = String(n(r.egp));
+            if (Object.keys(patch).length) { await db.update(coachingSessions).set(patch as never).where(eq(coachingSessions.id, ex.id)); updated++; }
+            else skipped++;
+            continue;
+          }
           const st = s(r.status).toLowerCase();
           const cHours = hrs(r.hours);
           if (cHours == null) { invalid++; rejected.push({ row: i + 1, reason: `unreadable coaching hours "${s(r.hours)}"` }); continue; }
@@ -718,7 +758,7 @@ async function startServer() {
           inserted++;
         }
       }
-      res.json({ ok: true, kind, received: rows.length, inserted, skipped, invalid, rejected: rejected.slice(0, 50) });
+      res.json({ ok: true, kind, received: rows.length, inserted, updated, skipped, invalid, rejected: rejected.slice(0, 50) });
     } catch (err) {
       console.error("[/api/upload/logs] error:", err);
       res.status(500).json({ error: err instanceof Error ? err.message : "Upload failed" });

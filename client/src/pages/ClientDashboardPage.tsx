@@ -197,7 +197,8 @@ export default function ClientDashboardPage() {
       case "attendance_rate": return hasHours && attendanceRate != null ? attendanceRate + "%" : null;
       case "schedule_adherence": return hasHours && adherenceRate != null ? adherenceRate + "%" : null;
       case "unplanned_absence_rate": return hasHours && unplannedRate != null ? unplannedRate + "%" : null;
-      case "payroll_hr_issues": return "0";
+      // Batch 10 (OPS-04): nothing in the Hub counts payroll/HR issues — show "not tracked" instead of a made-up 0.
+      case "payroll_hr_issues": return null;
       default: return null;
     }
   };

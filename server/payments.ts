@@ -29,6 +29,8 @@ export type PaymentOutcome = {
   applied: number;
   owed: number;
   fullyPaid: boolean;
+  /** Batch 10: why a bulk action left this row alone (single-row actions throw instead). */
+  skipReason?: "already_paid" | "nothing_owed" | "overpaid" | "legacy_paid";
 };
 
 type Tx = any; // drizzle MySQL transaction
@@ -80,13 +82,30 @@ export async function applyPayment(tx: Tx, recordId: number, action: PaymentActi
       break;
     case "mark_paid":
     case "bulk_mark_paid":
-    case "pay_remaining":
+    case "pay_remaining": {
+      const bulk = action.kind === "bulk_mark_paid";
+      const skip = (reason: NonNullable<PaymentOutcome["skipReason"]>, fully: boolean): PaymentOutcome =>
+        ({ recordId, replayed: false, skipped: true, prevPaid, totalPaid: prevPaid, applied: 0, owed, fullyPaid: fully, skipReason: reason });
       // Already paid in full → nothing moves, no ledger row (re-clicking "paid" is not a payment).
-      if (row.paymentStatus === "paid" && Math.abs(prevPaid - owed) < 0.005) {
-        return { recordId, replayed: false, skipped: true, prevPaid, totalPaid: prevPaid, applied: 0, owed, fullyPaid: true };
+      if (row.paymentStatus === "paid" && Math.abs(prevPaid - owed) < 0.005) return skip("already_paid", true);
+      // Batch 10: a legacy row marked paid with no recorded amount is settled history — never pay it again.
+      if (row.paymentStatus === "paid" && prevPaid <= 0) {
+        if (bulk) return skip("legacy_paid", true);
+        throw new TRPCError({ code: "CONFLICT", message: "This month was marked paid before amounts were recorded. It is treated as settled and can't be paid again." });
+      }
+      // Batch 10 (FIN-10): nothing (or less than nothing) is owed — paying would record a zero/negative payment.
+      if (owed <= 0.005) {
+        if (bulk) return skip("nothing_owed", prevPaid >= owed - 0.005);
+        throw new TRPCError({ code: "BAD_REQUEST", message: `Nothing to pay: the amount owed is EGP ${owed.toFixed(2)}. Carry any deduction into next month instead.` });
+      }
+      // Batch 10 (FIN-03): already paid MORE than is now owed — "mark paid" must never lower what was paid.
+      if (prevPaid > owed + 0.005) {
+        if (bulk) return skip("overpaid", true);
+        throw new TRPCError({ code: "CONFLICT", message: `Overpaid by EGP ${(prevPaid - owed).toFixed(2)} (paid ${prevPaid.toFixed(2)}, now owed ${owed.toFixed(2)}). Recover it as a deduction next month — marking paid would erase it.` });
       }
       totalPaid = owed; // "paid" = the FULL amount owed (net + commission + adjustments)
       break;
+    }
     case "unmark_paid":
       if (row.paymentStatus !== "paid" && prevPaid === 0) {
         return { recordId, replayed: false, skipped: true, prevPaid, totalPaid: 0, applied: 0, owed, fullyPaid: false };

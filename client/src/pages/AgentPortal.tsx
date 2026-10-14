@@ -1187,8 +1187,23 @@ function PayrollTab({ theme }: { payroll?: unknown; theme: Theme }) {
             <span className="text-xs font-semibold px-3 py-1 rounded-full" style={{
               background: r.paymentStatus === "paid" ? "oklch(0.45 0.15 142 / 0.2)" : "oklch(0.65 0.18 55 / 0.2)",
               color: r.paymentStatus === "paid" ? "oklch(0.65 0.15 142)" : "oklch(0.75 0.18 55)",
-            }}>{r.paymentStatus === "paid" ? "✓ Paid" : "⏳ Pending"}</span>
+            }}>{r.paymentStatus === "paid" ? "✓ Paid" : (parseFloat(String((r as { amountPaid?: string | null }).amountPaid ?? 0)) > 0 ? "◐ Part-paid" : "⏳ Pending")}</span>
           </div>
+          {/* Batch 10 (FIN-23): what has actually been paid so far, and what is still due. */}
+          {(() => {
+            const paidSoFar = parseFloat(String((r as { amountPaid?: string | null }).amountPaid ?? 0)) || 0;
+            if (paidSoFar <= 0) return null;
+            const total = finalPay(r, ((r as { adjustments?: Array<{ type: string; amount: string | number }> }).adjustments ?? []));
+            const remaining = Math.max(0, Math.round((total - paidSoFar) * 100) / 100);
+            const paidAt = (r as { paidAt?: number | null }).paidAt;
+            return (
+              <div className="rounded-xl px-4 py-3 grid grid-cols-3 gap-2 text-xs" style={{ background: theme.cardBg, border: `1px solid ${theme.cardBorder}` }}>
+                <div><p style={{ color: theme.textFaint }}>Paid so far</p><p className="font-semibold text-sm" style={{ color: theme.text }}>{fmtEGP(String(paidSoFar.toFixed(2)))}</p></div>
+                <div><p style={{ color: theme.textFaint }}>Remaining</p><p className="font-semibold text-sm" style={{ color: remaining > 0 ? "oklch(0.75 0.18 55)" : theme.text }}>{fmtEGP(String(remaining.toFixed(2)))}</p></div>
+                <div><p style={{ color: theme.textFaint }}>Last paid on</p><p className="font-semibold text-sm" style={{ color: theme.text }}>{paidAt ? new Date(paidAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "Africa/Cairo" }) : "—"}</p></div>
+              </div>
+            );
+          })()}
 
           {/* Earnings */}
           <div className="rounded-xl overflow-hidden" style={{ background: theme.cardBg, border: `1px solid ${theme.cardBorder}` }}>

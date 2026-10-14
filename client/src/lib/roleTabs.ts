@@ -29,8 +29,12 @@ const EVERYTHING_BUT_SETTINGS = [
 
 const ROLE_PATHS: Record<string, string[]> = {
   manager: EVERYTHING_BUT_SETTINGS,
-  hr: ["/", ...HR_TABS, "/requests", "/training", "/business-development", "/my-profile"],
-  ops_manager: ["/", ...OPERATIONS, "/performance-reports", "/clients", "/training", "/requests", "/business-development", "/my-profile"],
+  // Batch 10 (OPS-06): + Time Tracking — the server already lets HR read and fix time records.
+  hr: ["/", ...HR_TABS, "/requests", "/training", "/business-development", "/my-profile", "/time-tracking"],
+  // Batch 10 (OPS-06): + Time Tracking, Leave Management, Agent Profiles — the server already lets ops managers
+  // fix time records and decide/cancel leave, but they had no page to do it from.
+  ops_manager: ["/", ...OPERATIONS, "/performance-reports", "/clients", "/training", "/requests", "/business-development", "/my-profile",
+    "/time-tracking", "/leave-management", "/agent-profiles"],
   // Team leads: Operations + HR (WITHOUT money pages) + BD
   team_lead: ["/", ...OPERATIONS, ...HR_NO_MONEY, ...EXTRAS, "/business-development", "/my-profile"],
   finance: ["/", ...MONEY, "/coaching-admin", "/my-profile"],

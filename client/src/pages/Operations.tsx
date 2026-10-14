@@ -4,6 +4,8 @@ import { useLocation, useSearch } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { ClientCampaignSelect, useResolveCampaignId } from "@/components/ClientCampaignSelect";
+import { clientForPickerValue } from "@shared/clientPicker";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
 import {
@@ -894,16 +896,10 @@ export default function Operations() {
   };
   const [editForm, setEditForm] = useState<EditForm>({});
   // Is the agent being edited (by its chosen campaign) under a position-based client?
-  const editIsPositionBased = (() => {
-    const camp = (campaigns as Campaign[]).find(c => String(c.id) === String(editForm.campaignId ?? ""));
-    const cl = camp ? (clients as ClientItem[]).find(x => x.id === camp.clientId) : null;
-    return !!cl?.positionBased;
-  })();
+  const editPickedClient = clientForPickerValue(String(editForm.campaignId ?? ""), clients as ClientItem[], campaigns as Campaign[]);
+  const editIsPositionBased = !!editPickedClient?.positionBased;
   // Managed positions for the client being edited (edit dialog) and for the selected client (cards / manage panel)
-  const editClientId = (() => {
-    const camp = (campaigns as Campaign[]).find(c => String(c.id) === String(editForm.campaignId ?? ""));
-    return camp?.clientId ?? null;
-  })();
+  const editClientId = editPickedClient?.id ?? null;
   const { data: editPositions = [] } = trpc.clients.positions.useQuery({ clientId: editClientId! }, { enabled: editIsPositionBased && editClientId != null });
   const [exitAgent, setExitAgent] = useState<WorkforceAgent | null>(null);
   const { data: pendingChecklistAgents = [] } = trpc.exit.pendingChecklist.useQuery();
@@ -1000,10 +996,8 @@ export default function Operations() {
   const EMPTY_ADD_FORM: AddAgentForm = { candidateId: '', traineeCode: '', fullName: '', alias: '', campaignId: '', shiftHours: '', teamLeader: '', offDay1: '', offDay2: '', dialerCredentials: '', jobTitle: '' };
   const [addAgentForm, setAddAgentForm] = useState<AddAgentForm>(EMPTY_ADD_FORM);
   // Client of the campaign picked in the Add Agent dialog (position-based → Position select, no Team Leader)
-  const addClient = (() => {
-    const camp = (campaigns as Campaign[]).find(c => String(c.id) === addAgentForm.campaignId);
-    return camp ? (clients as ClientItem[]).find(x => x.id === camp.clientId) ?? null : null;
-  })();
+  const addClient = clientForPickerValue(addAgentForm.campaignId, clients as ClientItem[], campaigns as Campaign[]);
+  const resolveCampaignId = useResolveCampaignId();
   const addIsPositionBased = !!addClient?.positionBased;
   const { data: addPositions = [] } = trpc.clients.positions.useQuery({ clientId: addClient?.id ?? 0 }, { enabled: addIsPositionBased });
   const { data: eligibleCandidates = [] } = trpc.workforce.getEligibleCandidates.useQuery(undefined, { enabled: addAgentDialog });
@@ -1158,28 +1152,40 @@ export default function Operations() {
       city: agent.city ?? "",
       profileLocked: agent.profileLocked ?? false,
       jobTitle: agent.jobTitle ?? "",
+      // Batch 10 (HR-03): these were shown but never loaded, so every save looked blank and nothing stuck.
+      ...({
+        contractEndDate: (agent as { contractEndDate?: string | null }).contractEndDate ?? "",
+        probationEndDate: (agent as { probationEndDate?: string | null }).probationEndDate ?? "",
+        isOnProbation: !!(agent as { isOnProbation?: boolean | null }).isOnProbation,
+        rehireEligible: (agent as { rehireEligible?: boolean | null }).rehireEligible ?? true,
+        rehireNote: (agent as { rehireNote?: string | null }).rehireNote ?? "",
+      } as Record<string, unknown>),
     });
     setEditDialog(true);
   };
 
-  const handleSaveAgent = () => {
+  const handleSaveAgent = async () => {
     if (!editingAgent) return;
+    // Batch 9: a client picked before it had a campaign → create/get its campaign first.
+    let resolvedCampaignId: number | undefined;
+    try { resolvedCampaignId = await resolveCampaignId(String(editForm.campaignId ?? "")); }
+    catch (e) { toast.error(getErrorMessage(e)); return; }
     // #5 — CRDTS reuse guard
     if (crdtsConflict) {
       if (!crdtsConflict.inactive) { toast.error("That CRDTS belongs to an active agent — free it up first."); return; }
       if (!crdtsOverride) { toast.error("Tick the reassign box to take this CRDTS from the previous (departed) holder."); return; }
       // Archive handover first — updateAgent fires only on success to avoid race condition
-      const agentPayload = buildAgentPayload();
+      const agentPayload = buildAgentPayload(resolvedCampaignId);
       archiveHandover.mutate(
         { crdts: (editForm.crdts ?? "").trim(), previousCode: (crdtsConflict as { holder: { traineeCode?: string } }).holder.traineeCode ?? undefined, newCode: editingAgent.traineeCode },
         { onSuccess: () => updateAgent.mutate(agentPayload) }
       );
       return;
     }
-    updateAgent.mutate(buildAgentPayload());
+    updateAgent.mutate(buildAgentPayload(resolvedCampaignId));
   };
 
-  const buildAgentPayload = () => {
+  const buildAgentPayload = (resolvedCampaignId?: number) => {
     if (!editingAgent) throw new Error("No editing agent");
     return {
       traineeCode: editingAgent.traineeCode,
@@ -1187,7 +1193,7 @@ export default function Operations() {
       alias: editForm.alias || undefined,
       email: editForm.email || undefined,
       phone: editForm.phone || undefined,
-      campaignId: editForm.campaignId ? Number(editForm.campaignId) : undefined,
+      campaignId: editForm.campaignId ? resolvedCampaignId : undefined,
       shiftHours: editForm.shiftHours || undefined,
       teamLeader: editForm.teamLeader || undefined,
       offDay1: editForm.offDay1 !== "" && editForm.offDay1 !== undefined ? Number(editForm.offDay1) : undefined,
@@ -1199,7 +1205,12 @@ export default function Operations() {
       workLocation: (editForm.workLocation as "office" | "wfh" | undefined) || undefined,
       nationalId: editForm.nationalId || undefined,
       nationalIdExpiry: editForm.nationalIdExpiry || undefined,
-      contractEndDate: (editForm as Record<string,unknown>).contractEndDate as string || undefined,
+      // Batch 10 (HR-03): sent as typed ("" clears on the server) so contract / probation / rehire edits are saved.
+      contractEndDate: (editForm as Record<string,unknown>).contractEndDate as string | undefined,
+      probationEndDate: (editForm as Record<string,unknown>).probationEndDate as string | undefined,
+      isOnProbation: (editForm as Record<string,unknown>).isOnProbation as boolean | undefined,
+      rehireEligible: (editForm as Record<string,unknown>).rehireEligible as boolean | undefined,
+      rehireNote: (editForm as Record<string,unknown>).rehireNote as string | undefined,
       dateOfBirth: editForm.dateOfBirth || undefined,
       gender: (editForm.gender as "male" | "female" | undefined) || undefined,
       nationality: editForm.nationality || undefined,
@@ -1928,14 +1939,14 @@ export default function Operations() {
               <Input value={editForm.alias ?? ""} onChange={e => setEditForm(f => ({ ...f, alias: e.target.value }))} />
             </div>
             <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">{editIsPositionBased ? "Client" : "Campaign"}</label>
-              <select className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-sm" value={editForm.campaignId ?? ""} onChange={e => setEditForm(f => ({ ...f, campaignId: e.target.value }))}>
-                <option value="">{editIsPositionBased ? "No client" : "No campaign"}</option>
-                {(campaigns as Campaign[]).map(c => {
-                  const cl = (clients as ClientItem[]).find(x => x.id === c.clientId);
-                  return <option key={c.id} value={c.id}>{cl?.positionBased ? `${cl.name}${c.name && c.name !== cl.name ? ` · ${c.name}` : ""}` : c.name}</option>;
-                })}
-              </select>
+              <label className="text-xs font-medium text-muted-foreground mb-1 block">Client / Campaign</label>
+              <ClientCampaignSelect
+                value={String(editForm.campaignId ?? "")}
+                onChange={v => setEditForm(f => ({ ...f, campaignId: v, ...(clientForPickerValue(v, clients as ClientItem[], campaigns as Campaign[])?.id !== editPickedClient?.id ? { jobTitle: "" } : {}) }))}
+                clients={clients as ClientItem[]}
+                campaigns={campaigns as Campaign[]}
+                placeholder="No client"
+              />
             </div>
             {editIsPositionBased && (
               <div>
@@ -2186,14 +2197,13 @@ export default function Operations() {
               <Input placeholder="e.g. Jordan" value={addAgentForm.alias} onChange={e => setAddAgentForm(f => ({ ...f, alias: e.target.value }))} />
             </div>
             <div>
-              <label className="text-xs font-medium text-muted-foreground mb-1 block">Campaign / Client</label>
-              <select className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-sm" value={addAgentForm.campaignId} onChange={e => setAddAgentForm(f => ({ ...f, campaignId: e.target.value, jobTitle: "" }))}>
-                <option value="">Select...</option>
-                {(campaigns as Campaign[]).map(c => {
-                  const cl = (clients as ClientItem[]).find(x => x.id === c.clientId);
-                  return <option key={c.id} value={c.id}>{cl?.positionBased ? `${cl.name} (positions)` : c.name}</option>;
-                })}
-              </select>
+              <label className="text-xs font-medium text-muted-foreground mb-1 block">Client / Campaign</label>
+              <ClientCampaignSelect
+                value={addAgentForm.campaignId}
+                onChange={v => setAddAgentForm(f => ({ ...f, campaignId: v, jobTitle: "" }))}
+                clients={clients as ClientItem[]}
+                campaigns={campaigns as Campaign[]}
+              />
             </div>
             {addIsPositionBased && (
               <div>
@@ -2241,17 +2251,20 @@ export default function Operations() {
             <Button
               className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5"
               disabled={createWorkforceAgent.isPending || !addAgentForm.traineeCode || !addAgentForm.fullName || !addAgentForm.candidateId}
-              onClick={() => {
+              onClick={async () => {
                 if (!addAgentForm.traineeCode.trim()) { toast.error("Trainee code required"); return; }
                 if (!addAgentForm.fullName.trim()) { toast.error("Full name required"); return; }
                 if (!addAgentForm.candidateId) { toast.error("Please select a candidate"); return; }
                 if (addIsPositionBased && !addAgentForm.jobTitle) { toast.error("Pick a position for this agent"); return; }
+                let addCampaignId: number | undefined;
+                try { addCampaignId = await resolveCampaignId(addAgentForm.campaignId); }
+                catch (e) { toast.error(getErrorMessage(e)); return; }
                 createWorkforceAgent.mutate({
                   traineeCode: addAgentForm.traineeCode.trim(),
                   candidateId: Number(addAgentForm.candidateId),
                   fullName: addAgentForm.fullName.trim(),
                   alias: addAgentForm.alias || undefined,
-                  campaignId: addAgentForm.campaignId ? Number(addAgentForm.campaignId) : undefined,
+                  campaignId: addCampaignId,
                   shiftHours: addAgentForm.shiftHours || undefined,
                   teamLeader: addIsPositionBased ? undefined : (addAgentForm.teamLeader || undefined),
                   jobTitle: addIsPositionBased ? (addAgentForm.jobTitle || undefined) : undefined,

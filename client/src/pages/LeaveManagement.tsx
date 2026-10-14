@@ -49,7 +49,12 @@ export default function LeaveManagement() {
   const decided = reqs.filter(r => r.status !== "pending").slice(0, 30);
 
   // Per-request chosen type before approving
-  const [types, setTypes] = useState<Record<number, "casual" | "annual">>({});
+  const [types, setTypes] = useState<Record<number, "casual" | "annual" | "unpaid">>({});
+  // Batch 10 (HR-10): HR can cancel an approved leave here (re-credits the days); it was server-only before.
+  const cancelLeave = trpc.leave.cancel.useMutation({
+    onSuccess: () => { toast.success("Leave cancelled — days returned to the balance"); utils.leave.listRequests.invalidate(); utils.leave.listBalances.invalidate(); },
+    onError: (e) => toast.error(e.message),
+  });
   const decide = trpc.leave.decide.useMutation({
     onSuccess: () => { utils.leave.listRequests.invalidate(); utils.leave.listBalances.invalidate(); toast.success("Decision saved"); },
     onError: (e) => toast.error(e.message),
@@ -114,10 +119,11 @@ export default function LeaveManagement() {
                     <td className="px-3 py-2">{r.days}</td>
                     <td className="px-3 py-2 text-muted-foreground max-w-[220px] truncate">{r.reason || "—"}</td>
                     <td className="px-3 py-2">
-                      <select className="border rounded px-1.5 py-1 text-xs bg-background" value={types[r.id] ?? ""} onChange={e => setTypes({ ...types, [r.id]: e.target.value as "casual" | "annual" })}>
+                      <select className="border rounded px-1.5 py-1 text-xs bg-background" value={types[r.id] ?? ""} onChange={e => setTypes({ ...types, [r.id]: e.target.value as "casual" | "annual" | "unpaid" })}>
                         <option value="">Pick…</option>
                         <option value="casual">عارضة (Casual)</option>
                         <option value="annual">اعتيادية (Annual)</option>
+                        <option value="unpaid">بدون أجر (Unpaid — no balance used)</option>
                       </select>
                     </td>
                     <td className="px-3 py-2 text-right space-x-1.5 whitespace-nowrap">
@@ -142,7 +148,13 @@ export default function LeaveManagement() {
                   <p key={r.id} className="text-xs flex items-center gap-2">
                     <Badge variant={r.status === "approved" ? "outline" : "destructive"} className="capitalize text-[10px]">{r.status}</Badge>
                     <span className="font-medium">{agentName(r.traineeCode, (r as Record<string,unknown>).requesterName as string | null)}</span> {r.startDate} → {r.endDate} ({r.days}d)
-                    {r.leaveType && <span className="text-muted-foreground">· {r.leaveType === "casual" ? "عارضة" : "اعتيادية"}</span>}
+                    {r.leaveType && <span className="text-muted-foreground">· {r.leaveType === "casual" ? "عارضة" : r.leaveType === "annual" ? "اعتيادية" : "بدون أجر"}</span>}
+                    {r.status === "approved" && (
+                      <button type="button" className="ml-auto text-[11px] text-red-600 hover:underline disabled:opacity-50" disabled={cancelLeave.isPending}
+                        onClick={() => { if (window.confirm(`Cancel this approved leave (${r.startDate} → ${r.endDate})? Casual/annual days go back to the balance.`)) cancelLeave.mutate({ id: r.id }); }}>
+                        Cancel leave
+                      </button>
+                    )}
                   </p>
                 ))}
               </div>

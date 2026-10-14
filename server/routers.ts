@@ -16,6 +16,7 @@ const SENSITIVE_AGENT_FIELDS = [
   "nationalId", "nationalIdExpiry", "dateOfBirth", "address",
   "emergencyContactName", "emergencyContactPhone", "emergencyContactRelation",
   "dialerCredentials",
+  "rehireNote", // Batch 10: carries the blacklist reason — HR / money roles only
 ] as const;
 function redactAgentRow<T extends Record<string, unknown>>(row: T, role?: string | null): T {
   if (canSeeMoney(role)) return row;
@@ -356,7 +357,12 @@ const batchesRouter = router({
 
     removeCandidate: staffProcedure
       .input(z.object({ batchId: z.number(), candidateId: z.number() }))
-      .mutation(({ input }) => removeCandidateFromBatch(input.batchId, input.candidateId)),
+      .mutation(async ({ input }) => {
+        await removeCandidateFromBatch(input.batchId, input.candidateId);
+        // Batch 10 (HR-11): out of training → out of the portal (unless they are already a live agent).
+        const { revokeTraineePortalAccess } = await import("./db");
+        await revokeTraineePortalAccess(input.candidateId);
+      }),
 
     /** Clear a trainee's ID (retires it — it can never be reused). Manual codes are no longer accepted. */
     setTraineeCode: staffProcedure
@@ -563,6 +569,12 @@ const candidatesRouter = router({
           const batch = await getCandidateBatch(input.id);
           if (batch) {
             await removeCandidateFromBatch(batch.id, input.id);
+          }
+          // Batch 10 (HR-11): rejected / blacklisted / sent back out of training → no more portal login.
+          // (Training is the last pipeline stage; someone who already has a live agent record keeps their login.)
+          {
+            const { revokeTraineePortalAccess } = await import("./db");
+            await revokeTraineePortalAccess(input.id);
           }
         }
         await logActivity({
@@ -920,7 +932,7 @@ const dashboardRouter = router({
     const [stats, prevStats, viol, ot, coaching, logouts, agents] = await Promise.all([
       db.select().from(cycleStats).where(eq(cycleStats.cycleKey, cycleKey)),
       db.select().from(cycleStats).where(eq(cycleStats.cycleKey, prevCycleKey)),
-      db.select().from(agentViolations).where(and(gte(agentViolations.date, cycleStartIso), lte(agentViolations.date, todayIso))),
+      db.select().from(agentViolations).where(and(gte(agentViolations.date, cycleStartIso), lte(agentViolations.date, todayIso))).then(rows => rows.filter(v => v.status !== "rejected")) /* Batch 10 (OPS-05): a rejected violation is not an offence */,
       db.select().from(cycleOT).where(and(eq(cycleOT.cycleKey, cycleKey), eq(cycleOT.status, "approved"))),
       db.select().from(coachingSessions).where(and(eq(coachingSessions.cycleKey, cycleKey), eq(coachingSessions.status, "approved"))),
       db.select().from(clientLogouts).where(eq(clientLogouts.cycleKey, cycleKey)),
@@ -1357,64 +1369,8 @@ const agentRouter = router({
       return getPayrollByCandidateId(input.candidateId);
     }),
 
-  upsertPayroll: roleProcedure("finance", "hr", "manager")
-    .input(z.object({
-      candidateId: z.number(),
-      month: z.string().regex(/^\d{4}-\d{2}$/),
-      grossSalary: z.number().nullable().optional(),
-      deductions: z.number().nullable().optional(),
-      netPay: z.number().nullable().optional(),
-      paymentDate: z.number().nullable().optional(),
-      status: z.enum(["pending", "paid", "on_hold"]).optional(),
-      notes: z.string().nullable().optional(),
-    }))
-    .mutation(async ({ input }) => {
-      await upsertPayrollRecordLegacy(input);
-      return { success: true };
-    }),
-
-  deletePayroll: staffProcedure
-    .input(z.object({ id: z.number() }))
-    .mutation(async ({ ctx, input }) => {
-      if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only admins can delete payroll records." });
-      await deletePayrollRecord(input.id);
-      await auditEntry(ctx.user, "delete_payroll_record", "payroll", String(input.id), JSON.stringify({ deletedBy: ctx.user.name ?? ctx.user.email }));
-      return { success: true };
-    }),
-
-  // Payroll Excel Upload procedures
-  uploadPayroll: roleProcedure("finance", "hr", "manager")
-    .input(z.object({
-      month: z.string().regex(/^\d{4}-\d{2}$/),
-      rows: z.array(z.object({
-        agentCode: z.string(),
-        agentName: z.string().optional().default(""),
-        baseSalary: z.number().nullable().optional(),
-        workingHours: z.number().nullable().optional(),
-        overtimeHours: z.number().nullable().optional(),
-        commission: z.number().nullable().optional(),
-        deductions: z.number().nullable().optional(),
-        netPay: z.number().nullable().optional(),
-      })),
-    }))
-    .mutation(async ({ input, ctx }) => {
-      const uploadedBy = ctx.user?.name ?? ctx.user?.email ?? "Unknown Admin";
-      const results = await upsertPayrollFromExcel(
-        input.rows.map(r => ({
-          agentCode: r.agentCode,
-          agentName: r.agentName ?? "",
-          month: input.month,
-          uploadedBy,
-          baseSalary: r.baseSalary ?? null,
-          workingHours: r.workingHours ?? null,
-          overtimeHours: r.overtimeHours ?? null,
-          commission: r.commission ?? null,
-          deductions: r.deductions ?? null,
-          netPay: r.netPay ?? null,
-        }))
-      );
-      return { success: true, count: results.length };
-    }),
+  // Batch 10 (FIN-13): the old payroll write endpoints (agent.upsertPayroll / deletePayroll / uploadPayroll /
+  // deletePayrollForMonth) were removed — they bypassed every payroll control and the UI no longer used them.
   getPayrollMonths: roleProcedure("finance", "hr", "manager")
     .query(async () => {
       return getPayrollMonths();
@@ -1423,19 +1379,6 @@ const agentRouter = router({
     .input(z.object({ month: z.string() }))
     .query(async ({ input }) => {
       return getPayrollByMonth(input.month);
-    }),
-  // Admin: delete all payroll rows for a specific month (undo a bad import)
-  deletePayrollForMonth: staffProcedure
-    .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
-    .mutation(async ({ ctx, input }) => {
-      if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only admins can delete payroll sheets." });
-      const { getDb } = await import("./db");
-      const { eq: eqOp } = await import("drizzle-orm");
-      const db = await getDb();
-      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { payrollRecords } = await import("../drizzle/schema");
-      const result = await db.delete(payrollRecords).where(eqOp(payrollRecords.month, input.month));
-      return { deleted: (result as { rowsAffected?: number }).rowsAffected ?? 0 };
     }),
   // Agent-facing payroll procedures
   getMyPayrollMonths: agentProcedure
@@ -1970,16 +1913,24 @@ const campaignsRouter = router({
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { workforceAgents } = await import("../drizzle/schema");
+      // Batch 10 (DATA-06): not only "active" — frozen / inactive agents and leavers still owed pay also point here,
+      // and would drop out of every client view if the campaign vanished under them.
       const [{ n }] = await db.select({ n: rawSql<number>`count(*)` }).from(workforceAgents)
-        .where(and(eq(workforceAgents.campaignId, input.id), eq(workforceAgents.agentStatus, "active")));
-      if (Number(n) > 0) throw new TRPCError({ code: "PRECONDITION_FAILED", message: `This campaign still has ${n} active agent(s). Transfer them first.` });
+        .where(and(eq(workforceAgents.campaignId, input.id),
+          rawSql`(${workforceAgents.agentStatus} NOT IN ('resigned','terminated','blacklisted') OR ${workforceAgents.salarySettled} = 0)`));
+      if (Number(n) > 0) throw new TRPCError({ code: "PRECONDITION_FAILED", message: `This campaign still has ${n} agent(s) on it (active, frozen, inactive, or a leaver not yet settled). Transfer or settle them first.` });
       await auditEntry(ctx.user, "delete_campaign", "campaign", String(input.id));
       return deleteCampaign(input.id);
     }),
 
   headcountForecast: staffProcedure
     .input(z.object({ campaignId: z.number(), days: z.number().int().min(1).max(90).optional() }))
-    .query(({ input }) => getHeadcountForecast(input.campaignId, input.days ?? 30)),
+    .query(async ({ input }) => {
+      // Batch 10 (OPS-08): honour one-week swaps exactly like the Operation Plan.
+      const __ovF = await loadScheduleOverrideMap();
+      return getHeadcountForecast(input.campaignId, input.days ?? 30,
+        (a, date, dow) => isOffWithOverride(a, { date, dayOfWeek: dow }, __ovF));
+    }),
 
 
   // Dynamic operation plan: 7-day grid (Mon-Sun) showing each agent's work/off status
@@ -2222,6 +2173,11 @@ const workforceRouter = router({
       if (ag.rehireEligible === false) {
         throw new TRPCError({ code: "BAD_REQUEST", message: `This agent is marked NOT eligible for rehire${ag.rehireNote ? ` — ${ag.rehireNote}` : ""}. Clear the flag on their HR profile first.` });
       }
+      // Batch 10 (DATA-07): a candidate blacklisted in Recruitment is never rehired, whatever the workforce record says.
+      if (ag.candidateId) {
+        const [cand] = await db.select({ status: candT.status }).from(candT).where(eq(candT.id, ag.candidateId)).limit(1);
+        if (cand?.status === "blacklisted") throw new TRPCError({ code: "BAD_REQUEST", message: "This person is blacklisted in Recruitment and cannot be rehired." });
+      }
       await db.update(workforceAgents)
         .set({ agentStatus: "active", isActive: true, updatedAt: new Date() })
         .where(eq(workforceAgents.traineeCode, input.traineeCode));
@@ -2230,6 +2186,13 @@ const workforceRouter = router({
         .where(and(eq(agentSeparations.agentCode, input.traineeCode), isNull(agentSeparations.appliedAt)));
       if (ag.candidateId) {
         try { await db.update(candT).set({ status: "hired", updatedAt: new Date() }).where(eq(candT.id, ag.candidateId)); } catch { /* label only */ }
+      }
+      // Batch 10 (HR-06): a rehire starts a fresh exit checklist — the old one (completed, cleared, settled)
+      // must not carry over to their next exit.
+      {
+        const { exitProcess } = await import("../drizzle/schema");
+        await db.update(exitProcess).set({ exitType: null, exitInterview: false, clearance: false, assetsReturned: false, lastWorkingDay: null, settlementDone: false, completedAt: null, updatedAt: Date.now() } as never)
+          .where(eq(exitProcess.traineeCode, input.traineeCode));
       }
       await auditEntry(ctx.user, "rehire_agent", "agent", input.traineeCode, JSON.stringify({ previousStatus: ag.agentStatus }));
       // Credentials were deleted at separation — the UI reminds HR to regenerate.
@@ -2311,7 +2274,19 @@ const workforceRouter = router({
       const { eq: eqGuard } = await import("drizzle-orm");
       const dbGuard = await getDb();
       if (dbGuard) {
-        const { workforceAgents: waTable } = await import("../drizzle/schema");
+        const { workforceAgents: waTable, candidates: candGuard } = await import("../drizzle/schema");
+        // Batch 10 (DATA-07): one person = one workforce record, and a blacklisted candidate is never hired.
+        {
+          const { and: andG, ne: neG } = await import("drizzle-orm");
+          const [cand] = await dbGuard.select({ status: candGuard.status }).from(candGuard).where(eqGuard(candGuard.id, input.candidateId)).limit(1);
+          if (!cand) throw new TRPCError({ code: "NOT_FOUND", message: "Candidate not found." });
+          if (cand.status === "blacklisted") throw new TRPCError({ code: "BAD_REQUEST", message: "This candidate is blacklisted and can't be hired." });
+          const [other] = await dbGuard.select({ traineeCode: waTable.traineeCode, agentStatus: waTable.agentStatus }).from(waTable)
+            .where(andG(eqGuard(waTable.candidateId, input.candidateId), neG(waTable.traineeCode, input.traineeCode))).limit(1);
+          if (other) {
+            throw new TRPCError({ code: "CONFLICT", message: `This person already has an agent record (${other.traineeCode}, ${other.agentStatus}). ${["resigned", "terminated", "inactive", "frozen"].includes(other.agentStatus ?? "") ? "Use Rehire on the Former Agents page" : "Edit that record"} instead of creating a second one.` });
+          }
+        }
         let existing = await dbGuard.select({
           fullName: waTable.fullName,
           agentStatus: waTable.agentStatus,
@@ -2333,6 +2308,10 @@ const workforceRouter = router({
           // (resigned/terminated/blacklisted) goes through workforce.rehire,
           // which checks rehire eligibility — this path used to reactivate them
           // unchecked and wipe alias/campaign.
+          // Batch 10 (DATA-08): never "restore" someone else's record under a new person's name.
+          if (ex.candidateId !== input.candidateId) {
+            throw new TRPCError({ code: "CONFLICT", message: `"${input.traineeCode}" belongs to ${ex.fullName}. Agent IDs can't be moved to a different person.` });
+          }
           if (ex.agentStatus !== "inactive") {
             throw new TRPCError({
               code: "CONFLICT",
@@ -2492,6 +2471,11 @@ const workforceRouter = router({
       const CLEARABLE = ["alias", "phone", "teamLeader", "dialerCredentials", "crdts", "nationalId", "nationalIdExpiry", "contractEndDate", "probationEndDate", "rehireNote", "dateOfBirth", "nationality", "jobTitle", "city", "address", "emergencyContactName", "emergencyContactPhone", "emergencyContactRelation"] as const;
       for (const k of CLEARABLE) {
         if ((rest as Record<string, unknown>)[k] === "") (rest as Record<string, unknown>)[k] = null;
+      }
+      // Fields a role can't SEE (redacted to null in the list) it can't CLEAR — otherwise saving the edit form
+      // would wipe them (the form loads null and sends it back as ""). Setting a new value still works.
+      if (!canSeeMoney(ctx.user?.role)) for (const k of SENSITIVE_AGENT_FIELDS) {
+        if ((rest as Record<string, unknown>)[k] === null) delete (rest as Record<string, unknown>)[k];
       }
       // Shift hours: store one canonical form ("9:00 AM - 5:00 PM") so Monthly Hours can always read it.
       if (rest.shiftHours !== undefined && rest.shiftHours.trim() !== "") {
@@ -3454,17 +3438,9 @@ const separationRouter = router({
     }))
     .mutation(async ({ input, ctx }) => {
       const adminName = ctx.user?.name ?? ctx.user?.email ?? "Unknown Admin";
-      // Revoke portal session as soon as resignation is approved
-      {
-        const { getDb: _rGdb } = await import("./db");
-        const { eq: _rEq } = await import("drizzle-orm");
-        const _rDb = await _rGdb();
-        if (_rDb) {
-          const { workforceAgents: _rWa } = await import("../drizzle/schema");
-          await _rDb.update(_rWa).set({ sessionRevokedAt: Date.now() } as never).where(_rEq(_rWa.traineeCode, input.agentCode));
-          invalidateAgentSessionCache(input.agentCode);
-        }
-      }
+      // Batch 10 (HR-17): no immediate logout. An agent working their notice keeps the portal (schedule, payslip,
+      // requests) until the last working day; the separation cascade removes access on that day — or right now
+      // when the last day has already passed (approveResignationRequest → alreadyDue).
       // Look up the request to get the reason
       const req = await getAgentRequestById(input.requestId);
       if (!req) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
@@ -3719,7 +3695,7 @@ const payrollV2Router = router({
       }
 
       if ((batch as { skippedPaid?: number }).skippedPaid) {
-        warnings.push({ crdts: "—", type: "skipped_paid", message: `${(batch as { skippedPaid?: number }).skippedPaid} row(s) skipped: already marked PAID. Unmark them first if a correction is intended.` });
+        warnings.push({ crdts: "—", type: "skipped_paid", message: `${(batch as { skippedPaid?: number }).skippedPaid} row(s) skipped: already PAID and were left unchanged. To correct a paid month, edit the row or add an adjustment — what was already paid is kept, and only the difference becomes due.` });
       }
       await auditEntry(ctx.user, "upload_payroll_v2", "payroll", input.month, JSON.stringify({ rows: input.rows.length, created: (batch as { created?: number }).created ?? null, updated: (batch as { updated?: number }).updated ?? null, skippedPaid: (batch as { skippedPaid?: number }).skippedPaid ?? 0 }));
       return { success: true, count: input.rows.length, commissionCycle: "", commissionAttached: 0, warnings: [...dupWarnings, ...warnings] };
@@ -3730,13 +3706,20 @@ const payrollV2Router = router({
     .query(({ input }) => getPayrollStatusPage(input.month)),
 
   setStatus: roleProcedure("finance", "hr", "manager")
-    .input(z.object({ id: z.number().int().positive(), status: z.enum(["pending", "paid"]), idempotencyKey: idempotencyKeySchema }))
+    .input(z.object({
+      id: z.number().int().positive(), status: z.enum(["pending", "paid"]), idempotencyKey: idempotencyKeySchema,
+      /** Batch 10 (FIN-01): "Reverse payment" (status → pending) clears what was paid, so it needs a reason. */
+      reason: z.string().trim().max(300).optional(),
+    }))
     .mutation(async ({ input, ctx }) => {
+      if (input.status === "pending" && (input.reason ?? "").length < 5) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Reversing a payment needs a reason (at least 5 characters). To correct an amount, edit the row or add an adjustment instead — that keeps what was already paid." });
+      }
       const out = await runPaymentTx(async (tx) => {
         const { applyPayment } = await import("./payments");
         return applyPayment(tx, input.id, { kind: input.status === "paid" ? "mark_paid" : "unmark_paid" }, input.idempotencyKey, ctx.user);
       });
-      if (!out.replayed) await auditEntry(ctx.user, input.status === "paid" ? "mark_paid" : "mark_unpaid", "payroll", String(input.id), JSON.stringify({ key: input.idempotencyKey }), { before: { amountPaid: out.prevPaid }, after: { amountPaid: out.totalPaid, owed: out.owed } });
+      if (!out.replayed) await auditEntry(ctx.user, input.status === "paid" ? "mark_paid" : "reverse_payment", "payroll", String(input.id), JSON.stringify({ key: input.idempotencyKey, reason: input.reason ?? null }), { before: { amountPaid: out.prevPaid }, after: { amountPaid: out.totalPaid, owed: out.owed } });
       return { ok: true, replayed: out.replayed };
     }),
 
@@ -3858,8 +3841,11 @@ const payrollV2Router = router({
       });
       const replayed = outs.every(o => o.replayed);
       const paidBy = ctx.user.name ?? ctx.user.email ?? "Unknown Admin";
-      if (!replayed) await auditEntry(ctx.user, "bulk_mark_paid", "payroll", input.month, JSON.stringify({ ids, count: ids.length, paidBy, key: input.idempotencyKey }), { after: outs.map(o => ({ id: o.recordId, before: o.prevPaid, after: o.totalPaid })) });
-      return { ok: true, count: ids.length, paidBy, replayed };
+      // Batch 10: rows that were left alone, and why (overpaid / nothing owed / legacy-paid / already paid).
+      const skipped = outs.filter(o => o.skipped).map(o => ({ id: o.recordId, reason: o.skipReason ?? "already_paid", owed: o.owed, paid: o.prevPaid }));
+      const count = outs.filter(o => !o.skipped).length;
+      if (!replayed) await auditEntry(ctx.user, "bulk_mark_paid", "payroll", input.month, JSON.stringify({ ids, count, skipped: skipped.length, paidBy, key: input.idempotencyKey }), { after: outs.map(o => ({ id: o.recordId, before: o.prevPaid, after: o.totalPaid })) });
+      return { ok: true, count, skipped, paidBy, replayed };
     }),
 
   /** Bulk partial pay — a fixed amount to each selected agent (idempotent, ledgered, row-locked). */
@@ -3955,7 +3941,14 @@ const payrollV2Router = router({
         return allAdj.filter(a => adjMatchesIdentity(a.crdts, identity));
       };
       const totalFinalPay = rows.reduce((s, r) => s + calcFinalPay(r, adjFor(r)), 0);
-      const totalPaidAmount = rows.reduce((s, r) => s + (r.paymentStatus === "paid" ? calcFinalPay(r, adjFor(r)) : n((r as Record<string, unknown>).amountPaid)), 0);
+      // Batch 10 (FIN-15): ONE "paid" rule, identical to the Status tab — the money that actually left
+      // (amountPaid, partials included); only legacy rows marked paid with no recorded amount count as their total.
+      const paidOfRow = (r: typeof rows[number]) => {
+        const amt = n((r as Record<string, unknown>).amountPaid);
+        if (amt > 0) return amt;
+        return r.paymentStatus === "paid" ? calcFinalPay(r, adjFor(r)) : 0;
+      };
+      const totalPaidAmount = rows.reduce((s, r) => s + paidOfRow(r), 0);
       const totalOutstanding = Math.max(0, totalFinalPay - totalPaidAmount);
       // Highest earner
       const sorted = [...rows].sort((a, b) => n(b.netPay) - n(a.netPay));
@@ -3987,10 +3980,21 @@ const payrollV2Router = router({
       const { eq: eqOp } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { payrollRecords } = await import("../drizzle/schema");
+      const { payrollRecords, paymentEvents } = await import("../drizzle/schema");
+      // Batch 10 (FIN-12): a month that has money paid against it can't be deleted — that would erase paid
+      // history and leave the payment ledger pointing at nothing. Unpaid rows (a bad import) still can.
+      const { sql: sqlOp, inArray: inArr } = await import("drizzle-orm");
+      const monthRows = await db.select({ id: payrollRecords.id, paymentStatus: payrollRecords.paymentStatus, amountPaid: payrollRecords.amountPaid })
+        .from(payrollRecords).where(eqOp(payrollRecords.month, input.month));
+      const ids = monthRows.map(r => r.id);
+      const withMoney = monthRows.filter(r => r.paymentStatus === "paid" || (parseFloat(String(r.amountPaid ?? "0")) || 0) > 0).length;
+      const [ev] = ids.length ? await db.select({ c: sqlOp<number>`COUNT(*)` }).from(paymentEvents).where(inArr(paymentEvents.payrollRecordId, ids)) : [{ c: 0 }];
+      if (withMoney > 0 || Number(ev?.c ?? 0) > 0) {
+        throw new TRPCError({ code: "CONFLICT", message: `${input.month} has ${withMoney} row(s) with payments recorded. A month with payments can't be deleted — correct rows individually instead.` });
+      }
       const result = await db.delete(payrollRecords).where(eqOp(payrollRecords.month, input.month));
-      await auditEntry(ctx.user, "delete_payroll_month", "payroll", input.month, JSON.stringify({ deleted: (result as { rowsAffected?: number }).rowsAffected ?? 0 }));
-      return { deleted: (result as { rowsAffected?: number }).rowsAffected ?? 0 };
+      await auditEntry(ctx.user, "delete_payroll_month", "payroll", input.month, JSON.stringify({ deleted: affectedRows(result) }));
+      return { deleted: affectedRows(result) };
     }),
 });
 // ─── Orientation Router ────────────────────────────────────────────────────────
@@ -4202,7 +4206,7 @@ const academyRouter = router({
     // Look back over the last 60 days — recent enough to be actionable.
     const since = new Date(Date.now() - 60 * 864e5).toISOString().slice(0, 10);
     const [viol, logouts, coaching, agents, courses] = await Promise.all([
-      db.select().from(agentViolations).where(gte(agentViolations.date, since)),
+      db.select().from(agentViolations).where(gte(agentViolations.date, since)).then(rows => rows.filter(v => v.status !== "rejected")) /* Batch 10 (OPS-05): a rejected violation is not an offence */,
       db.select().from(clientLogouts).where(gte(clientLogouts.date, since)),
       db.select().from(coachingSessions).where(gte(coachingSessions.sessionDate, since)),
       db.select().from(workforceAgents),
@@ -5127,10 +5131,10 @@ const cycleTrackerRouter = router({
         db.delete(coachingSessions).where(eqOp(coachingSessions.sessionDate, input.date)),
       ]);
       const total = (
-        ((statsRes as { rowsAffected?: number }).rowsAffected ?? 0) +
-        ((dedRes as { rowsAffected?: number }).rowsAffected ?? 0) +
-        ((otRes as { rowsAffected?: number }).rowsAffected ?? 0) +
-        ((coachRes as { rowsAffected?: number }).rowsAffected ?? 0)
+        (affectedRows(statsRes)) +
+        (affectedRows(dedRes)) +
+        (affectedRows(otRes)) +
+        (affectedRows(coachRes))
       );
       return { deleted: total };
     }),
@@ -5150,10 +5154,10 @@ const cycleTrackerRouter = router({
         db.delete(coachingSessions).where(eqOp(coachingSessions.cycleKey, input.cycleKey)),
       ]);
       const total = (
-        ((statsRes as { rowsAffected?: number }).rowsAffected ?? 0) +
-        ((dedRes as { rowsAffected?: number }).rowsAffected ?? 0) +
-        ((otRes as { rowsAffected?: number }).rowsAffected ?? 0) +
-        ((coachRes as { rowsAffected?: number }).rowsAffected ?? 0)
+        (affectedRows(statsRes)) +
+        (affectedRows(dedRes)) +
+        (affectedRows(otRes)) +
+        (affectedRows(coachRes))
       );
             return { deleted: total };
     }),
@@ -5550,7 +5554,7 @@ const coachingRouter = router({
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { coachingSessions } = await import("../drizzle/schema");
       const result = await db.delete(coachingSessions).where(eqOp(coachingSessions.cycleKey, input.cycleKey));
-      return { deleted: (result as { rowsAffected?: number }).rowsAffected ?? 0 };
+      return { deleted: affectedRows(result) };
     }),
 
   // Get coaching bonus total for an agent in a cycle (for payslip)
@@ -6612,16 +6616,17 @@ const commissionRouter = router({
               uploadedAt: sql`VALUES(uploadedAt)`,
             },
           });
-          // Auto-sync commission into matching payroll record (same crdts + paymentCycle = month)
-          try {
-            const { payrollRecords } = await import("../drizzle/schema");
-            const { sql: sqlFn } = await import("drizzle-orm");
-            await db.update(payrollRecords)
-              .set({ commissionEgp: String(row.commissionEgp), recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-              .where(sqlFn`${payrollRecords.crdts} = ${rowCrdts} AND ${payrollRecords.month} = ${input.paymentCycle}`);
-            const { recomputePaymentStatusByCrdtsMonth } = await import("./db");
-            await recomputePaymentStatusByCrdtsMonth(rowCrdts, input.paymentCycle);
-          } catch { /* non-fatal: payroll record may not exist yet */ }
+          // Sync into the matching payroll row (same CRDTS + cycle). Batch 10 (FIN-04): never onto a PAID month.
+          const { writeCommissionToPayroll } = await import("./db");
+          const synced = await db.transaction(tx => writeCommissionToPayroll(tx as never, rowCrdts, input.paymentCycle, String(row.commissionEgp)));
+          if (synced.status === "paid") {
+            const was = synced.before.map(b => b.commissionEgp ?? "0").join(", ");
+            if (synced.before.some(b => Math.abs(parseFloat(b.commissionEgp ?? "0") - row.commissionEgp) > 0.005)) {
+              warnings.push({ crdts: row.crdts, type: "payroll_already_paid", message: `Payroll ${input.paymentCycle} is already PAID (it carries ${was} EGP commission). Not changed — add the difference as an adjustment in the next open month.` });
+            }
+          } else if (synced.status === "no_row") {
+            warnings.push({ crdts: row.crdts, type: "no_payroll_row", message: `No payroll row yet for ${input.paymentCycle} — the commission is saved and must be on that month's payroll file (or re-uploaded after it).` });
+          }
           count++;
         } catch (err) {
           warnings.push({ crdts: row.crdts, type: "insert_error", message: String(err) });
@@ -6637,26 +6642,26 @@ const commissionRouter = router({
       id: z.number(),
       commissionEgp: z.number().min(0),
     }))
-    .mutation(async ({ input }) => {
-      const { getDb } = await import("./db");
+    .mutation(async ({ input, ctx }) => {
+      const { getDb, writeCommissionToPayroll } = await import("./db");
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { commissions, payrollRecords } = await import("../drizzle/schema");
-      // Update commission record
-      await db.update(commissions).set({ commissionEgp: String(input.commissionEgp) }).where(eq(commissions.id, input.id));
-      // Sync to matching payroll record if exists (match by crdts + paymentCycle)
-      const comm = await db.select().from(commissions).where(eq(commissions.id, input.id)).limit(1);
-      if (comm[0]) {
-        const { crdts, paymentCycle } = comm[0];
-        if (crdts && paymentCycle) {
-          const { sql: sqlFn } = await import("drizzle-orm");
-          await db.update(payrollRecords)
-            .set({ commissionEgp: String(input.commissionEgp), recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-            .where(sqlFn`${payrollRecords.crdts} = ${crdts} AND ${payrollRecords.month} = ${paymentCycle}`);
-        }
-      }
-      return { ok: true };
+      const { commissions } = await import("../drizzle/schema");
+      // Batch 10 (FIN-04): one transaction; refused when that payroll month is already paid; audited.
+      const res = await db.transaction(async (tx) => {
+        const [comm] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
+        if (!comm) throw new TRPCError({ code: "NOT_FOUND", message: "Commission record not found" });
+        const sync = comm.crdts && comm.paymentCycle
+          ? await writeCommissionToPayroll(tx as never, comm.crdts, comm.paymentCycle, String(input.commissionEgp))
+          : { status: "no_row" as const, ids: [], before: [] };
+        if (sync.status === "paid") throw new TRPCError({ code: "CONFLICT", message: `Payroll ${comm.paymentCycle} for ${comm.crdts} is already paid (or part-paid and this lowers it). Add the difference as an adjustment in the next open month instead.` });
+        await tx.update(commissions).set({ commissionEgp: String(input.commissionEgp) }).where(eq(commissions.id, input.id));
+        return { comm, sync };
+      });
+      await auditEntry(ctx.user, "commission_update", "commission", String(input.id), JSON.stringify({ crdts: res.comm.crdts, cycle: res.comm.paymentCycle, payrollRows: res.sync.ids }),
+        { before: { commissionEgp: res.comm.commissionEgp }, after: { commissionEgp: String(input.commissionEgp) } });
+      return { ok: true, payrollSynced: res.sync.status === "updated" };
     }),
 
   // Change the payment cycle (and performance month) on an existing commission record
@@ -6666,36 +6671,35 @@ const commissionRouter = router({
       newPaymentCycle: z.string().regex(/^\d{4}-\d{2}$/),
       newPerformanceMonth: z.string().optional(),
     }))
-    .mutation(async ({ input }) => {
-      const { getDb } = await import("./db");
+    .mutation(async ({ input, ctx }) => {
+      const { getDb, writeCommissionToPayroll, payrollMonthIsPaid } = await import("./db");
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { commissions, payrollRecords } = await import("../drizzle/schema");
-      // Fetch old record to clean up old payroll sync
-      const old = await db.select().from(commissions).where(eq(commissions.id, input.id)).limit(1);
-      if (!old[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Commission record not found" });
-      const { crdts, paymentCycle: oldCycle, commissionEgp } = old[0];
-      // Remove commission from OLD payroll record
-      if (crdts && oldCycle) {
-        const { sql: sqlFn } = await import("drizzle-orm");
-        await db.update(payrollRecords)
-          .set({ commissionEgp: "0", recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-          .where(sqlFn`${payrollRecords.crdts} = ${crdts} AND ${payrollRecords.month} = ${oldCycle}`);
-      }
-      // Update commission record to new cycle
-      await db.update(commissions).set({
-        paymentCycle: input.newPaymentCycle,
-        ...(input.newPerformanceMonth ? { performanceMonth: input.newPerformanceMonth } : {}),
-      }).where(eq(commissions.id, input.id));
-      // Sync to NEW payroll record
-      if (crdts) {
-        const { sql: sqlFn } = await import("drizzle-orm");
-        await db.update(payrollRecords)
-          .set({ commissionEgp: commissionEgp ?? "0", recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-          .where(sqlFn`${payrollRecords.crdts} = ${crdts} AND ${payrollRecords.month} = ${input.newPaymentCycle}`);
-      }
-      return { ok: true };
+      const { commissions } = await import("../drizzle/schema");
+      // Batch 10 (FIN-04): both payroll months must be unpaid; one transaction; audited.
+      const res = await db.transaction(async (tx) => {
+        const [old] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
+        if (!old) throw new TRPCError({ code: "NOT_FOUND", message: "Commission record not found" });
+        const { crdts, paymentCycle: oldCycle, commissionEgp } = old;
+        if (crdts && oldCycle && await payrollMonthIsPaid(tx as never, crdts, oldCycle)) {
+          throw new TRPCError({ code: "CONFLICT", message: `Payroll ${oldCycle} for ${crdts} is already paid — this commission was paid with it and can't be moved.` });
+        }
+        if (crdts && await payrollMonthIsPaid(tx as never, crdts, input.newPaymentCycle)) {
+          throw new TRPCError({ code: "CONFLICT", message: `Payroll ${input.newPaymentCycle} for ${crdts} is already paid — pick an open month.` });
+        }
+        if (crdts && oldCycle) mustSyncCommission(await writeCommissionToPayroll(tx as never, crdts, oldCycle, "0"), crdts, oldCycle);
+        await tx.update(commissions).set({
+          paymentCycle: input.newPaymentCycle,
+          ...(input.newPerformanceMonth ? { performanceMonth: input.newPerformanceMonth } : {}),
+        }).where(eq(commissions.id, input.id));
+        const sync = crdts ? await writeCommissionToPayroll(tx as never, crdts, input.newPaymentCycle, commissionEgp ?? "0") : null;
+        if (crdts) mustSyncCommission(sync, crdts, input.newPaymentCycle);
+        return { old, sync };
+      });
+      await auditEntry(ctx.user, "commission_change_cycle", "commission", String(input.id), JSON.stringify({ crdts: res.old.crdts }),
+        { before: { paymentCycle: res.old.paymentCycle, performanceMonth: res.old.performanceMonth }, after: { paymentCycle: input.newPaymentCycle, performanceMonth: input.newPerformanceMonth ?? res.old.performanceMonth } });
+      return { ok: true, payrollSynced: res.sync?.status === "updated" };
     }),
 
   // #8 — BULK move an ENTIRE commission cycle (all records + leaderboard rows) to a
@@ -6707,22 +6711,28 @@ const commissionRouter = router({
       toCycle: z.string().regex(/^\d{4}-\d{2}$/),
       newPerformanceMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
     }))
-    .mutation(async ({ input }) => {
-      const { getDb } = await import("./db");
-      const { eq, and } = await import("drizzle-orm");
+    .mutation(async ({ input, ctx }) => {
+      const { getDb, writeCommissionToPayroll, payrollMonthIsPaid } = await import("./db");
+      const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       if (input.fromCycle === input.toCycle) throw new TRPCError({ code: "BAD_REQUEST", message: "From and To cycles are the same." });
-      const { commissions, commissionLeaderboard, payrollRecords } = await import("../drizzle/schema");
+      const { commissions, commissionLeaderboard } = await import("../drizzle/schema");
       // 1. Records being moved
       const recs = await db.select().from(commissions).where(eq(commissions.paymentCycle, input.fromCycle));
-      // Wrap all 5 writes in a transaction — if any step fails, all roll back atomically
+      // Batch 10 (FIN-04): refuse the whole move if any affected payroll month is already paid.
+      const paidBlockers: string[] = [];
+      for (const rec of recs) {
+        if (await payrollMonthIsPaid(db as never, rec.crdts, input.fromCycle)) paidBlockers.push(`${rec.crdts} (${input.fromCycle})`);
+        else if (await payrollMonthIsPaid(db as never, rec.crdts, input.toCycle)) paidBlockers.push(`${rec.crdts} (${input.toCycle})`);
+      }
+      if (paidBlockers.length) {
+        throw new TRPCError({ code: "CONFLICT", message: `Can't move: payroll is already paid for ${paidBlockers.slice(0, 5).join(", ")}${paidBlockers.length > 5 ? ` and ${paidBlockers.length - 5} more` : ""}. Correct those with adjustments in the next open month.` });
+      }
+      // Wrap all writes in a transaction — if any step fails, all roll back atomically
       await db.transaction(async (tx) => {
         // 2. Clear commission off the OLD cycle's payroll records
-        for (const rec of recs) {
-          await tx.update(payrollRecords).set({ commissionEgp: "0", recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-            .where(and(eq(payrollRecords.crdts, rec.crdts), eq(payrollRecords.month, input.fromCycle)));
-        }
+        for (const rec of recs) mustSyncCommission(await writeCommissionToPayroll(tx as never, rec.crdts, input.fromCycle, "0"), rec.crdts, input.fromCycle);
         // 3. Move the commission records to the new pay cycle
         await tx.update(commissions).set({
           paymentCycle: input.toCycle,
@@ -6732,11 +6742,10 @@ const commissionRouter = router({
         await tx.update(commissionLeaderboard).set({ cycleKey: input.toCycle })
           .where(eq(commissionLeaderboard.cycleKey, input.fromCycle));
         // 5. Apply commission onto the NEW cycle's payroll records (if that payroll exists yet)
-        for (const rec of recs) {
-          await tx.update(payrollRecords).set({ commissionEgp: rec.commissionEgp ?? "0", recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-            .where(and(eq(payrollRecords.crdts, rec.crdts), eq(payrollRecords.month, input.toCycle)));
-        }
+        for (const rec of recs) mustSyncCommission(await writeCommissionToPayroll(tx as never, rec.crdts, input.toCycle, rec.commissionEgp ?? "0"), rec.crdts, input.toCycle);
       });
+      await auditEntry(ctx.user, "commission_reassign_cycle", "commission_cycle", input.fromCycle, JSON.stringify({ moved: recs.length }),
+        { before: { cycle: input.fromCycle }, after: { cycle: input.toCycle, performanceMonth: input.newPerformanceMonth ?? null } });
       return { ok: true, moved: recs.length, from: input.fromCycle, to: input.toCycle };
     }),
 
@@ -6788,9 +6797,21 @@ const commissionRouter = router({
       const { eq, or } = await import("drizzle-orm");
       const agent = await getWorkforceAgentByCode(ctx.agent.traineeCode);
       const crdts = agent?.crdts || ctx.agent.traineeCode;
-      return db.select().from(commissions)
+      const rows = await db.select().from(commissions)
         .where(or(eq(commissions.crdts, crdts), eq(commissions.crdts, ctx.agent.traineeCode)))
         .orderBy(commissions.paymentCycle);
+      // Batch 10 (FIN-07): a commission is "upcoming" only until the payroll month it rides on is paid.
+      // Nothing marks commission rows paid, so without this every past commission showed as "due" forever.
+      const { payrollRecords } = await import("../drizzle/schema");
+      const { and: andOp, inArray: inArr } = await import("drizzle-orm");
+      const months = Array.from(new Set(rows.map(r => r.paymentCycle).filter(Boolean)));
+      if (!months.length) return rows;
+      const paid = await db.select({ month: payrollRecords.month, crdts: payrollRecords.crdts }).from(payrollRecords)
+        .where(andOp(inArr(payrollRecords.month, months), eq(payrollRecords.paymentStatus, "paid")));
+      const paidKey = new Set(paid.map(p => `${p.crdts}|${p.month}`));
+      return rows
+        .filter(r => !paidKey.has(`${r.crdts}|${r.paymentCycle}`))
+        .map(r => ({ ...r, paymentStatus: r.paymentStatus === "paid" ? "paid" : "pending" }));
     }),
 
   // Get available cycle keys that have leaderboard data (login required)
@@ -6825,24 +6846,22 @@ const commissionRouter = router({
   // Delete a single commission record by id (also clears commissionEgp from matching payroll record)
   deleteCommissionRecord: roleProcedure("finance", "hr", "manager")
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
-      const { getDb } = await import("./db");
+    .mutation(async ({ input, ctx }) => {
+      const { getDb, writeCommissionToPayroll } = await import("./db");
       const db = await getDb();
       if (!db) throw new Error("DB unavailable");
-      const { commissions, payrollRecords } = await import("../drizzle/schema");
-      const { eq, and } = await import("drizzle-orm");
-      // Fetch the record first so we can clear the payroll commission
-      const [rec] = await db.select().from(commissions).where(eq(commissions.id, input.id)).limit(1);
-      if (rec) {
-        // Clear commission from matching payroll record
-        await db.update(payrollRecords)
-          .set({ commissionEgp: "0", recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-          .where(and(
-            eq(payrollRecords.crdts, rec.crdts),
-            eq(payrollRecords.month, rec.paymentCycle)
-          ));
-        await db.delete(commissions).where(eq(commissions.id, input.id));
-      }
+      const { commissions } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      // Batch 10 (FIN-04): refused once that payroll month is paid; payroll status recomputed; audited.
+      const rec = await db.transaction(async (tx) => {
+        const [r] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
+        if (!r) return null;
+        const sync = await writeCommissionToPayroll(tx as never, r.crdts, r.paymentCycle, "0");
+        if (sync.status === "paid") throw new TRPCError({ code: "CONFLICT", message: `Payroll ${r.paymentCycle} for ${r.crdts} is already paid (or part-paid) — this commission was paid with it and can't be deleted.` });
+        await tx.delete(commissions).where(eq(commissions.id, input.id));
+        return r;
+      });
+      if (rec) await auditEntry(ctx.user, "commission_delete", "commission", String(input.id), JSON.stringify({ crdts: rec.crdts, cycle: rec.paymentCycle }), { before: rec });
       return { success: true };
     }),
 
@@ -6856,13 +6875,14 @@ const commissionRouter = router({
       const { commissions, commissionLeaderboard, payrollRecords } = await import("../drizzle/schema");
       const { eq, and } = await import("drizzle-orm");
       const recs = await db.select().from(commissions).where(eq(commissions.paymentCycle, input.cycleKey));
+      // Batch 10 (FIN-04): never wipe commission off a payroll month that has been paid.
+      const { writeCommissionToPayroll, payrollMonthIsPaid } = await import("./db");
+      const paid: string[] = [];
+      for (const rec of recs) if (await payrollMonthIsPaid(db as never, rec.crdts, input.cycleKey)) paid.push(rec.crdts);
+      if (paid.length) throw new TRPCError({ code: "CONFLICT", message: `Payroll ${input.cycleKey} is already paid for ${paid.length} agent(s) (${paid.slice(0, 5).join(", ")}${paid.length > 5 ? "…" : ""}). A paid cycle's commission can't be cleared.` });
       await db.transaction(async (tx) => {
         // Clear commission ONLY on this cycle's payroll month — never across every month the agent has.
-        for (const rec of recs) {
-          await tx.update(payrollRecords)
-            .set({ commissionEgp: "0", recordUpdatedAt: sqlFnVer`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
-            .where(and(eq(payrollRecords.crdts, rec.crdts), eq(payrollRecords.month, input.cycleKey)));
-        }
+        for (const rec of recs) mustSyncCommission(await writeCommissionToPayroll(tx as never, rec.crdts, input.cycleKey, "0"), rec.crdts, input.cycleKey);
         await tx.delete(commissions).where(eq(commissions.paymentCycle, input.cycleKey));
         await tx.delete(commissionLeaderboard).where(eq(commissionLeaderboard.cycleKey, input.cycleKey));
       });
@@ -6995,15 +7015,8 @@ const hrRouter = router({
       const existing = await db.select().from(exitProcess).where(eq(exitProcess.traineeCode, traineeCode)).limit(1);
       if (existing[0]) await db.update(exitProcess).set({ ...rest, updatedAt: now }).where(eq(exitProcess.traineeCode, traineeCode));
       else await db.insert(exitProcess).values({ traineeCode, ...rest, updatedAt: now });
-      // If lastWorkingDay is being set, sync effectiveAt in agentSeparations so auto-separation fires on the right date
-      if (input.lastWorkingDay) {
-        const { agentSeparations } = await import("../drizzle/schema");
-        const { isNull: _isNull2 } = await import("drizzle-orm");
-        const lwdMs = (() => { const d = new Date(input.lastWorkingDay); d.setHours(23,59,59,999); return d.getTime(); })();
-        await db.update(agentSeparations)
-          .set({ effectiveAt: lwdMs, lastWorkingDay: input.lastWorkingDay })
-          .where(and(eq(agentSeparations.agentCode, traineeCode), _isNull2(agentSeparations.appliedAt)));
-      }
+      // If lastWorkingDay is being set, move the scheduled exit to it (Cairo end of day).
+      if (input.lastWorkingDay) await syncScheduledExitDay(traineeCode, input.lastWorkingDay);
       return { ok: true };
     }),
   // Archive: exit checklist must be complete → labels the linked candidate + closes out the agent.
@@ -7020,12 +7033,19 @@ const hrRouter = router({
       if (!complete) throw new TRPCError({ code: "BAD_REQUEST", message: "Exit checklist incomplete — finish all items (type, interview, clearance, assets, last day, settlement) before archiving." });
       const ag = (await db.select().from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1))[0];
       if (!ag) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
-      await db.update(workforceAgents).set({ agentStatus: input.status, salarySettled: true }).where(eq(workforceAgents.traineeCode, input.traineeCode));
+      // Batch 10 (HR-06): archiving closes out a LEAVER. An agent who is still active / frozen / inactive must
+      // be separated first (terminate or resign) — that is what removes their login and archives their number.
+      if (!["resigned", "terminated", "blacklisted"].includes(ag.agentStatus ?? "")) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: `${ag.fullName} is still ${ag.agentStatus}. Terminate or resign them first; archiving only closes out someone who has left.` });
+      }
+      // A blacklisted leaver stays blacklisted — archiving can't quietly turn them into "resigned" (which would clear the rehire block).
+      const finalStatus = ag.agentStatus === "blacklisted" ? "blacklisted" : input.status;
+      await db.update(workforceAgents).set({ agentStatus: finalStatus, salarySettled: true }).where(eq(workforceAgents.traineeCode, input.traineeCode));
       await db.update(exitProcess).set({ completedAt: Date.now(), updatedAt: Date.now() }).where(eq(exitProcess.traineeCode, input.traineeCode));
       if (ag.candidateId) {
-        try { await db.update(candidates).set({ status: input.status }).where(eq(candidates.id, ag.candidateId)); } catch (_) { /* candidate table label optional */ }
+        try { await db.update(candidates).set({ status: finalStatus }).where(eq(candidates.id, ag.candidateId)); } catch (_) { /* candidate table label optional */ }
       }
-      await auditEntry(ctx.user, "archive_agent", "agent", input.traineeCode, JSON.stringify({ status: input.status }));
+      await auditEntry(ctx.user, "archive_agent", "agent", input.traineeCode, JSON.stringify({ status: finalStatus }));
       return { ok: true };
     }),
   // ── Leave ──
@@ -7230,6 +7250,32 @@ function toTrpcError(e: unknown, fallback = "Request failed"): TRPCError {
 const isTerminalStatusValue = (s: string | null | undefined) => s === "resigned" || s === "terminated" || s === "blacklisted";
 
 // ─── Audit log helper ─────────────────────────────────────────────────────────
+/** Batch 10 (FIN-04): inside a commission transaction, a payroll month that turned out paid (or part-paid with
+ *  the commission going down) aborts the whole move — the pre-checks run before the lock and can be raced. */
+function mustSyncCommission(r: { status: string } | null | undefined, crdts: string, month: string): void {
+  if (r?.status === "paid") throw new TRPCError({ code: "CONFLICT", message: `Payroll ${month} for ${crdts} is already paid (or part-paid) — commission there can't be reduced or moved. Correct it with an adjustment in the next open month.` });
+}
+/** Batch 10 (DATA-21): rows a delete/update touched. mysql2 returns [ResultSetHeader, …] — never `.rowsAffected`. */
+function affectedRows(result: unknown): number {
+  const head = Array.isArray(result) ? result[0] : result;
+  const n = (head as { affectedRows?: number; rowsAffected?: number } | null | undefined);
+  return Number(n?.affectedRows ?? n?.rowsAffected ?? 0) || 0;
+}
+
+/** Batch 10 (HR-19 / DATA-22): one place moves a scheduled (not yet applied) exit to a new last working day,
+ *  firing at the END of that day in Cairo — not the server's local clock. */
+async function syncScheduledExitDay(traineeCode: string, lastWorkingDay: string) {
+  const { getDb } = await import("./db");
+  const db = await getDb();
+  if (!db) return;
+  const { agentSeparations } = await import("../drizzle/schema");
+  const { eq: eqS, and: andS, isNull: isNullS } = await import("drizzle-orm");
+  const { businessDayEndMs } = await import("./_core/time");
+  await db.update(agentSeparations)
+    .set({ effectiveAt: businessDayEndMs(lastWorkingDay), lastWorkingDay })
+    .where(andS(eqS(agentSeparations.agentCode, traineeCode), isNullS(agentSeparations.appliedAt)));
+}
+
 async function auditEntry(actor: { name?: string | null; openId?: string | null; role?: string | null } | null | undefined, action: string, targetType: string, targetId: string, detail?: string, change?: { before?: unknown; after?: unknown }) {
   // Batch 6 item 14: request ID + before/after, and failures are logged/counted/alerted (server/audit.ts).
   const { writeAudit } = await import("./audit");
@@ -8239,6 +8285,8 @@ const exitRouter = router({
       const ex = await db.select().from(exitProcess).where(eq(exitProcess.traineeCode, traineeCode)).limit(1);
       if (ex[0]) await db.update(exitProcess).set({ ...rest, updatedAt: now }).where(eq(exitProcess.traineeCode, traineeCode));
       else await db.insert(exitProcess).values({ traineeCode, ...rest, updatedAt: now });
+      // Batch 10 (HR-19): the checklist's last working day is the one the scheduled exit uses — keep them equal.
+      if (input.lastWorkingDay) await syncScheduledExitDay(traineeCode, input.lastWorkingDay);
       return { ok: true };
     }),
   // Archive: requires salary settled AND checklist complete (interview, clearance, assets, last day)
@@ -8255,9 +8303,13 @@ const exitRouter = router({
       if (!ep?.settlementDone) throw new TRPCError({ code: "BAD_REQUEST", message: "Salary must be settled before archiving." });
       const checklistComplete = ep.exitType && ep.exitInterview && ep.clearance && ep.assetsReturned && ep.lastWorkingDay;
       if (!checklistComplete) throw new TRPCError({ code: "BAD_REQUEST", message: "Exit checklist incomplete — finish all items (type, interview, clearance, assets, last day) before archiving." });
-      await db.update(exitProcess).set({ completedAt: Date.now(), updatedAt: Date.now() }).where(eq(exitProcess.traineeCode, input.traineeCode));
       // Mark agent as archived in workforce (keep row, just mark completedAt)
       const ag = (await db.select().from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1))[0];
+      // Batch 10 (HR-06): only a leaver can be archived.
+      if (!ag || !["resigned", "terminated", "blacklisted"].includes(ag.agentStatus ?? "")) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Only someone who has left (resigned / terminated / blacklisted) can be archived." });
+      }
+      await db.update(exitProcess).set({ completedAt: Date.now(), updatedAt: Date.now() }).where(eq(exitProcess.traineeCode, input.traineeCode));
       if (ag?.candidateId) {
         try { await db.update(candidates).set({ status: ag.agentStatus as "resigned" | "terminated" }).where(eq(candidates.id, ag.candidateId)); } catch (e) { console.warn("[Separation] Failed to update candidates table:", e instanceof Error ? e.message : e); }
       }
@@ -8349,6 +8401,24 @@ const sessionRouter = router({
 // ─── Clients Router ───────────────────────────────────────────────────────────
 const clientsRouter = router({
   list: staffProcedure.query(() => listClients()),
+
+  /**
+   * Batch 9: the Client/Campaign picker can choose a client that has no campaign yet. On save the form
+   * asks for that client's campaign; one is created (named after the client) if none exists. Same roles
+   * that can create a campaign or add an agent.
+   */
+  ensureCampaign: staffProcedure
+    .input(z.object({ clientId: z.number().int().positive() }))
+    .mutation(async ({ input, ctx }) => {
+      const { ensureClientCampaign } = await import("./db");
+      const r = await ensureClientCampaign(input.clientId);
+      if (!r) throw new TRPCError({ code: "NOT_FOUND", message: "Client not found." });
+      if (r.created) {
+        await auditEntry(ctx.user, "create_default_campaign", "campaign", String(r.campaignId),
+          JSON.stringify({ clientId: input.clientId }), { after: { campaignId: r.campaignId, clientId: input.clientId } });
+      }
+      return r;
+    }),
 
   create: roleProcedure("manager")
     .input(z.object({
@@ -8573,7 +8643,7 @@ const clientsRouter = router({
             eq(agentViolations.category, "attendance"),
             like(agentViolations.date, `${month}-%`),
             crdtsList.length ? or(inArray(agentViolations.agentCode, agentCodesList), inArray(agentViolations.crdts, crdtsList)) : inArray(agentViolations.agentCode, agentCodesList),
-          )),
+          )).then(rows => rows.filter(v => v.status !== "rejected")) /* Batch 10 (OPS-05): a rejected violation is not an offence */,
         ]);
         const crdtsToCode = new Map(allAgents.map(a => [(a as { crdts?: string | null }).crdts ?? "", a.traineeCode]));
         adherence = [
@@ -9255,6 +9325,58 @@ const timeTrackingRouter = router({
    * Admin summary of productive (worked) hours per agent for a date range.
    * Productive = shift time − all AUX time. Open records are capped at now.
    */
+  /**
+   * Batch 9: AUX day by day for ONE agent (Time Tracking → AUX → "Agent by day"). Same attribution rules as the
+   * monthly report, split per US-Eastern day, plus that day's schedule state (off day / approved leave).
+   * Range is capped at 62 days.
+   */
+  auxByDay: opsReadProcedure
+    .input(z.object({
+      traineeCode: z.string().min(1),
+      from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    }).refine(i => i.from <= i.to, { message: "from must be on or before to" })
+      .refine(i => (Date.parse(i.to) - Date.parse(i.from)) / 86400000 <= 62, { message: "Pick 62 days or fewer." }))
+    .query(async ({ input }) => {
+      const { agentShifts, agentAuxLogs, workforceAgents, leaveRequests } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq, and, gte, lt, lte } = await import("drizzle-orm");
+      const { ttDayBounds, ttDateKey } = await import("./_core/time");
+      const { buildDailyAux } = await import("./auxDaily");
+      const { leaveDatesOf } = await import("./leaveDates");
+      const { shiftHoursPerDay } = await import("../shared/shiftHours");
+      const db = await getDb();
+      if (!db) return { agent: null, days: [] };
+      const [agent] = await db.select({
+        traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, jobTitle: workforceAgents.jobTitle,
+        shiftHours: workforceAgents.shiftHours, offDay1: workforceAgents.offDay1, offDay2: workforceAgents.offDay2,
+      }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found." });
+      const AUX_WINDOW_MS = 20 * 3600000;
+      const fromMs = ttDayBounds(input.from).start;
+      const toMs = ttDayBounds(input.to).end;
+      const shifts = await db.select({ clockIn: agentShifts.clockIn, clockOut: agentShifts.clockOut }).from(agentShifts)
+        .where(and(eq(agentShifts.traineeCode, input.traineeCode), gte(agentShifts.clockIn, fromMs - AUX_WINDOW_MS), lt(agentShifts.clockIn, toMs)));
+      const aux = await db.select({ auxType: agentAuxLogs.auxType, startTime: agentAuxLogs.startTime, endTime: agentAuxLogs.endTime, durationMs: agentAuxLogs.durationMs })
+        .from(agentAuxLogs)
+        .where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), gte(agentAuxLogs.startTime, fromMs - AUX_WINDOW_MS), lt(agentAuxLogs.startTime, toMs + AUX_WINDOW_MS)));
+      const openCapMs = Math.max(1, shiftHoursPerDay(agent.shiftHours) || 9) * 3600000;
+      const days = buildDailyAux({ from: input.from, to: input.to, shifts, aux, now: Date.now(), openCapMs, dateKey: ttDateKey, auxWindowMs: AUX_WINDOW_MS });
+      // Schedule state per day: approved leave (by type) and off days (honouring one-week swaps).
+      const leaves = await db.select().from(leaveRequests).where(and(eq(leaveRequests.traineeCode, input.traineeCode), eq(leaveRequests.status, "approved"), lte(leaveRequests.startDate, input.to), gte(leaveRequests.endDate, input.from)));
+      const leaveByDate = new Map<string, string>();
+      for (const l of leaves) for (const d of leaveDatesOf(l)) leaveByDate.set(d, l.leaveType ?? "leave");
+      const ov = await loadScheduleOverrideMap(input.from);
+      return {
+        agent: { traineeCode: agent.traineeCode, name: agent.fullName, role: agent.jobTitle ?? null, shiftHours: agent.shiftHours ?? null },
+        days: days.map(d => ({
+          ...d,
+          offDay: isOffWithOverride(agent, { date: d.date, dayOfWeek: new Date(d.date + "T00:00:00Z").getUTCDay() }, ov),
+          leaveType: leaveByDate.get(d.date) ?? null,
+        })),
+      };
+    }),
+
   workedSummary: opsReadProcedure
     .input(z.object({
       clientId: z.number().int().positive().optional(),
@@ -9299,8 +9421,9 @@ const timeTrackingRouter = router({
 
       // Client name per campaign (for the "Quantum Client" column)
       const { campaigns, clients, leaveRequests, attendanceExceptions } = await import("../drizzle/schema");
-      const campRows = await db.select({ id: campaigns.id, clientName: clients.name }).from(campaigns).leftJoin(clients, eq(campaigns.clientId, clients.id));
+      const campRows = await db.select({ id: campaigns.id, clientName: clients.name, workDays: campaigns.workDays }).from(campaigns).leftJoin(clients, eq(campaigns.clientId, clients.id));
       const clientByCampaign = new Map(campRows.map(c => [c.id, c.clientName ?? null]));
+      const weekdaysOnly = new Set(campRows.filter(c => c.workDays === "weekdays").map(c => c.id));
 
       // Shifts in range own the hours. Shifts that started up to 20h BEFORE the range are fetched too, only so
       // their AUX can be attributed to them (and therefore excluded here) — they are never counted.
@@ -9342,12 +9465,15 @@ const timeTrackingRouter = router({
       const parseDailyHours = (shiftHours: string | null): number => shiftHoursPerDay(shiftHours);
       // Batch 6 item 12: scheduled days honour one-week swap overrides.
       const __ovSummary = await loadScheduleOverrideMap(input.from); // every override in the report range
-      function countWorkingDays(from: string, to: string, offDay1: number | null, offDay2: number | null, traineeCode?: string): number {
+      function countWorkingDays(from: string, to: string, offDay1: number | null, offDay2: number | null, traineeCode?: string, campaignWeekdaysOnly = false): number {
         let count = 0;
         const cur = new Date(from + "T00:00:00Z"); const end = new Date(to + "T00:00:00Z");
         while (cur <= end) {
           const key = cur.toISOString().slice(0, 10);
-          if (!isOffWithOverride({ traineeCode, offDay1, offDay2 }, { date: key, dayOfWeek: cur.getUTCDay() }, __ovSummary)) count++;
+          const dow = cur.getUTCDay();
+          // Batch 10 (OPS-18): same rule as the Operation Plan — a weekdays-only campaign is off Sat & Sun.
+          const campaignOff = campaignWeekdaysOnly && (dow === 0 || dow === 6);
+          if (!campaignOff && !isOffWithOverride({ traineeCode, offDay1, offDay2 }, { date: key, dayOfWeek: dow }, __ovSummary)) count++;
           cur.setUTCDate(cur.getUTCDate() + 1);
         }
         return count;
@@ -9365,8 +9491,16 @@ const timeTrackingRouter = router({
         const isFormer = FORMER.has(agent.agentStatus ?? "");
         const lastKey = isFormer ? (lastDayByCode.get(agent.traineeCode) ?? null) : null;
         const schedFrom = joinKey && joinKey > input.from ? joinKey : input.from;
-        const schedTo = lastKey && lastKey < input.to ? lastKey : input.to;
-        const schedDays = schedTo < schedFrom ? 0 : countWorkingDays(schedFrom, schedTo, agent.offDay1, agent.offDay2, agent.traineeCode);
+        // Batch 10 (OPS-02): days that haven't happened yet are not "unplanned" — the schedule stops at yesterday
+        // (US-Eastern), so the current month isn't shown as mostly absent. Today's work still counts as worked.
+        const yesterdayKey = (() => { const d = new Date(`${ttDateKeyFn(Date.now())}T00:00:00Z`); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); })();
+        let schedTo = lastKey && lastKey < input.to ? lastKey : input.to;
+        if (schedTo > yesterdayKey) schedTo = yesterdayKey;
+        // Batch 10 (OPS-18): a frozen or inactive agent isn't scheduled (they'd pile up "unplanned" hours).
+        // Only for a range that reaches the present: today's status says nothing about last month, when they may
+        // well have been active (a past report must keep showing their real absences).
+        const notScheduled = (agent.agentStatus === "frozen" || agent.agentStatus === "inactive") && input.to >= yesterdayKey;
+        const schedDays = notScheduled || schedTo < schedFrom ? 0 : countWorkingDays(schedFrom, schedTo, agent.offDay1, agent.offDay2, agent.traineeCode, agent.campaignId != null && weekdaysOnly.has(agent.campaignId));
         const hadActivity = myShifts.length > 0 || myAux.length > 0;
         // Former agents with no scheduled days AND no activity in the range do not belong in this month's report.
         if (isFormer && schedDays === 0 && !hadActivity) return null;
@@ -9377,7 +9511,8 @@ const timeTrackingRouter = router({
         // Batch 6 item 2: only PAID leave (casual/annual) is PTO. Approved UNPAID leave is reported on its own
         // and, per the existing policy (unplanned = scheduled − worked − PTO), stays inside unplanned hours.
         const myLeaves = leaves.filter(l => l.traineeCode === agent.traineeCode);
-        const daysIn = (l: typeof myLeaves[number]) => leaveWorkingDaysInRange(l, input.from, input.to, agent.offDay1, agent.offDay2);
+        // PTO is counted over the same window as the schedule (future leave isn't "covering" anything yet).
+        const daysIn = (l: typeof myLeaves[number]) => schedTo < schedFrom ? 0 : leaveWorkingDaysInRange(l, schedFrom, schedTo, agent.offDay1, agent.offDay2);
         const ptoDays = myLeaves.filter(l => l.leaveType !== "unpaid").reduce((s, l) => s + daysIn(l), 0);
         const unpaidLeaveDays = myLeaves.filter(l => l.leaveType === "unpaid").reduce((s, l) => s + daysIn(l), 0);
         const ptoHrs = Math.round(ptoDays * dailyHrsForPto * 100) / 100;

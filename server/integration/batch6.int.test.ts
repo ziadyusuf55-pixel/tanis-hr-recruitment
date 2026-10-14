@@ -214,10 +214,11 @@ describe.skipIf(!enabled)("Batch 6 integration (real MySQL)", () => {
     });
 
     it("approved UNPAID leave is not PTO in the attendance report (item 2)", async () => {
-      // Two approved leaves in Nov 2026 for a Sun–Thu worker (off Fri/Sat): Mon 2 Nov casual, Tue 3 Nov unpaid.
-      await raw.query("INSERT INTO leave_requests (traineeCode, startDate, endDate, days, status, leaveType, createdAt, leaveDates) VALUES ('T-LV1','2026-11-02','2026-11-02',1,'approved','casual',?,?), ('T-LV1','2026-11-03','2026-11-03',1,'approved','unpaid',?,?)",
-        [Date.now(), '["2026-11-02"]', Date.now(), '["2026-11-03"]']);
-      const rows = await appRouter.createCaller(staff("hr")).timeTracking.workedSummary({ traineeCode: "T-LV1", from: "2026-11-01", to: "2026-11-07" }) as Array<{ ptoHrs: number; unpaidLeaveHrs: number; unplannedHrs: number; scheduledHrs: number }>;
+      // Two approved leaves in a PAST week (Batch 10: future days are no longer scheduled) for a Sun–Thu worker
+      // (off Fri/Sat): Mon 3 Nov 2025 casual, Tue 4 Nov 2025 unpaid.
+      await raw.query("INSERT INTO leave_requests (traineeCode, startDate, endDate, days, status, leaveType, createdAt, leaveDates) VALUES ('T-LV1','2025-11-03','2025-11-03',1,'approved','casual',?,?), ('T-LV1','2025-11-04','2025-11-04',1,'approved','unpaid',?,?)",
+        [Date.now(), '["2025-11-03"]', Date.now(), '["2025-11-04"]']);
+      const rows = await appRouter.createCaller(staff("hr")).timeTracking.workedSummary({ traineeCode: "T-LV1", from: "2025-11-02", to: "2025-11-08" }) as Array<{ ptoHrs: number; unpaidLeaveHrs: number; unplannedHrs: number; scheduledHrs: number }>;
       expect(rows[0]!.ptoHrs).toBe(8);
       expect(rows[0]!.unpaidLeaveHrs).toBe(8);
       expect(rows[0]!.unplannedHrs).toBe(rows[0]!.scheduledHrs - 8); // unpaid stays inside unplanned

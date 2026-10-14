@@ -59,3 +59,14 @@ export function recentMonths(n: number, from: string = currentLocalMonth()): str
 export function localDateKey(d: Date = new Date()): string {
   return `${d.getFullYear()}-${z(d.getMonth() + 1)}-${z(d.getDate())}`;
 }
+
+/**
+ * Batch 10 (FIN-22): the payroll month every Payroll tab opens on. From the 26th until the 5th the
+ * cycle that just CLOSED is being prepared and paid, so open on it; the rest of the month, the current cycle.
+ */
+export function payrollWorkingMonth(now: Date = new Date()): string {
+  const f = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", day: "2-digit" });
+  const day = Number(f.format(now));
+  const current = currentCycleMonth(now);
+  return day >= 26 || day <= 5 ? prevCycle(current) : current;
+}

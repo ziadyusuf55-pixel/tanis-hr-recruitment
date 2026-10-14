@@ -1,3 +1,5 @@
+import { ClientCampaignSelect, useResolveCampaignId } from "@/components/ClientCampaignSelect";
+import { clientForPickerValue, type PickerClient, type PickerCampaign } from "@shared/clientPicker";
 import { useState } from "react";
 import { QueryError } from "@/components/QueryError";
 import { getErrorMessage } from "@/lib/errorMessage";
@@ -183,8 +185,14 @@ export default function Training() {
   // Transfer to Operations
   const [transferDialogOpen, setTransferDialogOpen] = useState(false);
   const [transferCandidate, setTransferCandidate] = useState<BatchCandidate | null>(null);
-  const [transferForm, setTransferForm] = useState({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "" });
+  const [transferForm, setTransferForm] = useState({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "", jobTitle: "" });
   const { data: campaigns = [] } = trpc.campaigns.list.useQuery();
+  // Batch 9: place by CLIENT (Apello · campaign, Quantum, Canada…) — the same picker as Operations.
+  const { data: clients = [] } = trpc.clients.list.useQuery();
+  const transferClient = clientForPickerValue(transferForm.campaignId, clients as PickerClient[], campaigns as PickerCampaign[]);
+  const transferIsPositionBased = !!transferClient?.positionBased;
+  const { data: transferPositions = [] } = trpc.clients.positions.useQuery({ clientId: transferClient?.id ?? 0 }, { enabled: transferIsPositionBased });
+  const resolveCampaignId = useResolveCampaignId();
   const createWorkforce = trpc.workforce.create.useMutation({
     onSuccess: () => {
       toast.success("Agent transferred to Operations");
@@ -368,7 +376,7 @@ export default function Training() {
                             className="h-7 px-2 text-xs text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50 gap-1"
                             onClick={() => {
                               setTransferCandidate(c);
-                              setTransferForm({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "" });
+                              setTransferForm({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "", jobTitle: "" });
                               setTransferDialogOpen(true);
                             }}
                             title="Transfer to Operations"
@@ -597,12 +605,24 @@ export default function Training() {
                     <Input placeholder="e.g. Jordan" value={transferForm.alias} onChange={e => setTransferForm(f => ({ ...f, alias: e.target.value }))} />
                   </div>
                   <div>
-                    <label className="text-xs font-medium text-muted-foreground mb-1 block">Campaign</label>
-                    <select className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-sm" value={transferForm.campaignId} onChange={e => setTransferForm(f => ({ ...f, campaignId: e.target.value }))}>
-                      <option value="">Select campaign...</option>
-                      {(campaigns as Array<{id:number;name:string}>).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                    </select>
+                    <label className="text-xs font-medium text-muted-foreground mb-1 block">Client / Campaign</label>
+                    <ClientCampaignSelect
+                      value={transferForm.campaignId}
+                      onChange={v => setTransferForm(f => ({ ...f, campaignId: v, jobTitle: "" }))}
+                      clients={clients as PickerClient[]}
+                      campaigns={campaigns as PickerCampaign[]}
+                    />
                   </div>
+                  {transferIsPositionBased && (
+                    <div className="col-span-2">
+                      <label className="text-xs font-medium text-muted-foreground mb-1 block">Position / Role</label>
+                      <select className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-sm" value={transferForm.jobTitle} onChange={e => setTransferForm(f => ({ ...f, jobTitle: e.target.value }))}>
+                        <option value="">Select position...</option>
+                        {(transferPositions as Array<{ id: number; name: string }>).map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
+                      </select>
+                      {(transferPositions as unknown[]).length === 0 && <p className="text-[11px] text-amber-600 mt-1">No positions defined for {transferClient?.name} yet — add them in Operations → position cards → Manage positions.</p>}
+                    </div>
+                  )}
                   <div>
                     <label className="text-xs font-medium text-muted-foreground mb-1 block">Shift Hours</label>
                     <Input placeholder="e.g. 9:00 AM - 5:00 PM" value={transferForm.shiftHours} onChange={e => setTransferForm(f => ({ ...f, shiftHours: e.target.value }))} />
@@ -631,16 +651,21 @@ export default function Training() {
                   <Button
                     className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5"
                     disabled={createWorkforce.isPending}
-                    onClick={() => {
+                    onClick={async () => {
                       if (!transferCandidate?.traineeCode) { toast.error("Trainee code required"); return; }
+                      if (transferIsPositionBased && !transferForm.jobTitle) { toast.error("Pick a position for this agent"); return; }
+                      let campaignId: number | undefined;
+                      try { campaignId = await resolveCampaignId(transferForm.campaignId); }
+                      catch (e) { toast.error((e as { message?: string })?.message ?? "Could not set up the client"); return; }
                       createWorkforce.mutate({
                         traineeCode: transferCandidate.traineeCode!,
                         candidateId: transferCandidate.id,
                         fullName: transferCandidate.name,
                         alias: transferForm.alias || undefined,
-                        campaignId: transferForm.campaignId ? Number(transferForm.campaignId) : undefined,
+                        campaignId,
                         shiftHours: transferForm.shiftHours || undefined,
-                        teamLeader: transferForm.teamLeader || undefined,
+                        teamLeader: transferIsPositionBased ? undefined : (transferForm.teamLeader || undefined),
+                        jobTitle: transferIsPositionBased ? (transferForm.jobTitle || undefined) : undefined,
                         offDay1: transferForm.offDay1 !== "" ? Number(transferForm.offDay1) : undefined,
                         offDay2: transferForm.offDay2 !== "" ? Number(transferForm.offDay2) : undefined,
                         joinDate: Date.now(),

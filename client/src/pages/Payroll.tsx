@@ -2,7 +2,7 @@ import { useState, useRef } from "react";
 import { useIdempotencyKeys } from "@/lib/idempotency";
 import { missingPayrollColumns, findDuplicatePayrollRows } from "@shared/payrollImport";
 import { QueryError } from "@/components/QueryError";
-import { currentCycleMonth } from "@/lib/cycle";
+import { currentCycleMonth, payrollWorkingMonth } from "@/lib/cycle";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
@@ -117,8 +117,8 @@ export default function PayrollPage() {
   const [trainerEditId, setTrainerEditId] = useState<number | null>(null);
   const [trainerForm, setTrainerForm] = useState<{ crdts: string; trainerName: string; salaryEgp: string; notes: string }>({ crdts: "", trainerName: "", salaryEgp: "", notes: "" });
 
-  const [bulkMonth, setBulkMonth] = useState<string>(() => currentCycleMonth());
-  const [statsMonth, setStatsMonth] = useState<string>(() => currentCycleMonth());
+  const [bulkMonth, setBulkMonth] = useState<string>(() => payrollWorkingMonth());
+  const [statsMonth, setStatsMonth] = useState<string>(() => payrollWorkingMonth());
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
   const [partialId, setPartialId] = useState<number | null>(null);
   const [bulkPartialAmt, setBulkPartialAmt] = useState("");
@@ -135,7 +135,16 @@ export default function PayrollPage() {
   // Batch 6 item 5: every payment click carries an idempotency key; a retry re-sends the same key.
   const idem = useIdempotencyKeys();
   const bulkMarkPaid = trpc.payrollV2.bulkMarkPaid.useMutation({
-    onSuccess: (r, v) => { idem.settle(v.idempotencyKey); toast.success(`${r.count} agents marked paid by ${r.paidBy}`); setSelectedIds(new Set()); refetchBulk(); },
+    onSuccess: (r, v) => {
+      idem.settle(v.idempotencyKey);
+      toast.success(`${r.count} agents marked paid by ${r.paidBy}`);
+      // Batch 10: say which rows were left alone and why (overpaid / nothing owed / settled legacy rows).
+      const sk = (r as { skipped?: Array<{ reason: string }> }).skipped ?? [];
+      const why = (k: string) => sk.filter(x => x.reason === k).length;
+      const parts = [why("overpaid") && `${why("overpaid")} overpaid`, why("nothing_owed") && `${why("nothing_owed")} with nothing owed`, why("legacy_paid") && `${why("legacy_paid")} already settled`].filter(Boolean);
+      if (parts.length) toast.warning(`Skipped ${parts.join(", ")} — see the Status tab.`);
+      setSelectedIds(new Set()); refetchBulk();
+    },
     onError: (e, v) => { idem.settleOnError(v.idempotencyKey, e); toast.error(e.message); },
   });
   const partialPay = trpc.payrollV2.partialPay.useMutation({
@@ -178,10 +187,7 @@ export default function PayrollPage() {
   });
 
   // Adjustments tab state
-  const [adjMonth, setAdjMonth] = useState<string>(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  });
+  const [adjMonth, setAdjMonth] = useState<string>(() => payrollWorkingMonth()); // Batch 10 (FIN-22): same default on every tab
   const [adjDialog, setAdjDialog] = useState(false);
   // active roster -> options for the CRDTS dropdown in Manual Adjustments (#8)
   const { data: wfAgents = [] } = trpc.workforce.list.useQuery({});
@@ -243,10 +249,7 @@ export default function PayrollPage() {
   });
 
   // Status tab
-  const [statusMonth, setStatusMonth] = useState<string>(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  });
+  const [statusMonth, setStatusMonth] = useState<string>(() => payrollWorkingMonth()); // Batch 10 (FIN-22): same default on every tab
   const [payrollClientFilter, setPayrollClientFilter] = useState<number | "all">("all");
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const [editingRow, setEditingRow] = useState<number | null>(null);
@@ -257,8 +260,11 @@ export default function PayrollPage() {
   const { data: statusRecords = [], isLoading: loadingStatus, refetch: refetchStatus } =
     trpc.payrollV2.getStatusPage.useQuery({ month: statusMonth });
 
+  // Batch 10 (FIN-01): "Unmark" became "Reverse payment" — it clears what was paid, so it asks for a reason.
+  const [reverseRow, setReverseRow] = useState<{ id: number; label: string; paid: number } | null>(null);
+  const [reverseReason, setReverseReason] = useState("");
   const setStatusMutation = trpc.payrollV2.setStatus.useMutation({
-    onSuccess: (_r, v) => { idem.settle(v.idempotencyKey); refetchStatus(); toast.success("Status updated"); },
+    onSuccess: (_r, v) => { idem.settle(v.idempotencyKey); refetchStatus(); setReverseRow(null); setReverseReason(""); toast.success(v.status === "pending" ? "Payment reversed" : "Status updated"); },
     onError: (e, v) => { idem.settleOnError(v.idempotencyKey, e); toast.error(e.message); },
   });
 
@@ -274,15 +280,9 @@ export default function PayrollPage() {
 
   // Upload tab
   const [uploadDialog, setUploadDialog] = useState(false);
-  const [uploadMonth, setUploadMonth] = useState<string>(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  });
+  const [uploadMonth, setUploadMonth] = useState<string>(() => payrollWorkingMonth()); // Batch 10 (FIN-22): same default on every tab
   // Commission cycle: the cycle this salary upload links to (default = same month)
-  const [uploadCommissionCycle, setUploadCommissionCycle] = useState<string>(() => {
-    const now = new Date();
-    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
-  });
+  const [uploadCommissionCycle, setUploadCommissionCycle] = useState<string>(() => payrollWorkingMonth()); // Batch 10 (FIN-22): same default on every tab
   const [uploadNote, setUploadNote] = useState<string>("");
   const [parsedRows, setParsedRows] = useState<ParsedRow[]>([]);
   const [parsedColumns, setParsedColumns] = useState<string[]>([]);
@@ -535,6 +535,30 @@ export default function PayrollPage() {
   return (
     <div className="space-y-6">
       <QueryError error={bulkError} onRetry={() => refetchBulk()} />
+      {/* Batch 10 (FIN-01): reversing a payment clears what was paid — only for money returned / never sent. */}
+      <Dialog open={reverseRow !== null} onOpenChange={o => { if (!o) { setReverseRow(null); setReverseReason(""); } }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Reverse payment — {reverseRow?.label}</DialogTitle></DialogHeader>
+          <div className="space-y-3 text-sm">
+            <p>This sets <strong>EGP {(reverseRow?.paid ?? 0).toLocaleString()}</strong> back to unpaid. Use it only if the money was returned or the transfer never happened.</p>
+            <p className="rounded-md border border-amber-200 bg-amber-50 text-amber-800 px-3 py-2 text-xs">
+              To <strong>correct an amount</strong>, don't reverse: use the pencil (edit) or add an adjustment. What was already paid is kept and only the difference becomes due.
+            </p>
+            <div>
+              <label className="text-xs font-medium text-muted-foreground mb-1 block">Reason (required)</label>
+              <Input value={reverseReason} onChange={e => setReverseReason(e.target.value)} placeholder="e.g. bank transfer bounced on 2 Nov" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => { setReverseRow(null); setReverseReason(""); }}>Cancel</Button>
+            <Button className="bg-amber-600 hover:bg-amber-700 text-white"
+              disabled={!reverseRow || reverseReason.trim().length < 5 || setStatusMutation.isPending}
+              onClick={() => reverseRow && setStatusMutation.mutate({ id: reverseRow.id, status: "pending", reason: reverseReason.trim(), idempotencyKey: idem.keyFor("setStatus", [reverseRow.id, "pending"]) })}>
+              Reverse payment
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {/* Header */}
       <div className="flex items-center justify-between">
         <div>
@@ -776,9 +800,10 @@ export default function PayrollPage() {
                                 </Button>
                                 {r.paymentStatus === "paid" ? (
                                   <Button variant="ghost" size="sm" className="text-xs h-7 text-amber-600 hover:text-amber-700"
-                                    onClick={() => setStatusMutation.mutate({ id: r.id, status: "pending", idempotencyKey: idem.keyFor("setStatus", [r.id, "pending"]) })}
+                                    title="Only when the money was returned or the payment never happened"
+                                    onClick={() => { setReverseRow({ id: r.id, label: String(r.alias ?? r.crdts ?? r.id), paid: n((r as Record<string, unknown>).amountPaid as string | undefined) || rowTotal(r) }); setReverseReason(""); }}
                                     disabled={setStatusMutation.isPending}>
-                                    Unmark
+                                    Reverse
                                   </Button>
                                 ) : (
                                   <Button variant="ghost" size="sm" className="text-xs h-7 text-emerald-600 hover:text-emerald-700"

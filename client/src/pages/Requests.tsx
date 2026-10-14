@@ -1,3 +1,4 @@
+import { useAuth } from "@/_core/hooks/useAuth";
 import { useState, useMemo } from "react";
 import { QueryError } from "@/components/QueryError";
 import { getErrorMessage } from "@/lib/errorMessage";
@@ -505,6 +506,8 @@ const DAY_NAMES = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 type ScReq = {
   id: number;
+  /** Monday of the week the swap applies to (YYYY-MM-DD). */
+  swapWeekOf?: string | null;
   requesterCode: string;
   targetCode: string;
   requesterNewOff1: number;
@@ -524,6 +527,16 @@ type ScReq = {
 
 function ScheduleChangeApprovals() {
   const utils = trpc.useUtils();
+  // Batch 10 (OPS-06): team leads can see swaps but the server doesn't let them decide — don't offer the buttons.
+  const { user } = useAuth();
+  const canDecide = (user as { role?: string } | null)?.role !== "team_lead";
+  // Monday of the current week (Cairo) — to flag swaps whose week has already passed (OPS-11).
+  const thisMonday = (() => {
+    const f = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit" });
+    const d = new Date(`${f.format(new Date())}T00:00:00Z`);
+    d.setUTCDate(d.getUTCDate() - ((d.getUTCDay() + 6) % 7));
+    return d.toISOString().slice(0, 10);
+  })();
   const { data: allReqs = [] } = trpc.scheduleChange.listAll.useQuery();
   const managerApprove = trpc.scheduleChange.managerApprove.useMutation({
     onSuccess: () => { utils.scheduleChange.listAll.invalidate(); toast.success("Schedule change approved"); },
@@ -594,7 +607,14 @@ function ScheduleChangeApprovals() {
               Submitted {new Date(r.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
               &nbsp;· Peer approved ✓
             </p>
-            <div className="flex gap-2 pt-1">
+            {/* Batch 10 (OPS-11): which week this swap is for — the approver never saw it before. */}
+            {r.swapWeekOf && (
+              <p className={`text-xs ${String(r.swapWeekOf).slice(0, 10) < thisMonday ? "text-amber-700" : "text-foreground"}`}>
+                Week of <strong>{new Date(`${String(r.swapWeekOf).slice(0, 10)}T00:00:00Z`).toLocaleDateString("en-GB", { day: "numeric", month: "short", timeZone: "UTC" })}</strong> (Mon–Sun)
+                {String(r.swapWeekOf).slice(0, 10) < thisMonday && " — that week has passed; approving applies it to the current week."}
+              </p>
+            )}
+            {canDecide && <div className="flex gap-2 pt-1">
               <Button
                 size="sm"
                 onClick={() => managerApprove.mutate({ id: r.id, approve: true })}
@@ -613,7 +633,7 @@ function ScheduleChangeApprovals() {
               >
                 Reject
               </Button>
-            </div>
+            </div>}
           </div>
         ))}
         {recent.length > 0 && (

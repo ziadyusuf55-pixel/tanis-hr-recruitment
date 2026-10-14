@@ -1,4 +1,4 @@
-import { and, desc, eq, getTableColumns, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
   InsertUser,
@@ -354,10 +354,25 @@ export async function deleteCandidate(id: number) {
 export async function agentHasPayrollHistory(traineeCode: string): Promise<boolean> {
   const db = await getDb();
   if (!db) return false;
-  const { workforceAgents, payrollRecords, payrollAdjustments, commissions } = await import("../drizzle/schema");
-  const [ag] = await db.select({ crdts: workforceAgents.crdts }).from(workforceAgents)
+  const { workforceAgents, payrollRecords, payrollAdjustments, commissions, agentAdvances, paymentEvents } = await import("../drizzle/schema");
+  const [ag] = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts }).from(workforceAgents)
     .where(eq(workforceAgents.traineeCode, traineeCode)).limit(1);
-  const cands = ag?.crdts ? crdtsCandidates(ag.crdts) : [];
+  // Batch 10 (DATA-04): a leaver's number is relabelled "N (k)" while their pay rows stay on "N", so looking up
+  // by the current number misses them. The immutable owner id (workforceAgentId) does not.
+  if (ag) {
+    const [p] = await db.select({ id: payrollRecords.id }).from(payrollRecords).where(eq(payrollRecords.workforceAgentId, ag.id)).limit(1);
+    if (p) return true;
+    const [a] = await db.select({ id: payrollAdjustments.id }).from(payrollAdjustments).where(eq(payrollAdjustments.workforceAgentId, ag.id)).limit(1);
+    if (a) return true;
+    const [c] = await db.select({ id: commissions.id }).from(commissions).where(eq(commissions.workforceAgentId, ag.id)).limit(1);
+    if (c) return true;
+    const [e] = await db.select({ id: paymentEvents.id }).from(paymentEvents).where(eq(paymentEvents.workforceAgentId, ag.id)).limit(1);
+    if (e) return true;
+  }
+  const [adv] = await db.select({ id: agentAdvances.id }).from(agentAdvances).where(eq(agentAdvances.traineeCode, traineeCode)).limit(1);
+  if (adv) return true;
+  // The bare number behind an archived label ("114063 (1)" → "114063") also counts.
+  const cands = ag?.crdts ? Array.from(new Set(crdtsCandidates(ag.crdts).flatMap(c => [c, c.replace(/\s*\(\d+\)\s*$/, "")]))) : [];
   const [byCode] = await db.select({ id: payrollRecords.id }).from(payrollRecords)
     .where(eq(payrollRecords.agentCode, traineeCode)).limit(1);
   if (byCode) return true;
@@ -833,6 +848,26 @@ export async function removeCandidateFromBatch(batchId: number, candidateId: num
   await db
     .delete(batchCandidates)
     .where(and(eq(batchCandidates.batchId, batchId), eq(batchCandidates.candidateId, candidateId)));
+}
+
+/**
+ * Batch 10 (HR-11): a trainee who is rejected, blacklisted or taken out of training loses portal access.
+ * Their login is removed unless they are (or are about to be) a live agent — someone with a non-leaver
+ * workforce record keeps theirs. Returns the trainee code whose login was removed, if any.
+ */
+export async function revokeTraineePortalAccess(candidateId: number): Promise<string | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const { agentCredentials, workforceAgents } = await import("../drizzle/schema");
+  const [wf] = await db.select({ agentStatus: workforceAgents.agentStatus }).from(workforceAgents)
+    .where(eq(workforceAgents.candidateId, candidateId)).limit(1);
+  if (wf && !["resigned", "terminated", "blacklisted"].includes(wf.agentStatus ?? "")) return null;
+  const [cred] = await db.select({ id: agentCredentials.id, traineeCode: agentCredentials.traineeCode }).from(agentCredentials)
+    .where(eq(agentCredentials.candidateId, candidateId)).limit(1);
+  if (!cred) return null;
+  await db.delete(agentCredentials).where(eq(agentCredentials.id, cred.id));
+  try { const { invalidateAgentSessionCache } = await import("./_core/agentAuth"); invalidateAgentSessionCache(cred.traineeCode ?? undefined); } catch { /* cache is best-effort */ }
+  return cred.traineeCode ?? null;
 }
 
 export async function getCandidateBatch(candidateId: number) {
@@ -1503,6 +1538,27 @@ export async function createCampaign(data: { name: string; clientId?: number | n
   await db.insert(campaigns).values(data);
 }
 
+/**
+ * Batch 9: the campaign an agent is placed on when the picker chose a CLIENT that has no campaign yet
+ * (e.g. a client added minutes ago). Returns the client's first campaign, creating one named after the
+ * client if it has none. The client row is locked so two simultaneous saves create only one campaign.
+ */
+export async function ensureClientCampaign(clientId: number): Promise<{ campaignId: number; created: boolean } | null> {
+  const db = await getDb();
+  if (!db) return null;
+  const { campaigns, clients } = await import("../drizzle/schema");
+  return db.transaction(async (tx) => {
+    const [cl] = await tx.select({ id: clients.id, name: clients.name, isActive: clients.isActive })
+      .from(clients).where(eq(clients.id, clientId)).for("update").limit(1);
+    if (!cl) return null;
+    const [existing] = await tx.select({ id: campaigns.id }).from(campaigns)
+      .where(eq(campaigns.clientId, clientId)).orderBy(asc(campaigns.id)).limit(1);
+    if (existing) return { campaignId: existing.id, created: false };
+    const [res] = await tx.insert(campaigns).values({ name: cl.name, clientId, minHeadcount: 1, workDays: "all" });
+    return { campaignId: Number((res as { insertId: number }).insertId), created: true };
+  });
+}
+
 export async function updateCampaign(id: number, data: Partial<{ name: string; clientId: number | null; minHeadcount: number; workDays: "all" | "weekdays"; notes: string }>) {
   const db = await getDb();
   if (!db) return;
@@ -1670,6 +1726,14 @@ export async function listWorkforceAgents(campaignId?: number, teamLeader?: stri
     promotedAt: workforceAgents.promotedAt,
     employeeType: workforceAgents.employeeType,
     isDemo: workforceAgents.isDemo,
+    // Batch 10 (HR-02/HR-03): the Dashboard compliance tiles and the Operations edit form read these.
+    contractSigned: workforceAgents.contractSigned,
+    contractStartDate: workforceAgents.contractStartDate,
+    contractEndDate: workforceAgents.contractEndDate,
+    isOnProbation: workforceAgents.isOnProbation,
+    probationEndDate: workforceAgents.probationEndDate,
+    rehireEligible: workforceAgents.rehireEligible,
+    rehireNote: workforceAgents.rehireNote,
   }).from(workforceAgents)
     .leftJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
     .orderBy(workforceAgents.fullName);
@@ -1729,6 +1793,13 @@ export async function blacklistCandidate(id: number, reason: string) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   await db.update(candidates).set({ status: "blacklisted", blacklistReason: reason, updatedAt: new Date() }).where(eq(candidates.id, id));
+  // Batch 10 (HR-03 / DATA-07): blacklisting a FORMER agent must reach their workforce record too —
+  // otherwise Rehire (which reads the workforce record) still lets them back in.
+  const { workforceAgents } = await import("../drizzle/schema");
+  await db.update(workforceAgents)
+    .set({ agentStatus: "blacklisted", rehireEligible: false, rehireNote: reason.slice(0, 500), isActive: false, updatedAt: new Date() } as never)
+    .where(and(eq(workforceAgents.candidateId, id), inArray(workforceAgents.agentStatus, ["resigned", "terminated", "blacklisted", "inactive"])));
+  await revokeTraineePortalAccess(id);
 }
 
 /**
@@ -1951,6 +2022,21 @@ export async function getSeparationsByAgent(agentCode: string) {
  * 2. Sets workforce status resigned (row KEPT for history), deletes portal
  *    credentials, revokes sessions, labels the candidate resigned, archives CRDTS
  */
+/** Batch 10 (HR-06): the exit checklist for THIS exit — created, or started over if the row left behind by an
+ *  earlier (completed) exit is still there. A checklist already in progress is left as it is. */
+async function freshExitChecklist(agentCode: string, exitType: "resignation" | "termination" | "contract_end", lastWorkingDay: string | null, now: number) {
+  const db = await getDb();
+  if (!db) return;
+  const { exitProcess } = await import("../drizzle/schema");
+  const [ep] = await db.select({ id: exitProcess.id, completedAt: exitProcess.completedAt }).from(exitProcess).where(eq(exitProcess.traineeCode, agentCode)).limit(1);
+  if (!ep) {
+    await db.insert(exitProcess).values({ traineeCode: agentCode, exitType, settlementDone: false, lastWorkingDay, updatedAt: now });
+  } else if (ep.completedAt) {
+    await db.update(exitProcess).set({ exitType, exitInterview: false, clearance: false, assetsReturned: false, lastWorkingDay, settlementDone: false, completedAt: null, updatedAt: now } as never)
+      .where(eq(exitProcess.id, ep.id));
+  }
+}
+
 export async function markAgentResignedOnSpot(agentCode: string, reason: string, adminName: string) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -1965,6 +2051,8 @@ export async function markAgentResignedOnSpot(agentCode: string, reason: string,
     throw Object.assign(new Error(`Agent is already ${agent[0].agentStatus} — nothing to resign.`), { code: "BAD_REQUEST" });
   }
   const now = Date.now();
+  // Batch 10 (DATA-02): a scheduled (notice-period) exit must not fire later and overwrite this one.
+  await db.delete(agentSeparations).where(and(eq(agentSeparations.agentCode, agentCode), isNull(agentSeparations.appliedAt)));
   // Store separation record
   await db.insert(agentSeparations).values({
     agentCode, type: "on_spot", reason,
@@ -1979,10 +2067,7 @@ export async function markAgentResignedOnSpot(agentCode: string, reason: string,
   // Mark candidate as resigned — ID permanently retired, never reusable
   await db.update(candidates).set({ status: "resigned", updatedAt: new Date() }).where(eq(candidates.id, agent[0].candidateId));
   // Auto-create exit_process row so agent appears in Settle & Exit flow
-  const epExist1 = await db.select({ id: exitProcess.id }).from(exitProcess).where(eq(exitProcess.traineeCode, agentCode)).limit(1);
-  if (!epExist1[0]) {
-    await db.insert(exitProcess).values({ traineeCode: agentCode, exitType: "resignation", settlementDone: false, updatedAt: now });
-  }
+  await freshExitChecklist(agentCode, "resignation", null, now);
   await archiveAgentCrdts(agentCode);
 }
 
@@ -2005,6 +2090,8 @@ export async function terminateAgent(agentCode: string, reason: string, adminNam
   if (["resigned", "terminated", "blacklisted"].includes(agent[0].agentStatus ?? "")) {
     throw Object.assign(new Error(`Agent is already ${agent[0].agentStatus} — cannot terminate again.`), { code: "BAD_REQUEST" });
   }
+  // Batch 10 (DATA-02): a scheduled (notice-period) exit must not fire later and turn "terminated" into "resigned".
+  await db.delete(agentSeparations).where(and(eq(agentSeparations.agentCode, agentCode), isNull(agentSeparations.appliedAt)));
   // Store separation record
   await db.insert(agentSeparations).values({
     agentCode, type: "termination", reason,
@@ -2019,10 +2106,7 @@ export async function terminateAgent(agentCode: string, reason: string, adminNam
   // Mark candidate as terminated — ID permanently retired, never reusable
   await db.update(candidates).set({ status: "terminated", updatedAt: new Date() }).where(eq(candidates.id, agent[0].candidateId));
   // Auto-create exit_process row so agent appears in Settle & Exit flow
-  const epExist2 = await db.select({ id: exitProcess.id }).from(exitProcess).where(eq(exitProcess.traineeCode, agentCode)).limit(1);
-  if (!epExist2[0]) {
-    await db.insert(exitProcess).values({ traineeCode: agentCode, exitType: "termination", settlementDone: false, updatedAt: now });
-  }
+  await freshExitChecklist(agentCode, "termination", null, now);
   await archiveAgentCrdts(agentCode);
 }
 
@@ -2071,13 +2155,17 @@ export async function approveResignationRequest(agentCode: string, lastWorkingDa
     // from the operation plan weeks before their last day while the other
     // approval path kept them on it. The pending agentSeparations row is the
     // single marker of the notice; processDueSeparations runs the cascade on the day.
-    await db.update(workforceAgents).set({ agentStatus: "active", isActive: true, updatedAt: new Date() })
-      .where(eq(workforceAgents.traineeCode, agentCode));
+    // Batch 10 (DATA-03): their status is left exactly as it is — approving a notice must not re-activate a
+    // frozen or inactive agent. (An active agent simply stays active until the last working day.)
   }
   // Exit checklist row so the agent appears in the Settle & Exit flow either way.
-  const epExist3 = await db.select({ id: exitProcess.id }).from(exitProcess).where(eq(exitProcess.traineeCode, agentCode)).limit(1);
+  const epExist3 = await db.select({ id: exitProcess.id, completedAt: exitProcess.completedAt }).from(exitProcess).where(eq(exitProcess.traineeCode, agentCode)).limit(1);
   if (!epExist3[0]) {
     await db.insert(exitProcess).values({ traineeCode: agentCode, exitType: "resignation", lastWorkingDay, settlementDone: false, updatedAt: now });
+  } else if (epExist3[0].completedAt) {
+    // Batch 10 (HR-06): a checklist completed for an EARLIER exit starts over for this one.
+    await db.update(exitProcess).set({ exitType: "resignation", exitInterview: false, clearance: false, assetsReturned: false, lastWorkingDay, settlementDone: false, completedAt: null, updatedAt: now } as never)
+      .where(eq(exitProcess.traineeCode, agentCode));
   } else {
     // Update lastWorkingDay if admin set one
     await db.update(exitProcess).set({ lastWorkingDay, updatedAt: now }).where(eq(exitProcess.traineeCode, agentCode));
@@ -2262,12 +2350,18 @@ export async function updateScheduleChangeRequest(id: number, data: Partial<{
 // ─── Overtime Availability — REMOVED (Overtime Alert feature retired; overtime_availability table kept for history) ─
 // Logic: total active agents - agents with approved leave/sick_note/day_off on that date.
 
-export async function getHeadcountForecast(campaignId: number, days = 30) {
+/**
+ * Batch 10 (OPS-08): 30-day staffing forecast for a campaign.
+ *  - leave comes from APPROVED leave requests only (a cancelled or rejected leave no longer removes anyone);
+ *  - a leave day that falls on the agent's off day doesn't reduce capacity twice;
+ *  - one-week swaps (passed in as `isOff`) and a weekdays-only campaign are honoured, like the Operation Plan;
+ *  - dates are Cairo calendar days.
+ */
+export async function getHeadcountForecast(campaignId: number, days = 30,
+  isOff?: (agent: { traineeCode: string; offDay1: number | null; offDay2: number | null }, date: string, dow: number) => boolean) {
   const db = await getDb();
   if (!db) return [];
-  const { workforceAgents, agentRequests } = await import("../drizzle/schema");
-
-  // Get all active agents in this campaign
+  const { workforceAgents, leaveRequests, campaigns } = await import("../drizzle/schema");
   const agents = await db.select({
     traineeCode: workforceAgents.traineeCode,
     offDay1: workforceAgents.offDay1,
@@ -2276,50 +2370,32 @@ export async function getHeadcountForecast(campaignId: number, days = 30) {
     .where(and(eq(workforceAgents.campaignId, campaignId), eq(workforceAgents.isActive, true),
       eq(workforceAgents.agentStatus, "active"), // frozen/on-notice-inactive agents are not available capacity
       or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false))));
-
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-
-  // Approved leave-type requests for THIS campaign's agents only, fetched once.
-  // (The old version counted every resolved request of any type across every
-  // campaign, once per forecast day.)
+  const [camp] = await db.select({ workDays: campaigns.workDays }).from(campaigns).where(eq(campaigns.id, campaignId)).limit(1);
+  const weekdaysOnly = camp?.workDays === "weekdays";
+  const { businessDateKey } = await import("./_core/time");
+  const { leaveDatesOf } = await import("./leaveDates");
+  const startKey = businessDateKey();
+  const dateKeys = Array.from({ length: days }, (_, i) => { const d = new Date(`${startKey}T00:00:00Z`); d.setUTCDate(d.getUTCDate() + i); return d.toISOString().slice(0, 10); });
+  const lastKey = dateKeys[dateKeys.length - 1] ?? startKey;
   const codes = agents.map(a => a.traineeCode);
-  const LEAVE_TYPES = ["leave", "paid_leave", "day_off", "sick_note"];
-  const leaveRows = codes.length ? await db.select({
-    traineeCode: agentRequests.traineeCode,
-    requestedDates: agentRequests.requestedDates,
-    requestedDate: agentRequests.requestedDate,
-  }).from(agentRequests).where(and(
-    eq(agentRequests.status, "resolved"),
-    inArray(agentRequests.type, LEAVE_TYPES as ["leave", "paid_leave", "day_off", "sick_note"]),
-    inArray(agentRequests.traineeCode, codes),
+  const leaves = codes.length ? await db.select().from(leaveRequests).where(and(
+    eq(leaveRequests.status, "approved"), inArray(leaveRequests.traineeCode, codes),
+    lte(leaveRequests.startDate, lastKey), gte(leaveRequests.endDate, startKey),
   )) : [];
-  // date (YYYY-MM-DD) → set of agents on approved leave that day
-  const leavesByDate = new Map<string, Set<string>>();
-  const addLeave = (dateStr: string, code: string) => {
-    if (!leavesByDate.has(dateStr)) leavesByDate.set(dateStr, new Set());
-    leavesByDate.get(dateStr)!.add(code);
-  };
-  for (const r of leaveRows) {
-    try {
-      const dates: string[] = r.requestedDates ? JSON.parse(r.requestedDates) : [];
-      for (const dstr of dates) addLeave(String(dstr).slice(0, 10), r.traineeCode);
-      if (!dates.length && r.requestedDate) addLeave(new Date(r.requestedDate).toISOString().slice(0, 10), r.traineeCode);
-    } catch { if (r.requestedDate) addLeave(new Date(r.requestedDate).toISOString().slice(0, 10), r.traineeCode); }
+  const leaveDays = new Map<string, Set<string>>(); // date → agents on approved leave
+  for (const l of leaves) for (const d of leaveDatesOf(l)) {
+    if (!leaveDays.has(d)) leaveDays.set(d, new Set());
+    leaveDays.get(d)!.add(l.traineeCode);
   }
-
-  const forecast: { date: string; dayOfWeek: number; scheduled: number; approvedLeaves: number; projected: number }[] = [];
-  for (let i = 0; i < days; i++) {
-    const d = new Date(today);
-    d.setDate(today.getDate() + i);
-    const dow = d.getDay(); // 0=Sun, 6=Sat
-    const dateStr = d.toISOString().slice(0, 10);
-    // Agents scheduled to work this day (not their fixed off day)
-    const scheduled = agents.filter(a => a.offDay1 !== dow && a.offDay2 !== dow).length;
-    const approvedLeaves = leavesByDate.get(dateStr)?.size ?? 0;
-    forecast.push({ date: dateStr, dayOfWeek: dow, scheduled, approvedLeaves, projected: Math.max(0, scheduled - approvedLeaves) });
-  }
-  return forecast;
+  const off = isOff ?? ((a: { offDay1: number | null; offDay2: number | null }, _d: string, dow: number) => a.offDay1 === dow || a.offDay2 === dow);
+  return dateKeys.map(dateStr => {
+    const dow = new Date(`${dateStr}T00:00:00Z`).getUTCDay();
+    const campaignOff = weekdaysOnly && (dow === 0 || dow === 6);
+    const working = campaignOff ? [] : agents.filter(a => !off(a, dateStr, dow));
+    const onLeave = leaveDays.get(dateStr);
+    const approvedLeaves = onLeave ? working.filter(a => onLeave.has(a.traineeCode)).length : 0;
+    return { date: dateStr, dayOfWeek: dow, scheduled: working.length, approvedLeaves, projected: Math.max(0, working.length - approvedLeaves) };
+  });
 }
 
 
@@ -2534,7 +2610,7 @@ type PayrollV2Input = {
   uploadedBy?: string; uploadedAt?: number;
 };
 
-type DbExec = Awaited<ReturnType<typeof getDb>> extends infer D ? NonNullable<D> : never;
+export type DbExec = Awaited<ReturnType<typeof getDb>> extends infer D ? NonNullable<D> : never;
 
 /**
  * Upsert ONE payroll row. Matches an existing row by (crdts, month) OR by
@@ -2696,6 +2772,44 @@ export async function recomputePaymentStatus(recordId: number, exec?: DbExec): P
   if (next !== cur) {
     await db.update(payrollRecords).set({ paymentStatus: next, recordUpdatedAt: sql`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never).where(eq(payrollRecords.id, recordId));
   }
+}
+
+/**
+ * Batch 10 (FIN-04): the ONE way a commission amount reaches payroll. Refuses to touch a month that is
+ * already PAID for that agent (a correction after payday goes in as an adjustment in the next open month),
+ * recomputes payment status after the write, and reports what it did so the caller can audit it.
+ *  - "no_row":  no payroll row yet for that CRDTS + month (nothing written)
+ *  - "paid":    a matching row is already paid, or part-paid and the commission would go DOWN (nothing written)
+ *  - "updated": rows updated; `before` = their previous commission amounts
+ */
+export async function writeCommissionToPayroll(exec: DbExec, crdts: string, month: string, amount: string | null):
+  Promise<{ status: "no_row" | "paid" | "updated"; ids: number[]; before: Array<{ id: number; commissionEgp: string | null }> }> {
+  const { payrollRecords } = await import("../drizzle/schema");
+  const rows = await exec.select({ id: payrollRecords.id, paymentStatus: payrollRecords.paymentStatus, commissionEgp: payrollRecords.commissionEgp, amountPaid: payrollRecords.amountPaid })
+    .from(payrollRecords).where(and(eq(payrollRecords.crdts, crdts), eq(payrollRecords.month, month))).for("update");
+  const ids = rows.map(r => r.id);
+  const before = rows.map(r => ({ id: r.id, commissionEgp: r.commissionEgp ?? null }));
+  if (!rows.length) return { status: "no_row", ids, before };
+  if (rows.some(r => r.paymentStatus === "paid")) return { status: "paid", ids, before };
+  // A PART-paid month can still receive more commission, but never less: lowering it could leave the agent
+  // overpaid and recomputePaymentStatus would then quietly flip the row to "paid", hiding the overpayment.
+  const newAmt = parseFloat(amount ?? "0") || 0;
+  if (rows.some(r => (parseFloat(String(r.amountPaid ?? "0")) || 0) > 0 && newAmt < (parseFloat(String(r.commissionEgp ?? "0")) || 0) - 0.005)) {
+    return { status: "paid", ids, before };
+  }
+  await exec.update(payrollRecords)
+    .set({ commissionEgp: amount ?? "0", recordUpdatedAt: sql`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
+    .where(inArray(payrollRecords.id, ids));
+  for (const id of ids) await recomputePaymentStatus(id, exec);
+  return { status: "updated", ids, before };
+}
+
+/** Batch 10 (FIN-04): is the payroll month for this CRDTS already paid? (pre-check before multi-step moves) */
+export async function payrollMonthIsPaid(exec: DbExec, crdts: string, month: string): Promise<boolean> {
+  const { payrollRecords } = await import("../drizzle/schema");
+  const [r] = await exec.select({ id: payrollRecords.id }).from(payrollRecords)
+    .where(and(eq(payrollRecords.crdts, crdts), eq(payrollRecords.month, month), eq(payrollRecords.paymentStatus, "paid"))).limit(1);
+  return !!r;
 }
 
 /** recomputePaymentStatus for every record of the AGENT behind a CRDTS+month pair (used after
@@ -4074,8 +4188,11 @@ export async function processDueSeparations(): Promise<number> {
     if (!claimed) continue;
     try {
       const status = sep.type === "termination" ? "terminated" : "resigned";
-      const ag = await db.select({ candidateId: workforceAgents.candidateId })
+      const ag = await db.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
         .from(workforceAgents).where(eq(workforceAgents.traineeCode, sep.agentCode)).limit(1);
+      // Batch 10 (DATA-02): someone who already left (terminated / blacklisted / resigned on the spot) is never
+      // re-separated — that turned "terminated" into "resigned" and re-opened a settled salary.
+      if (!ag[0] || ["resigned", "terminated", "blacklisted"].includes(ag[0].agentStatus ?? "")) continue;
       // salarySettled:false queues the leaver for settlement instead of vanishing.
       await db.update(workforceAgents)
         .set({ agentStatus: status, isActive: false, salarySettled: false, updatedAt: new Date() })

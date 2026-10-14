@@ -59,6 +59,7 @@ vi.mock("./db", () => ({
   getReApplicants: vi.fn().mockResolvedValue([]),
   getTurnoverRate: vi.fn().mockResolvedValue({ rate: 5.0, separationsThisMonth: 1, currentHeadcount: 20 }),
   getCandidateBatch: vi.fn().mockResolvedValue(null),
+  revokeTraineePortalAccess: vi.fn().mockResolvedValue(null), // Batch 10 (HR-11)
   deleteBatch: vi.fn().mockResolvedValue(undefined),
   getDb: vi.fn().mockResolvedValue(null),
 }));

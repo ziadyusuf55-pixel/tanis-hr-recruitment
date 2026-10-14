@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "sonner";
+import { AuxByDayCard, type AuxAgentOption } from "@/components/AuxByDayCard";
 import { Clock, CalendarOff, AlertTriangle, CheckCircle2, Activity, BarChart2, Download, Trash2, LogOut, Users, Coffee, UtensilsCrossed, Timer } from "lucide-react";
 
 type PtoReq = {
@@ -117,6 +118,16 @@ export default function TimeTrackingAdmin() {
   const today = etDateKey();
   const [auxDate, setAuxDate] = useState(today);
   const [auxAgentFilter, setAuxAgentFilter] = useState("");
+  // Batch 9: AUX view mode — one day for everyone, or one agent day by day across a month.
+  const [auxMode, setAuxMode] = useState<"day" | "agent">("day");
+  const [auxAgentCode, setAuxAgentCode] = useState("");
+  const [auxAgentMonth, setAuxAgentMonth] = useState(() => etMonthKey());
+  const shiftAuxDate = (delta: number) => {
+    const d = new Date(`${auxDate}T00:00:00Z`);
+    if (Number.isNaN(d.getTime())) return;
+    d.setUTCDate(d.getUTCDate() + delta);
+    setAuxDate(d.toISOString().slice(0, 10));
+  };
 
   const currentMonth = etMonthKey();
   const [hoursMonth, setHoursMonth] = useState(currentMonth);
@@ -146,6 +157,16 @@ export default function TimeTrackingAdmin() {
     { enabled: tab === "aux" && /^\d{4}-\d{2}-\d{2}$/.test(auxDate), refetchInterval: 60000 }
   );
   const [prodShowAll, setProdShowAll] = useState(false);
+  const auxAgentRange = (() => {
+    const [y, m] = auxAgentMonth.split("-").map(Number);
+    const last = new Date(y!, m!, 0).getDate();
+    return { from: `${auxAgentMonth}-01`, to: `${auxAgentMonth}-${String(last).padStart(2, "0")}` };
+  })();
+  const { data: auxAgentList = [] } = trpc.timeTracking.workedSummary.useQuery(auxAgentRange, { enabled: tab === "aux" && auxMode === "agent" && /^\d{4}-\d{2}$/.test(auxAgentMonth) });
+  const auxAgentOptions: AuxAgentOption[] = (auxAgentList as Array<{ traineeCode: string; name: string; role?: string | null }>)
+    .map(r => ({ traineeCode: r.traineeCode, name: r.name, role: r.role ?? null }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const openAgentByDay = (code: string) => { setAuxAgentCode(code); setAuxAgentMonth(auxDate.slice(0, 7)); setAuxMode("agent"); };
   const { data: hoursSummary = [], isFetching: hoursLoading } = trpc.timeTracking.workedSummary.useQuery(
     { from: hoursFrom, to: hoursTo },
     { enabled: tab === "hours" }
@@ -440,15 +461,38 @@ export default function TimeTrackingAdmin() {
 
         {/* ── AUX LOGS ─────────────────────────────────────────────────────── */}
         <TabsContent value="aux" className="mt-4">
+          <div className="inline-flex rounded-md border p-0.5 mb-3 bg-muted/40" role="tablist" aria-label="AUX view">
+            <button type="button" role="tab" aria-selected={auxMode === "day"} onClick={() => setAuxMode("day")}
+              className={`px-3 py-1 text-sm rounded ${auxMode === "day" ? "bg-background shadow-sm font-medium" : "text-muted-foreground"}`}>
+              One day · all agents
+            </button>
+            <button type="button" role="tab" aria-selected={auxMode === "agent"} onClick={() => setAuxMode("agent")}
+              className={`px-3 py-1 text-sm rounded ${auxMode === "agent" ? "bg-background shadow-sm font-medium" : "text-muted-foreground"}`}>
+              One agent · day by day
+            </button>
+          </div>
+          {auxMode === "agent" ? (
+            <AuxByDayCard
+              agents={auxAgentOptions}
+              traineeCode={auxAgentCode}
+              onAgentChange={setAuxAgentCode}
+              month={auxAgentMonth}
+              onMonthChange={setAuxAgentMonth}
+              onOpenDay={date => { setAuxDate(date); setAuxAgentFilter(auxAgentCode); setAuxMode("day"); }}
+            />
+          ) : (<>
           <div className="flex flex-wrap items-center gap-3 mb-4">
             <div className="flex items-center gap-2">
               <label className="text-sm font-medium">Date:</label>
+              <Button size="sm" variant="outline" className="h-8 px-2" onClick={() => shiftAuxDate(-1)} aria-label="Previous day">‹</Button>
               <input
                 type="date"
                 value={auxDate}
                 onChange={e => setAuxDate(e.target.value)}
                 className="rounded-md border px-2.5 py-1.5 text-sm bg-background"
               />
+              <Button size="sm" variant="outline" className="h-8 px-2" onClick={() => shiftAuxDate(1)} aria-label="Next day">›</Button>
+              {auxDate !== today && <Button size="sm" variant="ghost" className="h-8 text-xs" onClick={() => setAuxDate(today)}>Today</Button>}
             </div>
             <div className="flex items-center gap-2">
               <label className="text-sm font-medium">Agent Code:</label>
@@ -577,7 +621,7 @@ export default function TimeTrackingAdmin() {
                             return (
                               <TableRow key={r.traineeCode}>
                                 <TableCell>
-                                  <div className="font-medium text-sm">{r.name}</div>
+                                  <button type="button" className="font-medium text-sm hover:underline text-left" title="See this agent day by day" onClick={() => openAgentByDay(r.traineeCode)}>{r.name}</button>
                                   <div className="text-[11px] text-muted-foreground font-mono">{r.traineeCode}</div>
                                 </TableCell>
                                 <TableCell className="text-sm">{r.role ?? <span className="text-muted-foreground">—</span>}</TableCell>
@@ -763,6 +807,7 @@ export default function TimeTrackingAdmin() {
               </Card>
             );
           })()}
+          </>)}
         </TabsContent>
 
         {/* ── MONTHLY HOURS ─────────────────────────────────────────────────── */}

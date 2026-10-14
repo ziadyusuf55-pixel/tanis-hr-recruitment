@@ -16,7 +16,6 @@ export const TRPC_UPLOAD_PROCEDURES: ReadonlySet<string> = new Set([
   "documents.uploadForAgent",
   "workforce.setMyAvatar",
   "payrollV2.uploadPayrollV2",
-  "agent.uploadPayroll",
   "commission.upload",
   "commission.uploadLeaderboard",
   "coaching.upload",
