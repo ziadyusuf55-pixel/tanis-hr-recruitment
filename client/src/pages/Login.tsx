@@ -6,6 +6,7 @@ import { useState, useEffect } from "react";
 import { useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { toast } from "sonner";
+import { portalKind } from "@/lib/portalHost";
 
 const TANIS_LOGO_WHITE =
   "https://d2xsxph8kpxj0f.cloudfront.net/310419663028909162/GKQCuajYkpcdyw75NP8gmu/tanis-logo-white_d38279a7.png";
@@ -57,7 +58,9 @@ function Spinner() {
 export default function Login() {
   const { isAuthenticated, loading } = useAuth();
   const [, navigate] = useLocation();
-  const [mode, setMode] = useState<Mode>("welcome");
+  // Batch 8: the agent link shows ONLY the agent sign-in; the staff link shows ONLY the staff sign-in.
+  const forcedMode: Mode | null = portalKind === "agent" ? "agent" : portalKind === "admin" ? "admin" : null;
+  const [mode, setMode] = useState<Mode>(forcedMode ?? "welcome");
 
   const [traineeCode, setTraineeCode] = useState("");
   const [password, setPassword] = useState("");
@@ -69,6 +72,7 @@ export default function Login() {
   const agentLoginMutation = trpc.agent.login.useMutation();
 
   useEffect(() => {
+    if (portalKind === "agent") return; // staff sessions don't exist on the agent link
     if (!loading && isAuthenticated) navigate("/");
   }, [loading, isAuthenticated, navigate]);
 
@@ -237,7 +241,7 @@ export default function Login() {
         {/* ── ADMIN LOGIN ── */}
         {mode === "admin" && (
           <div className="w-full max-w-md animate-in fade-in slide-in-from-bottom-3 duration-300">
-            <button
+            {!forcedMode && <button
               onClick={() => setMode("welcome")}
               className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors mb-8"
             >
@@ -245,7 +249,7 @@ export default function Login() {
                 <path d="m15 18-6-6 6-6"/>
               </svg>
               Back
-            </button>
+            </button>}
 
             <div className="mb-8">
               <div
@@ -297,7 +301,7 @@ export default function Login() {
         {/* ── AGENT LOGIN ── */}
         {mode === "agent" && (
           <div className="w-full max-w-md animate-in fade-in slide-in-from-bottom-3 duration-300">
-            <button
+            {!forcedMode && <button
               onClick={() => setMode("welcome")}
               className="flex items-center gap-1.5 text-sm text-muted-foreground hover:text-foreground transition-colors mb-8"
             >
@@ -305,7 +309,7 @@ export default function Login() {
                 <path d="m15 18-6-6 6-6"/>
               </svg>
               Back
-            </button>
+            </button>}
 
             <div className="mb-8">
               <div

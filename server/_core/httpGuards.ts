@@ -2,9 +2,12 @@
  * HTTP-level guards, kept out of index.ts so they can be mounted on a test server.
  *  - installBodyParsers: ONE size rule (bodyLimitFor) for the early Content-Length check AND the JSON parser.
  *  - createDocUploadHandler: /api/upload-doc — exactly one file, bounded total request bytes.
+ *  - createPortalHostGuard: Batch 8 — agent link vs staff link enforcement.
  */
 import express, { type Express, type Request, type Response } from "express";
 import { randomBytes } from "crypto";
+import { parse as parseCookieHeader } from "cookie";
+import { portalKindForHost, PORTAL_ORIGINS, type PortalKind } from "@shared/portalHost";
 import {
   bodyLimitFor, SMALL_BODY_BYTES, UPLOAD_BODY_BYTES,
   DOC_UPLOAD_MAX_FILE_BYTES, DOC_UPLOAD_MAX_REQUEST_BYTES,
@@ -122,4 +125,69 @@ export function createDocUploadHandler(deps: UploadDeps) {
       fail(500, "Upload failed.");
     }
   };
+}
+
+// ─── Batch 8: separate agent / staff links ──────────────────────────────────
+
+/** The host the browser actually used. Behind the hosting proxy Host is the upstream, so prefer
+ *  X-Forwarded-Host — but only when we trust the proxy (otherwise a client could spoof it). */
+export function requestHost(req: Request, trustProxy: boolean): string {
+  const fwd = trustProxy ? (req.headers["x-forwarded-host"] as string | undefined) : undefined;
+  return (fwd?.split(",")[0]?.trim() || (req.headers["host"] as string | undefined) || "");
+}
+
+export function stripCookies(req: { headers: { cookie?: string } }, names: string[]) {
+  if (!req.headers.cookie) return;
+  const parsed = parseCookieHeader(req.headers.cookie);
+  let changed = false;
+  for (const n of names) if (n in parsed) { delete parsed[n]; changed = true; }
+  if (!changed) return;
+  req.headers.cookie = Object.entries(parsed).map(([k, v]) => `${k}=${encodeURIComponent(v ?? "")}`).join("; ");
+}
+
+/** tRPC procedure names in a (possibly batched) /api/trpc/a.b,c.d path. */
+function trpcProcs(path: string): string[] {
+  if (!path.startsWith("/api/trpc/")) return [];
+  return path.slice("/api/trpc/".length).split(",").map(p => p.trim()).filter(Boolean);
+}
+
+export type PortalGuardOptions = {
+  trustProxy: boolean;
+  staffCookies: string[];  // e.g. ["app_session_id", "tanis_admin_session"]
+  agentCookies: string[];  // e.g. ["tanis_agent_session"]
+};
+
+/**
+ * Agent link: the staff session is dropped before anything reads it (so every staff-only endpoint
+ * answers "not signed in"), and staff sign-in endpoints are refused.
+ * Staff link: the agent session is dropped and the agent sign-in is refused.
+ * Any other host ("both") is left exactly as before.
+ */
+export function createPortalHostGuard(opts: PortalGuardOptions) {
+  return (req: Request, res: Response, next: () => void) => {
+    const kind: PortalKind = portalKindForHost(requestHost(req, opts.trustProxy));
+    (req as { portalKind?: PortalKind }).portalKind = kind;
+    if (kind === "both") return next();
+    const procs = trpcProcs(req.path);
+    if (kind === "agent") {
+      stripCookies(req, opts.staffCookies);
+      if (req.path.startsWith("/api/oauth") || procs.some(p => p.startsWith("adminAuth."))) {
+        res.status(403).json({ error: "Staff sign-in is not available on the agent portal." });
+        return;
+      }
+    } else {
+      stripCookies(req, opts.agentCookies);
+      if (procs.includes("agent.login")) {
+        res.status(403).json({ error: "Agents sign in at hub.tanis-eg.com." });
+        return;
+      }
+    }
+    next();
+  };
+}
+
+/** Our own public origins: whatever ALLOWED_ORIGIN lists, plus BOTH portal links (always ours). */
+export function allowedOrigins(envValue: string | undefined = process.env.ALLOWED_ORIGIN): string[] {
+  const fromEnv = (envValue ?? "").split(",").map(o => o.trim().replace(/\/$/, "")).filter(Boolean);
+  return Array.from(new Set([...fromEnv, ...PORTAL_ORIGINS]));
 }

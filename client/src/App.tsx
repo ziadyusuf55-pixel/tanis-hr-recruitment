@@ -10,7 +10,8 @@ import { trpc as trpcClient } from "@/lib/trpc";
 import { useAuth } from "./_core/hooks/useAuth";
 import { getLoginUrl } from "./const";
 import { useEffect, lazy, Suspense } from "react";
-import { useLocation } from "wouter";
+import { useLocation, Redirect } from "wouter";
+import { portalKind, AGENT_PORTAL_ORIGIN } from "./lib/portalHost";
 import DashboardLayout from "./components/DashboardLayout";
 
 // F19: every page is its own chunk — the browser only downloads the screen being opened.
@@ -117,7 +118,34 @@ function ProtectedRoute({ component: Component }: { component: React.ComponentTy
   );
 }
 
+/** Staff link: agent pages live on the agent link — send the browser there (same path). */
+function GoToAgentPortal() {
+  const [location] = useLocation();
+  useEffect(() => { window.location.replace(`${AGENT_PORTAL_ORIGIN}${location}${window.location.search}`); }, [location]);
+  return null;
+}
+
+/** Agent link (hub.tanis-eg.com): ONLY the agent portal exists here. No staff pages, no staff login. */
+function AgentOnlyRouter() {
+  return (
+    <Suspense fallback={<PageFallback />}>
+    <Switch>
+      <Route path="/login" component={Login} />
+      <Route path="/agent/change-password" component={ChangePasswordPage} />
+      <Route path="/agent/tracker" component={TimeTrackerPage} />
+      <Route path="/agent/login" component={AgentPortal} />
+      <Route path="/agent" component={AgentPortal} />
+      {/* Everything else (/, old staff bookmarks, unknown paths) → the agent portal, which sends a
+          signed-out visitor to the agent sign-in. */}
+      <Route><Redirect to="/agent" /></Route>
+    </Switch>
+    </Suspense>
+  );
+}
+
 function Router() {
+  if (portalKind === "agent") return <AgentOnlyRouter />;
+  const agentPage = (C: React.ComponentType<any>): React.ComponentType<any> => (portalKind === "admin" ? GoToAgentPortal : C);
   return (
     <Suspense fallback={<PageFallback />}>
     <Switch>
@@ -153,13 +181,13 @@ function Router() {
       <Route path="/clients" component={() => <ProtectedRoute component={Clients} />} />
       <Route path="/clients/:id" component={() => <ProtectedRoute component={ClientDashboardPage} />} />
       <Route path="/time-tracking" component={() => <ProtectedRoute component={TimeTrackingAdmin} />} />
-      <Route path="/agent/tracker" component={TimeTrackerPage} />
+      <Route path="/agent/tracker" component={agentPage(TimeTrackerPage)} />
       <Route path="/requests" component={() => <ProtectedRoute component={Requests} />} />
       <Route path="/settings" component={() => <ProtectedRoute component={Settings} />} />
       <Route path="/admin-invite" component={AdminInviteAccept} />
-      <Route path="/agent/change-password" component={ChangePasswordPage} />
-      <Route path="/agent" component={AgentPortal} />
-      <Route path="/agent/login" component={AgentPortal} />
+      <Route path="/agent/change-password" component={agentPage(ChangePasswordPage)} />
+      <Route path="/agent" component={agentPage(AgentPortal)} />
+      <Route path="/agent/login" component={agentPage(AgentPortal)} />
       <Route path="/404" component={NotFound} />
       <Route component={NotFound} />
     </Switch>

@@ -31,7 +31,7 @@ export default function AdminInviteAccept() {
         // Account already set up — just redirect to login
         toast.success("Your account is already set up. Please log in.");
         setTimeout(() => {
-          window.location.href = "/admin";
+          window.location.href = "/login";
         }, 1500);
         return;
       }

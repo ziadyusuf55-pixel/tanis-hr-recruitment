@@ -2,6 +2,7 @@ import { COOKIE_NAME, ONE_YEAR_MS, THIRTY_DAYS_MS } from "@shared/const";
 import type { Express, Request, Response } from "express";
 import * as db from "../db";
 import { getSessionCookieOptions } from "./cookies";
+import { allowedOrigins, requestHost } from "./httpGuards";
 import { sdk } from "./sdk";
 import { logSession } from "../sessionLog";
 
@@ -26,8 +27,8 @@ export function registerOAuthRoutes(app: Express) {
       try {
         const decoded = atob(state);
         const stateOrigin = new URL(decoded).origin;
-        const allowed = (process.env.ALLOWED_ORIGIN ?? "https://hub.tanis-eg.com").split(",").map(o => o.trim());
-        const selfOrigin = `${req.protocol}://${req.get("host")}`;
+        const allowed = allowedOrigins();
+        const selfOrigin = `${req.protocol}://${requestHost(req, req.app.get("trust proxy") ? true : false)}`;
         if (process.env.NODE_ENV === "production" && !allowed.includes(stateOrigin) && stateOrigin !== selfOrigin) {
           res.status(400).json({ error: "Invalid state" });
           return;

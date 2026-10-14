@@ -6,6 +6,7 @@ import { createRoot } from "react-dom/client";
 import superjson from "superjson";
 import App from "./App";
 import { getLoginUrl } from "./const";
+import { portalKind, signInPathFor } from "./lib/portalHost";
 import "./index.css";
 
 const queryClient = new QueryClient();
@@ -18,6 +19,12 @@ const redirectToLoginIfUnauthorized = (error: unknown) => {
 
   if (!isUnauthorized) return;
 
+  // Batch 8: an agent (on the agent link, or on an /agent page) goes back to the agent sign-in —
+  // never to the staff login.
+  if (signInPathFor(portalKind, window.location.pathname) === "agent-login") {
+    if (window.location.pathname !== "/login") window.location.href = "/login";
+    return;
+  }
   window.location.href = getLoginUrl();
 };
 

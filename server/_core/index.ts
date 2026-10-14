@@ -8,7 +8,9 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { resolveAgentSession } from "./agentAuth";
-import { installBodyParsers, createDocUploadHandler } from "./httpGuards";
+import { installBodyParsers, createDocUploadHandler, createPortalHostGuard, allowedOrigins } from "./httpGuards";
+import { COOKIE_NAME } from "@shared/const";
+import { AGENT_COOKIE } from "./agentAuth";
 import { isSlackApprover, parseSlackApprovers } from "./policy";
 import { requestIdMiddleware } from "./requestContext";
 import { sdk } from "./sdk";
@@ -253,15 +255,26 @@ function verifyState(raw: string | undefined): Record<string, string> | null {
   try { return JSON.parse(Buffer.from(payload!, "base64url").toString()) as Record<string, string>; } catch { return null; }
 }
 function isAllowedOrigin(origin: string): boolean {
-  const allowed = (process.env.ALLOWED_ORIGIN ?? "https://hub.tanis-eg.com").split(",").map(o => o.trim()).filter(Boolean);
   if (process.env.NODE_ENV !== "production") return true;
-  return allowed.includes(origin);
+  return allowedOrigins().includes(origin);
 }
 
 async function startServer() {
   const app = express();
   const server = createServer(app);
   if (TRUST_PROXY) app.set("trust proxy", 1);
+
+  // ── Batch 8: hub.tanis-eg.com = agents only, admin.tanis-eg.com = staff only. Runs before
+  // every route, so no handler ever sees the "other side's" session on the wrong link. ──
+  app.use(createPortalHostGuard({
+    trustProxy: TRUST_PROXY,
+    staffCookies: [COOKIE_NAME, "tanis_admin_session"],
+    agentCookies: [AGENT_COOKIE],
+  }));
+  // Read-only: which link is this? (deploy check — expect "agent" on hub, "admin" on admin)
+  app.get("/api/portal-host", (req, res) => {
+    res.json({ kind: (req as { portalKind?: string }).portalKind ?? "both" });
+  });
 
   // ── CORS — same-origin app; echo only allow-listed Origins, never "*" with credentials ──
   app.use((req, res, next) => {
