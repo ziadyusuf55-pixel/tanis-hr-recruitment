@@ -24,20 +24,21 @@ const EXTRAS     = ["/requests", "/training"];
 // A "manager" can reach everything except /settings.
 const EVERYTHING_BUT_SETTINGS = [
   "/", ...OPERATIONS, ...HR_TABS, ...EXTRAS, "/business-development", "/clients", "/my-profile",
-  "/time-tracking",
+  "/time-tracking", "/management-aux",
 ];
 
 const ROLE_PATHS: Record<string, string[]> = {
   manager: EVERYTHING_BUT_SETTINGS,
   // Batch 10 (OPS-06): + Time Tracking — the server already lets HR read and fix time records.
-  hr: ["/", ...HR_TABS, "/requests", "/training", "/business-development", "/my-profile", "/time-tracking"],
+  hr: ["/", ...HR_TABS, "/requests", "/training", "/business-development", "/my-profile", "/time-tracking", "/management-aux"],
   // Batch 10 (OPS-06): + Time Tracking, Leave Management, Agent Profiles — the server already lets ops managers
   // fix time records and decide/cancel leave, but they had no page to do it from.
   ops_manager: ["/", ...OPERATIONS, "/performance-reports", "/clients", "/training", "/requests", "/business-development", "/my-profile",
-    "/time-tracking", "/leave-management", "/agent-profiles"],
-  // Team leads: Operations + HR (WITHOUT money pages) + BD
-  team_lead: ["/", ...OPERATIONS, ...HR_NO_MONEY, ...EXTRAS, "/business-development", "/my-profile"],
-  finance: ["/", ...MONEY, "/coaching-admin", "/my-profile"],
+    "/time-tracking", "/leave-management", "/agent-profiles", "/management-aux"],
+  // Team leads: Operations + HR (WITHOUT money pages) + BD + Time Tracking (Batch 11: scoped to own team on server)
+  team_lead: ["/", ...OPERATIONS, ...HR_NO_MONEY, ...EXTRAS, "/business-development", "/my-profile", "/time-tracking"],
+  // Batch 11 (FIN-RO): finance gets read-only access to operations & HR pages (server enforces read-only)
+  finance: ["/", ...MONEY, ...OPERATIONS, "/performance-reports", "/agent-profiles", "/leave-management", "/coaching-admin", "/my-profile", "/time-tracking"],
   bd: ["/business-development", ...OPERATIONS, "/my-profile"],
 };
 

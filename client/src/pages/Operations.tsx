@@ -819,6 +819,8 @@ export default function Operations() {
   const [selectedCampaignId, setSelectedCampaignId] = useState<number | "all">("all");
   const [clientFilter, setClientFilter] = useState<number | "all">("all");
 
+  const { user: _opsUser } = useAuth();
+  const _opsRole = (_opsUser as { role?: string } | null)?.role ?? "";
   const [selectedPosition, setSelectedPosition] = useState<string | "all">("all");
   const [search, setSearch] = useState("");
   const [tlFilter, setTlFilter] = useState<string>("all");
@@ -909,6 +911,11 @@ export default function Operations() {
   });
   const updateAgent = trpc.workforce.update.useMutation({
     onSuccess: () => { utils.workforce.list.invalidate(); toast.success("Agent updated"); setEditDialog(false); },
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+  // Batch 11 (AUX-01): mustLogAux toggle (admin only)
+  const setMustLogAux = trpc.timeTracking.setMustLogAux.useMutation({
+    onSuccess: (_d, v) => { utils.workforce.list.invalidate(); toast.success(v.mustLogAux ? "Agent must now log AUX (managed attendance)" : "AUX flag removed — agent uses normal Time Tracking"); },
     onError: (e) => toast.error(getErrorMessage(e)),
   });
   // #5 — CRDTS reuse detection + archive
@@ -2019,6 +2026,19 @@ export default function Operations() {
                 <input type="checkbox" checked={!!((editForm as Record<string,unknown>).rehireEligible ?? true)} onChange={e => setEditForm(f => ({ ...f, rehireEligible: e.target.checked }))} />
                 <span className="text-muted-foreground">Eligible for rehire</span>
               </label>
+              {(_opsRole === "owner" || _opsRole === "admin") && editingAgent && (
+                <label className="flex items-center gap-2 cursor-pointer text-sm">
+                  <input type="checkbox" checked={!!(editingAgent as Record<string,unknown>).mustLogAux}
+                    disabled={setMustLogAux.isPending}
+                    onChange={(e) => {
+                      const val = e.target.checked;
+                      setMustLogAux.mutate({ traineeCode: editingAgent.traineeCode, mustLogAux: val }, {
+                        onSuccess: () => { (editingAgent as Record<string,unknown>).mustLogAux = val; setEditingAgent({ ...editingAgent }); },
+                      });
+                    }} />
+                  <span className="text-muted-foreground">Must Log AUX (managed attendance)</span>
+                </label>
+              )}
               {!((editForm as Record<string,unknown>).rehireEligible ?? true) && (
                 <div>
                   <label className="text-xs font-medium text-muted-foreground mb-1 block">Reason (not eligible for rehire)</label>

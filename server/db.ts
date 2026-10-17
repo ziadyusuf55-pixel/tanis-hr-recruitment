@@ -1735,6 +1735,7 @@ export async function listWorkforceAgents(campaignId?: number, teamLeader?: stri
     probationEndDate: workforceAgents.probationEndDate,
     rehireEligible: workforceAgents.rehireEligible,
     rehireNote: workforceAgents.rehireNote,
+    mustLogAux: workforceAgents.mustLogAux,
   }).from(workforceAgents)
     .leftJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
     .orderBy(workforceAgents.fullName);

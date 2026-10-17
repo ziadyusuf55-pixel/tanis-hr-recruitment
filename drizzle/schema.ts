@@ -556,6 +556,8 @@ export const workforceAgents = mysqlTable("workforce_agents", {
   sessionRevokedAt: bigint("sessionRevokedAt", { mode: "number" }),    // set on terminate/resign — any session JWT issued BEFORE this timestamp is rejected
   isDemo: boolean("isDemo").default(false), // demo/test accounts — excluded from all reports and headcount
   promotedAt: bigint("promotedAt", { mode: "number" }),               // set when agent is promoted to a Hub role — removes from roster, revokes portal access
+  // Batch 11 (AUX-01): management staff who must clock in/out via AUX tab instead of Time Tracking.
+  mustLogAux: boolean("mustLogAux").default(false).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 }, (t) => ({
@@ -1706,3 +1708,21 @@ export const agentShifts = mysqlTable(
 );
 export type AgentShift = typeof agentShifts.$inferSelect;
 export type InsertAgentShift = typeof agentShifts.$inferInsert;
+
+// ── Assignment history ───────────────────────────────────────────────────────
+// Batch 11 (ASSIGN-01): tracks campaign and team-leader changes over time.
+export const assignmentHistory = mysqlTable("assignment_history", {
+  id: int("id").autoincrement().primaryKey(),
+  traineeCode: varchar("traineeCode", { length: 100 }).notNull(),
+  /** "campaign" or "team_leader" */
+  changeType: mysqlEnum("changeType", ["campaign", "team_leader"]).notNull(),
+  previousValue: varchar("previousValue", { length: 255 }),
+  newValue: varchar("newValue", { length: 255 }),
+  changedBy: varchar("changedBy", { length: 255 }),       // name/email of the user who made the change
+  changedAt: bigint("changedAt", { mode: "number" }).notNull(),
+  note: varchar("note", { length: 500 }),
+}, (t) => ({
+  traineeIdx: index("idx_assign_hist_trainee").on(t.traineeCode),
+  changedAtIdx: index("idx_assign_hist_date").on(t.changedAt),
+}));
+export type AssignmentHistoryRow = typeof assignmentHistory.$inferSelect;

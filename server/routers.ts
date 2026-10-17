@@ -2604,7 +2604,36 @@ const workforceRouter = router({
         before: Object.fromEntries(_changed.map(k => [k, (_before as Record<string, unknown>)[k] ?? null])),
         after: Object.fromEntries(_changed.map(k => [k, (rest as Record<string, unknown>)[k] ?? null])),
       });
+      // Batch 11 (ASSIGN-01): log campaign / team-leader changes to assignment_history
+      try {
+        const { assignmentHistory } = await import("../drizzle/schema");
+        const { getDb: _ahDb } = await import("./db");
+        const _ahd = await _ahDb();
+        if (_ahd) {
+          const changedBy = ctx.user?.name ?? ctx.user?.email ?? "admin";
+          const now = Date.now();
+          if (input.campaignId !== undefined && _before.campaignId !== input.campaignId) {
+            const prevCampaign = _before.campaignId ? (await getCampaignById(_before.campaignId))?.name ?? String(_before.campaignId) : null;
+            const newCampaign = (await getCampaignById(input.campaignId))?.name ?? String(input.campaignId);
+            await _ahd.insert(assignmentHistory).values({ traineeCode, changeType: "campaign", previousValue: prevCampaign, newValue: newCampaign, changedBy, changedAt: now });
+          }
+          if (input.teamLeader !== undefined && (_before.teamLeader ?? null) !== (input.teamLeader || null)) {
+            await _ahd.insert(assignmentHistory).values({ traineeCode, changeType: "team_leader", previousValue: _before.teamLeader ?? null, newValue: input.teamLeader || null, changedBy, changedAt: now });
+          }
+        }
+      } catch (e) { console.error("[AssignmentHistory] Failed to log:", e); }
       return result;
+    }),
+  // Batch 11 (ASSIGN-01): query assignment history for an agent
+  assignmentHistory: staffProcedure
+    .input(z.object({ traineeCode: z.string() }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) return [];
+      const { assignmentHistory } = await import("../drizzle/schema");
+      const { eq, desc } = await import("drizzle-orm");
+      return db.select().from(assignmentHistory).where(eq(assignmentHistory.traineeCode, input.traineeCode)).orderBy(desc(assignmentHistory.changedAt));
     }),
   getMyProfile: agentProcedure.query(({ ctx }) => getWorkforceAgentByCode(ctx.agent.traineeCode)),
   // Agent: upload my profile picture (stores the file + saves the URL on my record)
@@ -8913,6 +8942,15 @@ async function assertTimeTrackingAccess(traineeCode: string) {
   const { getAgentTimeTrackingAccess } = await import("./db");
   const access = await getAgentTimeTrackingAccess(traineeCode);
   if (!access.allowed) throw new TRPCError({ code: "FORBIDDEN", message: "Time tracking is not enabled for your client." });
+  // Batch 11 (AUX-01): agents flagged with mustLogAux use the management AUX system instead
+  const { getDb } = await import("./db");
+  const db = await getDb();
+  if (db) {
+    const { workforceAgents } = await import("../drizzle/schema");
+    const { eq } = await import("drizzle-orm");
+    const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, traineeCode)).limit(1);
+    if (wf?.mustLogAux) throw new TRPCError({ code: "FORBIDDEN", message: "Your attendance is managed by your supervisor. Please check in with them." });
+  }
   return access;
 }
 
@@ -8947,10 +8985,26 @@ async function syncPresenceFromState(traineeCode: string, auxType: string | null
   await db.update(agentPresence).set({ status, lastSeen: Date.now() }).where(eq(agentPresence.traineeCode, traineeCode));
 }
 
-// Time-tracking data is operational: HR / managers / ops / team leads read it; finance and BD do not.
-const opsReadProcedure = roleProcedure("hr", "manager", "ops_manager", "team_lead");
+// Time-tracking data is operational: HR / managers / ops / team leads / finance read it; BD does not.
+// Batch 11 (FIN-RO): finance added for read-only access to operations pages.
+const opsReadProcedure = roleProcedure("hr", "manager", "ops_manager", "team_lead", "finance");
 // Mutating shifts / AUX is reserved for HR, managers and ops managers (team leads read only).
 const opsWriteProcedure = roleProcedure("hr", "manager", "ops_manager");
+
+// Batch 11 (TL-SCOPE): team leads only see agents in their own team.
+// Returns the TL's fullName if the user is a team_lead, else null (= no filter).
+async function resolveTeamLeadFilter(ctx: { user?: { role?: string; openId?: string } | null }): Promise<string | null> {
+  if (ctx.user?.role !== "team_lead") return null;
+  const openId = ctx.user.openId;
+  if (!openId) return "__NO_MATCH__";
+  const { getDb } = await import("./db");
+  const { eq } = await import("drizzle-orm");
+  const db = await getDb();
+  if (!db) return "__NO_MATCH__";
+  const { workforceAgents } = await import("../drizzle/schema");
+  const [wf] = await db.select({ fullName: workforceAgents.fullName }).from(workforceAgents).where(eq(workforceAgents.openId, openId)).limit(1);
+  return wf?.fullName ?? "__NO_MATCH__";
+}
 const timeTrackingRouter = router({
   /** Whether the current agent's client has time tracking enabled. */
   checkAccess: publicProcedure.query(async ({ ctx }) => {
@@ -9279,13 +9333,17 @@ const timeTrackingRouter = router({
       from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
       to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
     }).refine(i => (!!i.from === !!i.to) && (!i.from || !i.to || i.from <= i.to), { message: "from/to must both be set and from <= to" }))
-    .query(async ({ input }) => {
+    .query(async ({ ctx, input }) => {
       const { agentAuxLogs, workforceAgents, campaigns, clients } = await import("../drizzle/schema");
       const { getDb } = await import("./db");
       const { eq, and, gte, lt, or, isNull } = await import("drizzle-orm");
       const { ttDateKey, ttDayBounds } = await import("./_core/time");
       const db = await getDb();
       if (!db) return [];
+
+      // Batch 11 (TL-SCOPE): team leads only see their own team
+      const tlFilter = await resolveTeamLeadFilter(ctx);
+
       const conds = [];
       if (input.traineeCode) conds.push(eq(agentAuxLogs.traineeCode, input.traineeCode));
       // Days are US-Eastern calendar days (Quantum works US hours) so an overnight shift's AUX stays on one day.
@@ -9295,6 +9353,9 @@ const timeTrackingRouter = router({
         const date = input.date ?? (input.traineeCode ? null : ttDateKey());
         if (date) { const { start, end } = ttDayBounds(date); conds.push(gte(agentAuxLogs.startTime, start), lt(agentAuxLogs.startTime, end)); }
       }
+      // Batch 11 (TL-SCOPE): if team lead, restrict to their agents
+      if (tlFilter) conds.push(eq(workforceAgents.teamLeader, tlFilter));
+
       return db.select({
         id: agentAuxLogs.id, traineeCode: agentAuxLogs.traineeCode, auxType: agentAuxLogs.auxType,
         startTime: agentAuxLogs.startTime, endTime: agentAuxLogs.endTime, durationMs: agentAuxLogs.durationMs, note: agentAuxLogs.note,
@@ -9406,7 +9467,7 @@ const timeTrackingRouter = router({
       to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }).refine(i => i.from <= i.to, { message: "from must be on or before to" })
       .refine(i => (Date.parse(i.to) - Date.parse(i.from)) / 86400000 <= 62, { message: "Pick 62 days or fewer." }))
-    .query(async ({ input }) => {
+    .query(async ({ ctx, input }) => {
       const { agentShifts, agentAuxLogs, workforceAgents, leaveRequests } = await import("../drizzle/schema");
       const { getDb } = await import("./db");
       const { eq, and, gte, lt, lte } = await import("drizzle-orm");
@@ -9419,8 +9480,12 @@ const timeTrackingRouter = router({
       const [agent] = await db.select({
         traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, jobTitle: workforceAgents.jobTitle,
         shiftHours: workforceAgents.shiftHours, offDay1: workforceAgents.offDay1, offDay2: workforceAgents.offDay2,
+        teamLeader: workforceAgents.teamLeader,
       }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
       if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found." });
+      // Batch 11 (TL-SCOPE): team leads can only view their own agents
+      const tlFilter = await resolveTeamLeadFilter(ctx);
+      if (tlFilter && agent.teamLeader !== tlFilter) throw new TRPCError({ code: "FORBIDDEN", message: "You can only view agents on your team." });
       const AUX_WINDOW_MS = 20 * 3600000;
       const fromMs = ttDayBounds(input.from).start;
       const toMs = ttDayBounds(input.to).end;
@@ -9446,6 +9511,132 @@ const timeTrackingRouter = router({
       };
     }),
 
+  // ─── Batch 11: Management AUX (AUX-01) ───────────────────────────────────────
+  /** Set the mustLogAux flag on a workforce agent (owner/admin only; can't flag owner/admin accounts). */
+  setMustLogAux: adminProcedure
+    .input(z.object({ traineeCode: z.string().min(1), mustLogAux: z.boolean() }))
+    .mutation(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { workforceAgents } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      // Prevent flagging owner/admin accounts
+      const [agent] = await db.select({ openId: workforceAgents.openId }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+      if (agent.openId && input.mustLogAux) {
+        const { users } = await import("../drizzle/schema");
+        const [u] = await db.select({ role: users.role }).from(users).where(eq(users.openId, agent.openId)).limit(1);
+        if (u && (u.role === "owner" || u.role === "admin")) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Cannot set mustLogAux on owner/admin accounts." });
+        }
+      }
+      await db.update(workforceAgents).set({ mustLogAux: input.mustLogAux }).where(eq(workforceAgents.traineeCode, input.traineeCode));
+      return { ok: true };
+    }),
+
+  /** Management AUX: admin clocks in a mustLogAux agent. */
+  mgmtAuxClockIn: opsWriteProcedure
+    .input(z.object({ traineeCode: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { agentShifts, workforceAgents } = await import("../drizzle/schema");
+      const { eq, and, isNull } = await import("drizzle-orm");
+      const { ttDateKey } = await import("./_core/time");
+      // Verify the agent has mustLogAux
+      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+      // Check for existing open shift
+      const [open] = await db.select({ id: agentShifts.id }).from(agentShifts).where(and(eq(agentShifts.traineeCode, input.traineeCode), isNull(agentShifts.clockOut))).limit(1);
+      if (open) throw new TRPCError({ code: "CONFLICT", message: "Agent already has an open shift." });
+      const now = Date.now();
+      await db.insert(agentShifts).values({ traineeCode: input.traineeCode, workforceAgentId: await workforceIdByCode(db, input.traineeCode), date: ttDateKey(now), clockIn: now, createdAt: now });
+      return { ok: true, clockIn: now };
+    }),
+
+  /** Management AUX: admin clocks out a mustLogAux agent. */
+  mgmtAuxClockOut: opsWriteProcedure
+    .input(z.object({ traineeCode: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { agentShifts, workforceAgents } = await import("../drizzle/schema");
+      const { eq, and, isNull, desc } = await import("drizzle-orm");
+      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+      const [open] = await db.select({ id: agentShifts.id, clockIn: agentShifts.clockIn }).from(agentShifts).where(and(eq(agentShifts.traineeCode, input.traineeCode), isNull(agentShifts.clockOut))).orderBy(desc(agentShifts.clockIn)).limit(1);
+      if (!open) throw new TRPCError({ code: "NOT_FOUND", message: "No open shift to clock out." });
+      const now = Date.now();
+      const durationMs = now - open.clockIn;
+      await db.update(agentShifts).set({ clockOut: now, durationMs }).where(eq(agentShifts.id, open.id));
+      return { ok: true, clockOut: now, durationMs };
+    }),
+
+  /** Management AUX: admin starts a break for a mustLogAux agent. */
+  mgmtAuxStartBreak: opsWriteProcedure
+    .input(z.object({ traineeCode: z.string().min(1), auxType: z.enum(["break", "meeting", "coaching", "prayer", "other"]).default("break") }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { agentAuxLogs, workforceAgents } = await import("../drizzle/schema");
+      const { eq, and, isNull } = await import("drizzle-orm");
+      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+      // Check for existing open AUX
+      const [openAux] = await db.select({ id: agentAuxLogs.id }).from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), isNull(agentAuxLogs.endTime))).limit(1);
+      if (openAux) throw new TRPCError({ code: "CONFLICT", message: "Agent already has an open break." });
+      const now = Date.now();
+      await db.insert(agentAuxLogs).values({ traineeCode: input.traineeCode, workforceAgentId: await workforceIdByCode(db, input.traineeCode), auxType: input.auxType, startTime: now, note: `Managed by ${ctx.user?.name ?? ctx.user?.email ?? "admin"}`, createdAt: now });
+      return { ok: true, startTime: now };
+    }),
+
+  /** Management AUX: admin ends a break for a mustLogAux agent. */
+  mgmtAuxEndBreak: opsWriteProcedure
+    .input(z.object({ traineeCode: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { agentAuxLogs, workforceAgents } = await import("../drizzle/schema");
+      const { eq, and, isNull, desc } = await import("drizzle-orm");
+      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+      const [openAux] = await db.select({ id: agentAuxLogs.id, startTime: agentAuxLogs.startTime }).from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), isNull(agentAuxLogs.endTime))).orderBy(desc(agentAuxLogs.startTime)).limit(1);
+      if (!openAux) throw new TRPCError({ code: "NOT_FOUND", message: "No open break to end." });
+      const now = Date.now();
+      const durationMs = now - openAux.startTime;
+      await db.update(agentAuxLogs).set({ endTime: now, durationMs }).where(eq(agentAuxLogs.id, openAux.id));
+      return { ok: true, endTime: now, durationMs };
+    }),
+
+  /** Management AUX: list mustLogAux agents with their current clock/break state. */
+  mgmtAuxAgents: opsReadProcedure.query(async () => {
+    const { getDb } = await import("./db");
+    const db = await getDb();
+    if (!db) return [];
+    const { workforceAgents, agentShifts, agentAuxLogs } = await import("../drizzle/schema");
+    const { eq, and, isNull, or } = await import("drizzle-orm");
+    const FORMER = ["resigned", "terminated", "blacklisted"];
+    const agents = await db.select({
+      traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName,
+      jobTitle: workforceAgents.jobTitle, agentStatus: workforceAgents.agentStatus,
+      teamLeader: workforceAgents.teamLeader,
+    }).from(workforceAgents).where(and(eq(workforceAgents.mustLogAux, true), or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false))));
+    // Filter out former agents
+    const active = agents.filter(a => !a.agentStatus || !FORMER.includes(a.agentStatus));
+    // For each agent, get their current shift and break status
+    const result = await Promise.all(active.map(async (a) => {
+      const [openShift] = await db.select({ id: agentShifts.id, clockIn: agentShifts.clockIn }).from(agentShifts).where(and(eq(agentShifts.traineeCode, a.traineeCode), isNull(agentShifts.clockOut))).limit(1);
+      const [openBreak] = await db.select({ id: agentAuxLogs.id, startTime: agentAuxLogs.startTime, auxType: agentAuxLogs.auxType }).from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, a.traineeCode), isNull(agentAuxLogs.endTime))).limit(1);
+      return { ...a, clockedIn: !!openShift, clockInTime: openShift?.clockIn ?? null, onBreak: !!openBreak, breakStartTime: openBreak?.startTime ?? null, breakType: openBreak?.auxType ?? null };
+    }));
+    return result;
+  }),
+
   workedSummary: opsReadProcedure
     .input(z.object({
       clientId: z.number().int().positive().optional(),
@@ -9453,7 +9644,7 @@ const timeTrackingRouter = router({
       from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
     }))
-    .query(async ({ input }) => {
+    .query(async ({ ctx, input }) => {
       const { agentShifts, agentAuxLogs, workforceAgents } = await import("../drizzle/schema");
       const { getDb, listWorkforceAgentsByClient } = await import("./db");
       const { eq, and, gte, lt, inArray, or, isNull } = await import("drizzle-orm");
@@ -9461,12 +9652,15 @@ const timeTrackingRouter = router({
       const db = await getDb();
       if (!db) return [];
 
+      // Batch 11 (TL-SCOPE): team leads only see their own team
+      const tlFilter = await resolveTeamLeadFilter(ctx);
+
       // Range is in US-Eastern calendar days (Quantum works US hours).
       const fromMs = ttDayBounds(input.from).start;
       const toMs = ttDayBounds(input.to).end;
 
-      type AgentRow = { traineeCode: string; fullName: string; shiftHours: string | null; offDay1: number | null; offDay2: number | null; jobTitle: string | null; joinDate: number | null; agentStatus: string | null; nestingStatus: string | null; campaignId: number | null };
-      const cols = { traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, shiftHours: workforceAgents.shiftHours, offDay1: workforceAgents.offDay1, offDay2: workforceAgents.offDay2, jobTitle: workforceAgents.jobTitle, joinDate: workforceAgents.joinDate, agentStatus: workforceAgents.agentStatus, nestingStatus: workforceAgents.nestingStatus, campaignId: workforceAgents.campaignId };
+      type AgentRow = { traineeCode: string; fullName: string; shiftHours: string | null; offDay1: number | null; offDay2: number | null; jobTitle: string | null; joinDate: number | null; agentStatus: string | null; nestingStatus: string | null; campaignId: number | null; teamLeader: string | null };
+      const cols = { traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, shiftHours: workforceAgents.shiftHours, offDay1: workforceAgents.offDay1, offDay2: workforceAgents.offDay2, jobTitle: workforceAgents.jobTitle, joinDate: workforceAgents.joinDate, agentStatus: workforceAgents.agentStatus, nestingStatus: workforceAgents.nestingStatus, campaignId: workforceAgents.campaignId, teamLeader: workforceAgents.teamLeader };
       const notDemo = or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false));
       let agents: AgentRow[];
       if (input.traineeCode) {
@@ -9474,7 +9668,7 @@ const timeTrackingRouter = router({
         agents = wa ? [wa] : [];
       } else if (input.clientId) {
         const rows = await listWorkforceAgentsByClient(input.clientId, true); // former agents too — the drop rules below decide
-        agents = rows.map(r => ({ traineeCode: r.traineeCode, fullName: r.fullName, shiftHours: r.shiftHours ?? null, offDay1: r.offDay1 ?? null, offDay2: r.offDay2 ?? null, jobTitle: (r as { jobTitle?: string | null }).jobTitle ?? null, joinDate: r.joinDate ?? null, agentStatus: r.agentStatus ?? null, nestingStatus: (r as { nestingStatus?: string | null }).nestingStatus ?? null, campaignId: r.campaignId ?? null }));
+        agents = rows.map(r => ({ traineeCode: r.traineeCode, fullName: r.fullName, shiftHours: r.shiftHours ?? null, offDay1: r.offDay1 ?? null, offDay2: r.offDay2 ?? null, jobTitle: (r as { jobTitle?: string | null }).jobTitle ?? null, joinDate: r.joinDate ?? null, agentStatus: r.agentStatus ?? null, nestingStatus: (r as { nestingStatus?: string | null }).nestingStatus ?? null, campaignId: r.campaignId ?? null, teamLeader: (r as { teamLeader?: string | null }).teamLeader ?? null }));
       } else {
         // Time tracking is a per-client feature: the monthly report only ever covers agents of clients that
         // have it enabled (Quantum). Apello agents are never listed here.
@@ -9485,6 +9679,8 @@ const timeTrackingRouter = router({
           .where(and(notDemo, eq(clT.timeTrackingEnabled, true)));
         agents = rows;
       }
+      // Batch 11 (TL-SCOPE): filter to own team only
+      if (tlFilter) agents = agents.filter(a => a.teamLeader === tlFilter);
       if (agents.length === 0) return [];
       const traineeCodes = agents.map(a => a.traineeCode);
 

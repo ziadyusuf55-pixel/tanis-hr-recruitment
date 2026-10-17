@@ -45,8 +45,14 @@ export default function LeaveManagement() {
   };
 
   const [tab, setTab] = useState<"requests" | "balances" | "staff">("requests");
-  const pending = reqs.filter(r => r.status === "pending");
-  const decided = reqs.filter(r => r.status !== "pending").slice(0, 30);
+  // Batch 11 (LEAVE-01): hide former agents by default
+  const [showFormer, setShowFormer] = useState(false);
+  const FORMER_STATUSES = new Set(["resigned", "terminated", "blacklisted"]);
+  const isFormer = (code: string) => { const a = agentForCode(code); return a?.agentStatus ? FORMER_STATUSES.has(a.agentStatus) : false; };
+  const visibleReqs = showFormer ? reqs : reqs.filter(r => !isFormer(r.traineeCode));
+  const visibleBals = showFormer ? bals : bals.filter(b => !isFormer(b.traineeCode));
+  const pending = visibleReqs.filter(r => r.status === "pending");
+  const decided = visibleReqs.filter(r => r.status !== "pending").slice(0, 30);
 
   // Per-request chosen type before approving
   const [types, setTypes] = useState<Record<number, "casual" | "annual" | "unpaid">>({});
@@ -95,10 +101,14 @@ export default function LeaveManagement() {
           <h1 className="text-xl font-bold flex items-center gap-2"><CalendarDays className="w-5 h-5" style={{ color: BRAND }} /> Leave Management</h1>
           <p className="text-xs text-muted-foreground">إجازة عارضة (casual) &amp; إجازة اعتيادية (annual) — agents request, HR classifies &amp; approves. Agents never see balances.</p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex gap-2 items-center">
           <button onClick={() => setTab("requests")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "requests" ? "bg-foreground text-background" : "bg-background"}`}>Requests {pending.length > 0 && `(${pending.length})`}</button>
           <button onClick={() => setTab("balances")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "balances" ? "bg-foreground text-background" : "bg-background"}`}>Balances</button>
           <button onClick={() => setTab("staff")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "staff" ? "bg-foreground text-background" : "bg-background"}`}>Staff Leave</button>
+          <label className="flex items-center gap-1.5 text-xs text-muted-foreground ml-2 cursor-pointer select-none">
+            <input type="checkbox" checked={showFormer} onChange={e => setShowFormer(e.target.checked)} className="rounded" />
+            Show former agents
+          </label>
         </div>
       </div>
 
@@ -178,7 +188,7 @@ export default function LeaveManagement() {
                 <th className="px-3 py-2 font-medium text-right">تعديل</th>
               </tr></thead>
               <tbody>
-                {bals.map(b => {
+                {visibleBals.map(b => {
                   const editing = editRow === b.id;
                   const nInput = (k: keyof typeof draft) => (
                     <Input type="number" min={0} value={draft[k]} onChange={e => setDraft({ ...draft, [k]: e.target.value })} className="h-8 w-16 text-sm" />

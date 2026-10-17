@@ -75,6 +75,7 @@ const NAV: NavItem[] = [
   },
   { icon: Building2, label: "Clients",              path: "/clients" },
   { icon: Clock,     label: "Time Tracking",        path: "/time-tracking" },
+  { icon: Clock,     label: "Management AUX",       path: "/management-aux" },
   { icon: Building2, label: "Business Development", path: "/business-development" },
   { icon: Activity, label: "Cycle Tracker", path: "/cycle-tracker" },
   { icon: TrendingUp, label: "Performance Reports", path: "/performance-reports" },

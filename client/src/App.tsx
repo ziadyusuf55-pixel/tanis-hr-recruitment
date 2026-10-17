@@ -62,6 +62,7 @@ const Clients = lazyPage(() => import("./pages/Clients"));
 const ClientDashboardPage = lazyPage(() => import("./pages/ClientDashboardPage"));
 const TimeTrackingAdmin = lazyPage(() => import("./pages/TimeTrackingAdmin"));
 const TimeTrackerPage = lazyPage(() => import("./pages/TimeTrackerPage"));
+const ManagementAux = lazyPage(() => import("./pages/ManagementAux"));
 const ClientLogoutsAdmin = lazyPage(() => import("./pages/ClientLogoutsAdmin"));
 const ChangePasswordPage = lazyPage(() => import("./pages/ChangePasswordPage"));
 
@@ -181,6 +182,7 @@ function Router() {
       <Route path="/clients" component={() => <ProtectedRoute component={Clients} />} />
       <Route path="/clients/:id" component={() => <ProtectedRoute component={ClientDashboardPage} />} />
       <Route path="/time-tracking" component={() => <ProtectedRoute component={TimeTrackingAdmin} />} />
+      <Route path="/management-aux" component={() => <ProtectedRoute component={ManagementAux} />} />
       <Route path="/agent/tracker" component={agentPage(TimeTrackerPage)} />
       <Route path="/requests" component={() => <ProtectedRoute component={Requests} />} />
       <Route path="/settings" component={() => <ProtectedRoute component={Settings} />} />
