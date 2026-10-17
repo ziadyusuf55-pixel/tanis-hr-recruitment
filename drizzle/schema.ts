@@ -97,6 +97,7 @@ export const candidates = mysqlTable("candidates", {
   cvUrl: varchar("cvUrl", { length: 1024 }),
   cvFileName: varchar("cvFileName", { length: 255 }),
   wave: int("wave"),                         // recruitment wave number (1, 2, 3...)
+  callAttempts: int("callAttempts").notNull().default(0), // how many times we tried calling and got no answer
   blacklistReason: text("blacklistReason"),   // reason for blacklisting (set when status → blacklisted from resigned/terminated)
   // Track when candidate reached each key stage (UTC ms) for time-to-hire KPI
   appliedAt: bigint("appliedAt", { mode: "number" }),

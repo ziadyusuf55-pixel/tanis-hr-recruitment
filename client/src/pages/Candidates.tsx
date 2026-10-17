@@ -64,6 +64,7 @@ import {
   Calendar,
   Download,
   RefreshCw,
+  PhoneMissed,
 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -119,6 +120,18 @@ export default function Candidates() {
   };
   const createFromRef = trpc.candidates.create.useMutation({
     onSuccess: (_d, v) => { utils.referrals.listAll.invalidate(); toast.success(`"${v.name}" added to pipeline`); },
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+  const transferToPipeline = trpc.referrals.transferToPipeline.useMutation({
+    onSuccess: (res) => {
+      utils.referrals.listAll.invalidate();
+      utils.candidates.list.invalidate();
+      if (res.alreadyExists) {
+        toast.success("Already in pipeline");
+      } else {
+        toast.success("Referral transferred to pipeline");
+      }
+    },
     onError: (e) => toast.error(getErrorMessage(e)),
   });
   const updateRefStatus = trpc.referrals.updateStatus.useMutation({
@@ -178,6 +191,14 @@ export default function Candidates() {
     const candidate = (candidates ?? []).find((c) => c.id === id);
     updateStatus.mutate({ id, status: targetStage, fromStage: candidate?.status as PipelineStage | undefined });
   };
+
+  const logCallAttempt = trpc.candidates.incrementCallAttempt.useMutation({
+    onSuccess: (res) => {
+      utils.candidates.list.invalidate();
+      toast.success(`Call attempt #${res.callAttempts} logged`);
+    },
+    onError: () => toast.error("Failed to log call attempt"),
+  });
 
   // Rejection reason state
   const [rejectId, setRejectId] = useState<number | null>(null);
@@ -648,7 +669,7 @@ export default function Candidates() {
         <button
           onClick={() => { setShowReferrals(!showReferrals); setShowRejected(false); setShowSeparated(false); clearSelection(); }}
           className={`text-xs px-3 py-1.5 rounded-full border ${showReferrals ? "bg-foreground text-background border-foreground" : "text-muted-foreground border-muted-foreground/30"}`}>
-          Referrals{(allReferrals as unknown[]).length > 0 ? ` (${(allReferrals as unknown[]).length})` : ""}
+          Referrals{(() => { const pending = (allReferrals as Array<Record<string,unknown>>).filter(r => r.status === "pending").length; return pending > 0 ? ` (${pending})` : ""; })()}
         </button>
         {!showRejected && (
           <Tabs value={view} onValueChange={(v) => { setView(v as "board" | "list"); clearSelection(); }}>
@@ -721,7 +742,10 @@ export default function Candidates() {
       {/* Content */}
       {showReferrals ? (
         <div className="space-y-4">
-          <p className="text-sm text-muted-foreground">{(allReferrals as unknown[]).length} referral{(allReferrals as unknown[]).length !== 1 ? "s" : ""} submitted by agents</p>
+          <p className="text-sm text-muted-foreground">
+            {(() => { const pending = (allReferrals as Array<Record<string,unknown>>).filter(r => r.status === "pending").length; const total = (allReferrals as unknown[]).length; return `${pending} pending referral${pending !== 1 ? "s" : ""}${total > pending ? ` (${total} total)` : ""}`; })()}
+            {" "}submitted by agents
+          </p>
           {referralsLoading ? <p className="text-sm text-muted-foreground py-4 text-center">Loading…</p> : (
             <div className="rounded-xl border overflow-hidden">
               <table className="w-full text-sm">
@@ -752,12 +776,17 @@ export default function Candidates() {
                       </td>
                       <td className="px-3 py-2">
                         {r.createdCandidateId ? (
-                          <span className="text-xs text-green-600 font-medium">✓ In pipeline</span>
+                          <button
+                            onClick={() => { setShowReferrals(false); navigate(`/candidates/${r.createdCandidateId}`); }}
+                            className="text-xs text-green-600 font-medium hover:underline cursor-pointer"
+                          >
+                            ✓ View in Pipeline
+                          </button>
                         ) : (
                           <Button size="sm" variant="outline" className="h-7 text-xs"
-                            disabled={createFromRef.isPending}
-                            onClick={() => createFromRef.mutate({ name: String(r.refereeName ?? ""), phone: String(r.refereePhone ?? ""), source: "referral", notes: `Referred by ${String(r.referrerName ?? "agent")}. ${String(r.refereeNote ?? "")}`.trim() })}>
-                            + Add to pipeline
+                            disabled={transferToPipeline.isPending}
+                            onClick={() => transferToPipeline.mutate({ id: Number(r.id) })}>
+                            Transfer to Pipeline
                           </Button>
                         )}
                       </td>
@@ -858,6 +887,7 @@ export default function Candidates() {
           }}
           onNoShow={(id, name) => handleNoShow(id, name)}
           onNoAnswer={(id) => handleNoAnswer(id, filtered.find((c) => c.id === id)?.status as PipelineStage)}
+          onLogAttempt={(id) => logCallAttempt.mutate({ id })}
           onClickCandidate={(id) => navigate(`/candidates/${id}`)}
           onDeleteCandidate={(id, name) => { setDeleteId(id); setDeleteName(name); }}
           onToggleSelect={toggleSelect}
@@ -1279,6 +1309,7 @@ type CandidateRow = {
   subStatus?: string | null;
   createdAt: Date;
   wave?: number | null;
+  callAttempts?: number | null;
 };
 
 function PipelineBoard({
@@ -1287,6 +1318,7 @@ function PipelineBoard({
   onMoveStage,
   onNoShow,
   onNoAnswer,
+  onLogAttempt,
   onClickCandidate,
   onDeleteCandidate,
   onToggleSelect,
@@ -1299,6 +1331,7 @@ function PipelineBoard({
   onMoveStage: (id: number, stage: PipelineStage) => void;
   onNoShow: (id: number, name: string) => void;
   onNoAnswer: (id: number) => void;
+  onLogAttempt: (id: number) => void;
   onClickCandidate: (id: number) => void;
   onDeleteCandidate: (id: number, name: string) => void;
   onToggleSelect: (id: number) => void;
@@ -1378,6 +1411,7 @@ function PipelineBoard({
                         onMoveStage={onMoveStage}
                         onNoShow={onNoShow}
                         onNoAnswer={onNoAnswer}
+                        onLogAttempt={onLogAttempt}
                         onClick={() => onClickCandidate(c.id)}
                         onDelete={() => onDeleteCandidate(c.id, c.name)}
                         onToggleSelect={() => onToggleSelect(c.id)}
@@ -1402,6 +1436,7 @@ function CandidateCard({
   onMoveStage,
   onNoShow,
   onNoAnswer,
+  onLogAttempt,
   onClick,
   onDelete,
   onToggleSelect,
@@ -1413,6 +1448,7 @@ function CandidateCard({
   onMoveStage: (id: number, stage: PipelineStage) => void;
   onNoShow: (id: number, name: string) => void;
   onNoAnswer: (id: number) => void;
+  onLogAttempt: (id: number) => void;
   onClick: () => void;
   onDelete: () => void;
   onToggleSelect: () => void;
@@ -1447,6 +1483,11 @@ function CandidateCard({
             )}
             {batchName && (
               <span className="text-[9px] font-bold px-1 py-0 rounded bg-emerald-100 text-emerald-700 shrink-0">{batchName}</span>
+            )}
+            {currentStage === "no_answer" && (candidate.callAttempts ?? 0) > 0 && (
+              <span className="text-[9px] font-bold px-1 py-0 rounded bg-orange-100 text-orange-700 shrink-0">
+                Attempt {candidate.callAttempts}
+              </span>
             )}
 
           </div>
@@ -1504,6 +1545,16 @@ function CandidateCard({
             title="Move back to WhatsApp Sent"
           >
             <MessageCircle className="h-2 w-2" /> ← WA Sent
+          </button>
+        )}
+        {/* Log Call Attempt — shown when candidate is in whatsapp_sent or no_answer stage */}
+        {(currentStage === "whatsapp_sent" || currentStage === "no_answer") && (
+          <button
+            onClick={() => onLogAttempt(candidate.id)}
+            className="text-[9px] font-medium px-1.5 py-0.5 rounded-full border border-amber-200 bg-amber-50 text-amber-700 transition-colors hover:bg-amber-100 flex items-center gap-0.5"
+            title={`Log call attempt #${(candidate.callAttempts ?? 0) + 1} — candidate didn't answer the phone`}
+          >
+            <PhoneMissed className="h-2 w-2" /> Call #{(candidate.callAttempts ?? 0) + 1}
           </button>
         )}
         {/* WhatsApp Sent — shown when candidate is in Applied stage */}

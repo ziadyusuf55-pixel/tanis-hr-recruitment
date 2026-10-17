@@ -605,6 +605,28 @@ const candidatesRouter = router({
         return { success: true };
       }),
 
+    /** Increment call attempt counter — for candidates in no_answer stage */
+    incrementCallAttempt: staffProcedure
+      .input(z.object({ id: z.number() }))
+      .mutation(async ({ input, ctx }) => {
+        const row = await getCandidateById(input.id);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Candidate not found" });
+        const prev = (row as Record<string, unknown>).callAttempts as number ?? 0;
+        const next = prev + 1;
+        await updateCandidate(input.id, { callAttempts: next });
+        // If not already in no_answer, move them there
+        if (row.status !== "no_answer") {
+          await updateCandidateStatus(input.id, "no_answer");
+        }
+        await logActivity({
+          candidateId: input.id,
+          action: "stage_change",
+          detail: `Call attempt #${next} — no answer`,
+          performedBy: ctx.user?.name ?? undefined,
+        });
+        return { success: true, callAttempts: next };
+      }),
+
     delete: roleProcedure("hr", "manager")
       .input(z.object({ id: z.number() }))
       .mutation(async ({ ctx, input }) => {
@@ -1833,6 +1855,53 @@ const referralsRouter = router({
 
   // Admin views all referrals
   listAll: staffProcedure.query(() => listAllReferrals()),
+
+  // Transfer referral into the recruitment pipeline
+  transferToPipeline: staffProcedure
+    .input(z.object({ id: z.number() }))
+    .mutation(async ({ input, ctx }) => {
+      const referralRow = await getReferralById(input.id);
+      if (!referralRow) throw new TRPCError({ code: "NOT_FOUND", message: "Referral not found" });
+      if (referralRow.createdCandidateId) {
+        // Already in pipeline — just return the existing candidate id
+        return { success: true, candidateId: referralRow.createdCandidateId, alreadyExists: true };
+      }
+      // Create the candidate
+      const insertResult = await createCandidate({
+        name: referralRow.refereeName,
+        phone: referralRow.refereePhone,
+        source: "referral" as const,
+        notes: `Transferred from referral #${referralRow.id}. ${referralRow.refereeNote ?? ""}`.trim(),
+      });
+      const candidateId = (insertResult as { insertId?: number })?.insertId ?? null;
+      // Link the candidate to the referral and mark as contacted
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (db && candidateId) {
+        const { referrals } = await import("../drizzle/schema");
+        const { eq: eqOp } = await import("drizzle-orm");
+        await db.update(referrals).set({ createdCandidateId: candidateId, status: "contacted" }).where(eqOp(referrals.id, input.id));
+      }
+      // Notify the referring agent
+      if (referralRow.referrerCandidateId) {
+        await createAgentNotification({
+          candidateId: referralRow.referrerCandidateId,
+          message: "Your referral has been transferred to the recruitment pipeline!",
+          type: "referral_update",
+          relatedId: input.id,
+        });
+      }
+      if (candidateId) {
+        await logActivity({
+          candidateId,
+          action: "candidate_created",
+          toStage: "applied",
+          detail: `Transferred from referral #${referralRow.id}`,
+          performedBy: ctx.user?.name ?? undefined,
+        });
+      }
+      return { success: true, candidateId, alreadyExists: false };
+    }),
 
   // Admin updates referral status
   updateStatus: staffProcedure

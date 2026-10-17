@@ -268,6 +268,7 @@ export async function updateCandidate(
     wave?: number | null;
     cvUrl?: string | null;
     cvFileName?: string | null;
+    callAttempts?: number;
   }
 ) {
   const db = await getDb();
