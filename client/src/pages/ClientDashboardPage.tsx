@@ -39,6 +39,9 @@ const SCORECARD_KPIS = [
   // Billing/Admin
   { category: "Billing/Admin", key: "invoice_accuracy", label: "Invoice Accuracy", target: "100%", unit: "%" },
   { category: "Billing/Admin", key: "roster_rate_accuracy", label: "Roster/Rate Accuracy", target: "100%", unit: "%" },
+  // Quantum servicing KPIs
+  { category: "Performance", key: "cases_handled", label: "Cases Handled", target: "≥40", unit: "#" },
+  { category: "Performance", key: "calls_made", label: "Calls Made", target: "80-100", unit: "#" },
 ];
 
 type Agent = {
@@ -116,6 +119,17 @@ export default function ClientDashboardPage() {
     { enabled: clientId > 0 && !!dashClient?.positionBased }
   );
 
+  // Scorecard: load saved manual KPI entries for this client/month
+  const { data: savedEntries = [] } = trpc.clients.getScorecardEntries.useQuery(
+    { clientId, month: selectedMonth },
+    { enabled: clientId > 0 }
+  );
+  const savedMap = new Map((savedEntries as Array<{ kpiKey: string; value: string }>).map(e => [e.kpiKey, e.value]));
+  const saveEntry = trpc.clients.saveScorecardEntry.useMutation({
+    onSuccess: () => utils.clients.getScorecardEntries.invalidate(),
+  });
+  const utils = trpc.useUtils();
+
   if (isLoading) {
     return (
       <div className="p-6 flex items-center justify-center min-h-64">
@@ -189,7 +203,7 @@ export default function ClientDashboardPage() {
     return acc;
   }, {});
 
-  // Scorecard auto-computation
+  // Scorecard auto-computation (auto-computed values take priority, then saved manual entries)
   const getComputedValue = (key: string): string | null => {
     switch (key) {
       case "monthly_attrition": return attritionRate + "%";
@@ -199,50 +213,71 @@ export default function ClientDashboardPage() {
       case "unplanned_absence_rate": return hasHours && unplannedRate != null ? unplannedRate + "%" : null;
       // Batch 10 (OPS-04): nothing in the Hub counts payroll/HR issues — show "not tracked" instead of a made-up 0.
       case "payroll_hr_issues": return null;
-      default: return null;
+      default: return savedMap.get(key) ?? null;
     }
   };
+  const isAutoComputed = (key: string) => ["monthly_attrition", "late_arrivals", "attendance_rate", "schedule_adherence", "unplanned_absence_rate"].includes(key);
 
   const categories = Array.from(new Set(SCORECARD_KPIS.map(k => k.category)));
+
+  const [editingKpi, setEditingKpi] = useState<string | null>(null);
+  const [editVal, setEditVal] = useState("");
+
+  function evaluateStatus(value: string | null, target: string): "green" | "red" | "gray" {
+    if (value === null) return "gray";
+    const num = parseFloat(value);
+    const isTrackOnly = target === "Track trend" || target === "Trend / minimize" || target === "SLA-based";
+    if (!isNaN(num) && !isTrackOnly) {
+      if (target.startsWith("≥")) return num >= parseFloat(target.slice(1)) ? "green" : "red";
+      if (target.startsWith("≤")) return num <= parseFloat(target.slice(1)) ? "green" : "red";
+      if (target === "0") return num === 0 ? "green" : "red";
+      if (target === "100%") return num >= 100 ? "green" : "red";
+      // Range target like "80-100"
+      const rangeMatch = target.match(/^(\d+)-(\d+)$/);
+      if (rangeMatch) return num >= Number(rangeMatch[1]) && num <= Number(rangeMatch[2]) ? "green" : "red";
+    }
+    return "gray";
+  }
 
   function KpiRow({ kpi }: { kpi: typeof SCORECARD_KPIS[0] }) {
     const computed = getComputedValue(kpi.key);
     const hasValue = computed !== null;
-
-    let status: "green" | "red" | "gray" = "gray";
-    if (computed !== null) {
-      const num = parseFloat(computed);
-      const isTrackOnly = kpi.target === "Track trend" || kpi.target === "Trend / minimize" || kpi.target === "SLA-based";
-      if (!isNaN(num) && !isTrackOnly) {
-        if (kpi.target.startsWith("≥")) {
-          const t = parseFloat(kpi.target.slice(1));
-          status = num >= t ? "green" : "red";
-        } else if (kpi.target.startsWith("≤")) {
-          const t = parseFloat(kpi.target.slice(1));
-          status = num <= t ? "green" : "red";
-        } else if (kpi.target === "0") {
-          status = num === 0 ? "green" : "red";
-        } else if (kpi.target === "100%") {
-          status = num >= 100 ? "green" : "red";
-        }
-      }
-    }
+    const auto = isAutoComputed(kpi.key);
+    const status = evaluateStatus(computed, kpi.target);
 
     const StatusIcon = status === "green" ? TrendingUp : status === "red" ? TrendingDown : Minus;
     const statusColor = status === "green" ? "text-green-600" : status === "red" ? "text-red-500" : "text-muted-foreground";
+    const isEditing = editingKpi === kpi.key;
 
     return (
       <TableRow>
         <TableCell className="font-medium text-sm">{kpi.label}</TableCell>
         <TableCell className="text-xs text-muted-foreground">{kpi.target}</TableCell>
         <TableCell>
-          {hasValue ? (
+          {isEditing ? (
+            <form className="flex items-center gap-1" onSubmit={e => {
+              e.preventDefault();
+              if (!editVal.trim()) return;
+              saveEntry.mutate({ clientId, month: selectedMonth, kpiKey: kpi.key, value: editVal.trim() });
+              setEditingKpi(null);
+            }}>
+              <input autoFocus type="text" value={editVal} onChange={e => setEditVal(e.target.value)}
+                className="border rounded px-1.5 py-0.5 text-sm w-20" placeholder={kpi.unit} />
+              <button type="submit" className="text-green-600 text-xs font-medium">Save</button>
+              <button type="button" onClick={() => setEditingKpi(null)} className="text-xs text-muted-foreground ml-1">✕</button>
+            </form>
+          ) : hasValue ? (
             <div className={`flex items-center gap-1.5 font-semibold ${statusColor}`}>
               <StatusIcon className="w-3.5 h-3.5" />
               {computed}
+              {!auto && (
+                <button type="button" onClick={() => { setEditingKpi(kpi.key); setEditVal(computed); }}
+                  className="ml-1 text-[10px] text-muted-foreground hover:text-foreground">Edit</button>
+              )}
             </div>
           ) : (
-            <span className="text-xs text-muted-foreground italic">Manual entry needed</span>
+            <button type="button" onClick={() => { setEditingKpi(kpi.key); setEditVal(""); }}
+              className="text-xs text-primary hover:underline cursor-pointer">Enter value</button>
           )}
         </TableCell>
         <TableCell>

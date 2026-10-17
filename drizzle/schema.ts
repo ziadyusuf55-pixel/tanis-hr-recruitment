@@ -1726,3 +1726,34 @@ export const assignmentHistory = mysqlTable("assignment_history", {
   changedAtIdx: index("idx_assign_hist_date").on(t.changedAt),
 }));
 export type AssignmentHistoryRow = typeof assignmentHistory.$inferSelect;
+
+// ─── Leave policies — per-client leave configuration ─────────────────────────
+export const leavePolicies = mysqlTable("leave_policies", {
+  id: int("id").autoincrement().primaryKey(),
+  clientId: int("clientId"),                                     // null = global default
+  annualDays: int("annualDays").notNull().default(21),           // اعتيادية
+  casualDays: int("casualDays").notNull().default(6),            // عارضة
+  probationMonths: int("probationMonths").notNull().default(0),  // months before eligible
+  prorateEnabled: boolean("prorateEnabled").notNull().default(true),
+  carryOverEnabled: boolean("carryOverEnabled").notNull().default(false),
+  carryOverMaxDays: int("carryOverMaxDays").notNull().default(0),// 0 = unlimited when carry-over on
+  updatedAt: bigint("updatedAt", { mode: "number" }).notNull(),
+  updatedBy: varchar("updatedBy", { length: 255 }),
+}, (t) => ({
+  uqClient: uniqueIndex("uq_leave_policy_client").on(t.clientId),
+}));
+export type LeavePolicy = typeof leavePolicies.$inferSelect;
+
+// ─── Scorecard entries — manual KPI values per client per month ──────────────
+export const scorecardEntries = mysqlTable("scorecard_entries", {
+  id: int("id").autoincrement().primaryKey(),
+  clientId: int("clientId").notNull(),
+  month: varchar("month", { length: 7 }).notNull(),              // YYYY-MM
+  kpiKey: varchar("kpiKey", { length: 100 }).notNull(),
+  value: varchar("value", { length: 100 }).notNull(),
+  updatedBy: varchar("updatedBy", { length: 255 }),
+  updatedAt: bigint("updatedAt", { mode: "number" }).notNull(),
+}, (t) => ({
+  uqEntry: uniqueIndex("uq_scorecard_entry").on(t.clientId, t.month, t.kpiKey),
+}));
+export type ScorecardEntry = typeof scorecardEntries.$inferSelect;

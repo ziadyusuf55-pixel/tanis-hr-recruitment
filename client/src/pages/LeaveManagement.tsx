@@ -44,7 +44,7 @@ export default function LeaveManagement() {
     return <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium ml-1" style={{ color: c.color, background: c.bg }}>{c.label}</span>;
   };
 
-  const [tab, setTab] = useState<"requests" | "balances" | "staff">("requests");
+  const [tab, setTab] = useState<"requests" | "balances" | "staff" | "policy">("requests");
   // Batch 11 (LEAVE-01): hide former agents by default
   const [showFormer, setShowFormer] = useState(false);
   const FORMER_STATUSES = new Set(["resigned", "terminated", "blacklisted"]);
@@ -105,6 +105,7 @@ export default function LeaveManagement() {
           <button onClick={() => setTab("requests")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "requests" ? "bg-foreground text-background" : "bg-background"}`}>Requests {pending.length > 0 && `(${pending.length})`}</button>
           <button onClick={() => setTab("balances")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "balances" ? "bg-foreground text-background" : "bg-background"}`}>Balances</button>
           <button onClick={() => setTab("staff")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "staff" ? "bg-foreground text-background" : "bg-background"}`}>Staff Leave</button>
+          <button onClick={() => setTab("policy")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "policy" ? "bg-foreground text-background" : "bg-background"}`}>Policy</button>
           <label className="flex items-center gap-1.5 text-xs text-muted-foreground ml-2 cursor-pointer select-none">
             <input type="checkbox" checked={showFormer} onChange={e => setShowFormer(e.target.checked)} className="rounded" />
             Show former agents
@@ -225,6 +226,7 @@ export default function LeaveManagement() {
       )}
 
       {tab === "staff" && <StaffLeaveSection />}
+      {tab === "policy" && <LeavePolicySection />}
 
       <Dialog open={massOpen} onOpenChange={setMassOpen}>
         <DialogContent>
@@ -299,6 +301,99 @@ function StaffLeaveSection() {
           ))}
         </div>
       )}
+    </div>
+  );
+}
+
+function LeavePolicySection() {
+  const utils = trpc.useUtils();
+  const { data: clients = [] } = trpc.clients.list.useQuery();
+  const [selectedClient, setSelectedClient] = useState<number | null>(null);
+  const { data: policy, isLoading: policyLoading } = trpc.leave.getPolicy.useQuery(
+    { clientId: selectedClient ?? undefined },
+    { enabled: true }
+  );
+  const [form, setForm] = useState({
+    annualDays: 21, casualDays: 6, probationMonths: 0,
+    prorateEnabled: true, carryOverEnabled: false, carryOverMaxDays: 0,
+  });
+  const [formLoaded, setFormLoaded] = useState(false);
+
+  // Sync form with loaded policy
+  if (policy && !formLoaded) {
+    setForm({
+      annualDays: policy.annualDays, casualDays: policy.casualDays,
+      probationMonths: policy.probationMonths, prorateEnabled: policy.prorateEnabled,
+      carryOverEnabled: policy.carryOverEnabled, carryOverMaxDays: policy.carryOverMaxDays,
+    });
+    setFormLoaded(true);
+  }
+
+  const savePolicy = trpc.leave.setPolicy.useMutation({
+    onSuccess: () => { toast.success("Leave policy saved"); utils.leave.getPolicy.invalidate(); },
+    onError: (e: { message?: string }) => toast.error(e.message ?? "Error"),
+  });
+  const seedBals = trpc.leave.seedBalances.useMutation({
+    onSuccess: (r: { created: number; updated: number; skipped: number }) => { toast.success(`Balances seeded — ${r.created} created, ${r.updated} updated, ${r.skipped} skipped`); utils.leave.listBalances.invalidate(); },
+    onError: (e: { message?: string }) => toast.error(e.message ?? "Error"),
+  });
+  const [seedYear, setSeedYear] = useState(String(new Date().getFullYear()));
+  const [overwrite, setOverwrite] = useState(false);
+
+  return (
+    <div className="space-y-4">
+      <Card><CardContent className="p-4 space-y-4">
+        <div className="flex items-center justify-between">
+          <p className="font-semibold text-sm">Leave Policy Configuration</p>
+          <select className="border rounded px-2 py-1.5 text-xs bg-background" value={selectedClient ?? ""} onChange={e => { setSelectedClient(e.target.value ? Number(e.target.value) : null); setFormLoaded(false); }}>
+            <option value="">Global Default</option>
+            {(clients as Array<{ id: number; name: string }>).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+          </select>
+        </div>
+        {policyLoading ? <p className="text-xs text-muted-foreground">Loading…</p> : (
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+            <div><label className="text-xs font-medium block mb-1">اعتيادية (Annual days)</label>
+              <Input type="number" min={0} max={365} value={form.annualDays} onChange={e => setForm({ ...form, annualDays: Number(e.target.value) })} /></div>
+            <div><label className="text-xs font-medium block mb-1">عارضة (Casual days)</label>
+              <Input type="number" min={0} max={365} value={form.casualDays} onChange={e => setForm({ ...form, casualDays: Number(e.target.value) })} /></div>
+            <div><label className="text-xs font-medium block mb-1">Probation (months)</label>
+              <Input type="number" min={0} max={24} value={form.probationMonths} onChange={e => setForm({ ...form, probationMonths: Number(e.target.value) })} /></div>
+            <label className="flex items-center gap-2 text-xs cursor-pointer col-span-1">
+              <input type="checkbox" checked={form.prorateEnabled} onChange={e => setForm({ ...form, prorateEnabled: e.target.checked })} className="rounded" />
+              Prorate for mid-year hires
+            </label>
+            <label className="flex items-center gap-2 text-xs cursor-pointer col-span-1">
+              <input type="checkbox" checked={form.carryOverEnabled} onChange={e => setForm({ ...form, carryOverEnabled: e.target.checked })} className="rounded" />
+              Allow carry-over
+            </label>
+            {form.carryOverEnabled && (
+              <div><label className="text-xs font-medium block mb-1">Max carry-over days (0=unlimited)</label>
+                <Input type="number" min={0} max={365} value={form.carryOverMaxDays} onChange={e => setForm({ ...form, carryOverMaxDays: Number(e.target.value) })} /></div>
+            )}
+          </div>
+        )}
+        <div className="flex justify-end">
+          <Button onClick={() => savePolicy.mutate({ clientId: selectedClient, ...form })} disabled={savePolicy.isPending}
+            style={{ background: "#FF6A13" }} className="text-white">{savePolicy.isPending ? "Saving…" : "Save Policy"}</Button>
+        </div>
+      </CardContent></Card>
+
+      <Card><CardContent className="p-4 space-y-3">
+        <p className="font-semibold text-sm">Seed Year Balances</p>
+        <p className="text-xs text-muted-foreground">Auto-creates leave balances for {selectedClient ? "this client's" : "all"} active agents using the policy above, with proration for mid-year joiners.</p>
+        <div className="flex items-center gap-3 flex-wrap">
+          <div><label className="text-xs font-medium block mb-1">Year</label>
+            <Input type="number" min={2020} max={2099} value={seedYear} onChange={e => setSeedYear(e.target.value)} className="w-24" /></div>
+          <label className="flex items-center gap-2 text-xs cursor-pointer mt-4">
+            <input type="checkbox" checked={overwrite} onChange={e => setOverwrite(e.target.checked)} className="rounded" />
+            Overwrite existing balances
+          </label>
+          <Button className="mt-4" variant="outline" disabled={seedBals.isPending}
+            onClick={() => seedBals.mutate({ clientId: selectedClient ?? undefined, year: Number(seedYear), overwriteExisting: overwrite })}>
+            {seedBals.isPending ? "Seeding…" : "Seed Balances"}
+          </Button>
+        </div>
+      </CardContent></Card>
     </div>
   );
 }

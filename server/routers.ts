@@ -8285,6 +8285,156 @@ const leaveRouter = router({
       }
       return { ok: true, created, updated };
     }),
+
+  // ─── Leave Policy: per-client leave configuration ───────────────────────────
+  getPolicy: staffProcedure
+    .input(z.object({ clientId: z.number().int().positive().optional() }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) return null;
+      const { leavePolicies } = await import("../drizzle/schema");
+      const { eq, isNull } = await import("drizzle-orm");
+      // If clientId given, look for client-specific policy; fall back to global (clientId IS NULL)
+      if (input.clientId) {
+        const [clientPolicy] = await db.select().from(leavePolicies).where(eq(leavePolicies.clientId, input.clientId)).limit(1);
+        if (clientPolicy) return clientPolicy;
+      }
+      const [globalPolicy] = await db.select().from(leavePolicies).where(isNull(leavePolicies.clientId)).limit(1);
+      return globalPolicy ?? null;
+    }),
+
+  setPolicy: adminProcedure
+    .input(z.object({
+      clientId: z.number().int().positive().nullable(),
+      annualDays: z.number().int().min(0).max(365),
+      casualDays: z.number().int().min(0).max(365),
+      probationMonths: z.number().int().min(0).max(24).default(0),
+      prorateEnabled: z.boolean().default(true),
+      carryOverEnabled: z.boolean().default(false),
+      carryOverMaxDays: z.number().int().min(0).max(365).default(0),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { leavePolicies } = await import("../drizzle/schema");
+      const { eq, isNull } = await import("drizzle-orm");
+      const now = Date.now();
+      const who = ctx.user?.name ?? ctx.user?.email ?? "unknown";
+      const cond = input.clientId ? eq(leavePolicies.clientId, input.clientId) : isNull(leavePolicies.clientId);
+      const [existing] = await db.select().from(leavePolicies).where(cond).limit(1);
+      if (existing) {
+        await db.update(leavePolicies).set({
+          annualDays: input.annualDays, casualDays: input.casualDays,
+          probationMonths: input.probationMonths, prorateEnabled: input.prorateEnabled,
+          carryOverEnabled: input.carryOverEnabled, carryOverMaxDays: input.carryOverMaxDays,
+          updatedAt: now, updatedBy: who,
+        }).where(eq(leavePolicies.id, existing.id));
+      } else {
+        await db.insert(leavePolicies).values({
+          clientId: input.clientId, annualDays: input.annualDays, casualDays: input.casualDays,
+          probationMonths: input.probationMonths, prorateEnabled: input.prorateEnabled,
+          carryOverEnabled: input.carryOverEnabled, carryOverMaxDays: input.carryOverMaxDays,
+          updatedAt: now, updatedBy: who,
+        });
+      }
+      await auditEntry(ctx.user, "leave_policy_update", "client", String(input.clientId ?? "global"),
+        JSON.stringify({ annualDays: input.annualDays, casualDays: input.casualDays, probationMonths: input.probationMonths }));
+      return { ok: true } as const;
+    }),
+
+  /** Seed year balances with optional proration based on agent join date.
+   *  Uses the client's leave policy if available, otherwise LEAVE_DEFAULTS. */
+  seedBalances: roleProcedure("hr", "manager")
+    .input(z.object({
+      clientId: z.number().int().positive().optional(),
+      year: z.number().int().min(2020).max(2099).optional(),
+      overwriteExisting: z.boolean().default(false),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { leavePolicies, leaveBalances, workforceAgents, campaigns } = await import("../drizzle/schema");
+      const { eq, and, notInArray, or: orOp, isNull: isNull2, inArray } = await import("drizzle-orm");
+      const year = input.year ?? new Date().getFullYear();
+
+      // Get policy: client-specific → global → LEAVE_DEFAULTS
+      const { LEAVE_DEFAULTS } = await import("@shared/const");
+      let annualDays: number = LEAVE_DEFAULTS.annualTotal;
+      let casualDays: number = LEAVE_DEFAULTS.casualTotal;
+      let prorateEnabled = true;
+      let probationMonths = 0;
+      if (input.clientId) {
+        const [cp] = await db.select().from(leavePolicies).where(eq(leavePolicies.clientId, input.clientId)).limit(1);
+        if (cp) { annualDays = cp.annualDays; casualDays = cp.casualDays; prorateEnabled = cp.prorateEnabled; probationMonths = cp.probationMonths; }
+        else {
+          const [gp] = await db.select().from(leavePolicies).where(isNull2(leavePolicies.clientId)).limit(1);
+          if (gp) { annualDays = gp.annualDays; casualDays = gp.casualDays; prorateEnabled = gp.prorateEnabled; probationMonths = gp.probationMonths; }
+        }
+      }
+
+      // Get agents — either for this client or all active agents
+      let agentFilter = and(
+        notInArray(workforceAgents.agentStatus, ["resigned", "terminated", "blacklisted"]),
+        orOp(isNull2(workforceAgents.isDemo), eq(workforceAgents.isDemo, false)),
+      );
+      if (input.clientId) {
+        const clientCamps = await db.select({ id: campaigns.id }).from(campaigns).where(eq(campaigns.clientId, input.clientId));
+        if (clientCamps.length === 0) return { ok: true, created: 0, updated: 0, skipped: 0 };
+        agentFilter = and(agentFilter, inArray(workforceAgents.campaignId, clientCamps.map(c => c.id)));
+      }
+      const agents = await db.select({
+        traineeCode: workforceAgents.traineeCode,
+        createdAt: workforceAgents.createdAt,
+      }).from(workforceAgents).where(agentFilter);
+
+      let created = 0, updated = 0, skipped = 0;
+      for (const a of agents) {
+        if (!a.traineeCode) continue;
+        const [existing] = await db.select().from(leaveBalances)
+          .where(and(eq(leaveBalances.traineeCode, a.traineeCode), eq(leaveBalances.year, year))).limit(1);
+        if (existing && !input.overwriteExisting) { skipped++; continue; }
+
+        // Proration: if the agent's createdAt is in the seed year, prorate based on remaining months
+        let proratedAnnual = annualDays;
+        let proratedCasual = casualDays;
+        if (prorateEnabled && a.createdAt) {
+          const joinDate = new Date(typeof a.createdAt === "number" ? a.createdAt : Number(a.createdAt));
+          if (joinDate.getFullYear() === year) {
+            const joinMonth = joinDate.getMonth() + 1; // 1-based
+            // Check probation: if probation months > remaining months, no leave eligible
+            const remainingMonths = 12 - joinMonth + 1;
+            if (probationMonths > 0 && remainingMonths <= probationMonths) {
+              proratedAnnual = 0;
+              proratedCasual = 0;
+            } else {
+              const eligibleMonths = remainingMonths - probationMonths;
+              proratedAnnual = Math.ceil(annualDays * eligibleMonths / 12);
+              proratedCasual = Math.ceil(casualDays * eligibleMonths / 12);
+            }
+          }
+        }
+
+        if (existing) {
+          await db.update(leaveBalances).set({
+            casualTotal: proratedCasual, annualTotal: proratedAnnual, updatedAt: Date.now(),
+          }).where(eq(leaveBalances.id, existing.id));
+          updated++;
+        } else {
+          await db.insert(leaveBalances).values({
+            traineeCode: a.traineeCode, year,
+            casualTotal: proratedCasual, annualTotal: proratedAnnual,
+            casualUsed: 0, annualUsed: 0, updatedAt: Date.now(),
+          });
+          created++;
+        }
+      }
+      await auditEntry(ctx.user, "leave_seed_balances", "leave", String(input.clientId ?? "all"),
+        JSON.stringify({ year, annualDays, casualDays, prorateEnabled, created, updated, skipped }));
+      return { ok: true, created, updated, skipped };
+    }),
 });
 
 // ═══ EXIT PROCESS — required checklist before an agent is archived ═══
@@ -8782,6 +8932,51 @@ const clientsRouter = router({
         separationsThisMonth,
         monthlyAttritionPct,
       };
+    }),
+
+  // ─── Scorecard manual KPI entries ─────────────────────────────────────────────
+  getScorecardEntries: staffProcedure
+    .input(z.object({
+      clientId: z.number().int().positive(),
+      month: z.string().regex(/^\d{4}-\d{2}$/),
+    }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) return [];
+      const { scorecardEntries } = await import("../drizzle/schema");
+      const { eq, and } = await import("drizzle-orm");
+      return db.select().from(scorecardEntries)
+        .where(and(eq(scorecardEntries.clientId, input.clientId), eq(scorecardEntries.month, input.month)));
+    }),
+
+  saveScorecardEntry: roleProcedure("manager", "hr", "ops_manager")
+    .input(z.object({
+      clientId: z.number().int().positive(),
+      month: z.string().regex(/^\d{4}-\d{2}$/),
+      kpiKey: z.string().min(1).max(100),
+      value: z.string().min(1).max(100),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { scorecardEntries } = await import("../drizzle/schema");
+      const { eq, and } = await import("drizzle-orm");
+      const now = Date.now();
+      const who = ctx.user?.name ?? ctx.user?.email ?? "unknown";
+      const [existing] = await db.select().from(scorecardEntries)
+        .where(and(eq(scorecardEntries.clientId, input.clientId), eq(scorecardEntries.month, input.month), eq(scorecardEntries.kpiKey, input.kpiKey))).limit(1);
+      if (existing) {
+        await db.update(scorecardEntries).set({ value: input.value, updatedBy: who, updatedAt: now })
+          .where(eq(scorecardEntries.id, existing.id));
+      } else {
+        await db.insert(scorecardEntries).values({
+          clientId: input.clientId, month: input.month, kpiKey: input.kpiKey,
+          value: input.value, updatedBy: who, updatedAt: now,
+        });
+      }
+      return { ok: true } as const;
     }),
 });
 
