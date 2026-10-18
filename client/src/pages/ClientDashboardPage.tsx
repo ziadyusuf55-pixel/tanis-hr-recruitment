@@ -201,7 +201,6 @@ export default function ClientDashboardPage() {
     return bT - aT;
   });
   const auxTypes = Object.keys(auxTotals).sort((a, b) => (auxTotals[b] ?? 0) - (auxTotals[a] ?? 0));
-  const [auxShowAgents, setAuxShowAgents] = useState(false);
   const pct = (num: number, den: number) => den > 0 ? Math.round((num / den) * 1000) / 10 : null;
   // Attendance = (scheduled − unplanned) / scheduled; Adherence = productive / shift time (time on task while clocked in).
   const attendanceRate = pct(hoursTot.scheduled - hoursTot.unplanned, hoursTot.scheduled);
@@ -435,7 +434,7 @@ export default function ClientDashboardPage() {
               <Card>
                 <CardHeader>
                   <div className="flex flex-col gap-2">
-                    <CardTitle className="text-sm font-semibold">AUX breakdown{auxCustom ? "" : ` — ${month}`}</CardTitle>
+                    <CardTitle className="text-sm font-semibold">AUX by agent</CardTitle>
                     <div className="flex items-center gap-2 flex-wrap">
                       <label className="text-xs text-muted-foreground">From</label>
                       <input type="date" value={auxFrom} onChange={e => setAuxFrom(e.target.value)} className="border rounded px-2 py-1 text-xs bg-background" />
@@ -447,43 +446,47 @@ export default function ClientDashboardPage() {
                 </CardHeader>
                 <CardContent className="pt-0">
                   {auxTotalMin === 0 ? <p className="text-sm text-muted-foreground py-3">No AUX logged for this period.</p> : (
-                    <div className="space-y-2">
-                      {Object.entries(auxTotals).sort((a, b) => b[1] - a[1]).map(([type, min]) => (
-                        <div key={type}>
-                          <div className="flex justify-between text-xs mb-0.5"><span className="capitalize">{type.replace(/_/g, " ")}</span><span className="tabular-nums text-muted-foreground">{Math.round(min)} min · {Math.round((min / auxTotalMin) * 100)}%</span></div>
-                          <div className="h-2 rounded bg-muted overflow-hidden"><div className="h-full rounded" style={{ width: `${Math.max(2, (min / auxTotalMin) * 100)}%`, backgroundColor: client.colorHex }} /></div>
-                        </div>
-                      ))}
-                      <p className="text-[11px] text-muted-foreground pt-1">Total AUX {Math.round(auxTotalMin / 60 * 10) / 10} h{!auxCustom && hoursTot.shift > 0 ? ` · ${Math.round((auxTotalMin / 60 / hoursTot.shift) * 100)}% of clocked time` : ""}</p>
-                      {/* Per-agent AUX table toggle */}
-                      <Button variant="outline" size="sm" className="h-7 text-xs mt-1" onClick={() => setAuxShowAgents(!auxShowAgents)}>
-                        {auxShowAgents ? "Hide" : "Show"} per-agent breakdown ({auxAgentRows.length})
-                      </Button>
-                      {auxShowAgents && auxAgentRows.length > 0 && (
-                        <div className="mt-2 max-h-64 overflow-auto border rounded">
-                          <Table>
-                            <TableHeader>
-                              <TableRow>
-                                <TableHead className="text-xs py-1 px-2 sticky left-0 bg-background">Agent</TableHead>
-                                {auxTypes.map(t => <TableHead key={t} className="text-xs py-1 px-2 text-right capitalize">{t.replace(/_/g, " ")}</TableHead>)}
-                                <TableHead className="text-xs py-1 px-2 text-right font-semibold">Total</TableHead>
-                              </TableRow>
-                            </TableHeader>
-                            <TableBody>
-                              {auxAgentRows.map(r => {
-                                const agentTotal = Object.values(r.auxMinutes ?? {}).reduce((s, v) => s + v, 0);
-                                return (
-                                  <TableRow key={r.traineeCode}>
-                                    <TableCell className="text-xs py-1 px-2 sticky left-0 bg-background whitespace-nowrap">{r.name || r.traineeCode}</TableCell>
-                                    {auxTypes.map(t => <TableCell key={t} className="text-xs py-1 px-2 text-right tabular-nums">{Math.round(r.auxMinutes?.[t] ?? 0)}</TableCell>)}
-                                    <TableCell className="text-xs py-1 px-2 text-right tabular-nums font-medium">{Math.round(agentTotal)}</TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </TableBody>
-                          </Table>
-                        </div>
-                      )}
+                    <div className="space-y-3">
+                      {/* Summary row */}
+                      <div className="flex items-center gap-3 flex-wrap text-xs text-muted-foreground">
+                        <span className="font-medium text-foreground">Total: {Math.round(auxTotalMin / 60 * 10) / 10} h</span>
+                        <span>·</span>
+                        {Object.entries(auxTotals).sort((a, b) => b[1] - a[1]).map(([type, min]) => (
+                          <span key={type} className="capitalize">{type.replace(/_/g, " ")} {Math.round(min)} min</span>
+                        ))}
+                        {!auxCustom && hoursTot.shift > 0 && <span>· {Math.round((auxTotalMin / 60 / hoursTot.shift) * 100)}% of clocked time</span>}
+                      </div>
+                      {/* Per-agent table — primary view */}
+                      <div className="overflow-auto border rounded" style={{ maxHeight: "24rem" }}>
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="text-xs py-1.5 px-2 sticky left-0 bg-background z-10">Agent</TableHead>
+                              {auxTypes.map(t => <TableHead key={t} className="text-xs py-1.5 px-2 text-right capitalize whitespace-nowrap">{t.replace(/_/g, " ")}</TableHead>)}
+                              <TableHead className="text-xs py-1.5 px-2 text-right font-semibold">Total (min)</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {auxAgentRows.map(r => {
+                              const agentTotal = Object.values(r.auxMinutes ?? {}).reduce((s, v) => s + v, 0);
+                              return (
+                                <TableRow key={r.traineeCode}>
+                                  <TableCell className="text-xs py-1 px-2 sticky left-0 bg-background z-10 whitespace-nowrap">{r.name || r.traineeCode}</TableCell>
+                                  {auxTypes.map(t => <TableCell key={t} className="text-xs py-1 px-2 text-right tabular-nums">{Math.round(r.auxMinutes?.[t] ?? 0)}</TableCell>)}
+                                  <TableCell className="text-xs py-1 px-2 text-right tabular-nums font-medium">{Math.round(agentTotal)}</TableCell>
+                                </TableRow>
+                              );
+                            })}
+                            {/* Totals footer row */}
+                            <TableRow className="border-t-2 font-semibold">
+                              <TableCell className="text-xs py-1.5 px-2 sticky left-0 bg-background z-10">Total</TableCell>
+                              {auxTypes.map(t => <TableCell key={t} className="text-xs py-1.5 px-2 text-right tabular-nums">{Math.round(auxTotals[t] ?? 0)}</TableCell>)}
+                              <TableCell className="text-xs py-1.5 px-2 text-right tabular-nums">{Math.round(auxTotalMin)}</TableCell>
+                            </TableRow>
+                          </TableBody>
+                        </Table>
+                      </div>
+                      <p className="text-[11px] text-muted-foreground">{auxAgentRows.length} agent{auxAgentRows.length !== 1 ? "s" : ""} with AUX in this period</p>
                     </div>
                   )}
                 </CardContent>

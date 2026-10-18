@@ -292,11 +292,11 @@ describe("Custom AUX date range", () => {
     expect(ui).toContain("setAuxTo(monthTo)");
   });
 
-  it("has per-agent AUX breakdown table", () => {
+  it("has per-agent AUX table as the primary view", () => {
     const ui = read("client/src/pages/ClientDashboardPage.tsx");
     expect(ui).toContain("auxAgentRows");
-    expect(ui).toContain("auxShowAgents");
-    expect(ui).toContain("per-agent breakdown");
+    expect(ui).toContain("AUX by agent");
+    expect(ui).toContain("Total (min)");
   });
 
   it("derives auxSourceRows from custom or month data", () => {
