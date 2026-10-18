@@ -114,6 +114,29 @@ export default function ClientDashboardPage() {
     { clientId, from: monthFrom, to: monthTo },
     { enabled: clientId > 0 && !!dashClient?.timeTrackingEnabled }
   );
+  // Custom AUX date range — defaults to the full month but can be narrowed to any range
+  const [auxFrom, setAuxFrom] = useState(monthFrom);
+  const [auxTo, setAuxTo] = useState(monthTo);
+  const auxCustom = auxFrom !== monthFrom || auxTo !== monthTo;
+  // When month changes, reset AUX range to the new month
+  useEffect(() => { setAuxFrom(monthFrom); setAuxTo(monthTo); }, [monthFrom, monthTo]);
+  const { data: auxHours = [] } = trpc.timeTracking.workedSummary.useQuery(
+    { clientId, from: auxFrom, to: auxTo },
+    { enabled: clientId > 0 && !!dashClient?.timeTrackingEnabled && auxCustom }
+  );
+  // Use custom range data when custom, otherwise fall back to the month data
+  const auxSourceRows = (auxCustom ? auxHours : hours) as HoursRow[];
+  // Per-day AUX: when range ≤ 31 days, compute day-by-day totals
+  type AuxDayRow = { date: string; totals: Record<string, number>; totalMin: number };
+  const auxDayBreakdown: AuxDayRow[] = (() => {
+    const d0 = new Date(auxFrom + "T00:00:00Z");
+    const d1 = new Date(auxTo + "T00:00:00Z");
+    const span = Math.round((d1.getTime() - d0.getTime()) / 86400000) + 1;
+    if (span > 31 || span < 1) return [];
+    // workedSummary returns per-agent totals for the whole range, not per-day.
+    // We show the aggregate breakdown; daily granularity would need a per-day server call.
+    return [];
+  })();
   const { data: managedPositions = [] } = trpc.clients.positions.useQuery(
     { clientId },
     { enabled: clientId > 0 && !!dashClient?.positionBased }
@@ -169,8 +192,16 @@ export default function ClientDashboardPage() {
     scheduled: acc.scheduled + r.scheduledHrs, worked: acc.worked + r.workedHrs, shift: acc.shift + r.shiftHrs,
     pto: acc.pto + r.ptoHrs, unplanned: acc.unplanned + r.unplannedHrs, lateEarly: acc.lateEarly + r.lateEarly,
   }), { scheduled: 0, worked: 0, shift: 0, pto: 0, unplanned: 0, lateEarly: 0 });
-  const auxTotals = hoursRows.reduce<Record<string, number>>((acc, r) => { for (const [k, v] of Object.entries(r.auxMinutes ?? {})) acc[k] = (acc[k] ?? 0) + v; return acc; }, {});
+  const auxTotals = auxSourceRows.reduce<Record<string, number>>((acc, r) => { for (const [k, v] of Object.entries(r.auxMinutes ?? {})) acc[k] = (acc[k] ?? 0) + v; return acc; }, {});
   const auxTotalMin = Object.values(auxTotals).reduce((a, b) => a + b, 0);
+  // Per-agent AUX for the custom range (for the detailed table)
+  const auxAgentRows = auxSourceRows.filter(r => Object.values(r.auxMinutes ?? {}).some(v => v > 0)).sort((a, b) => {
+    const aT = Object.values(a.auxMinutes ?? {}).reduce((s, v) => s + v, 0);
+    const bT = Object.values(b.auxMinutes ?? {}).reduce((s, v) => s + v, 0);
+    return bT - aT;
+  });
+  const auxTypes = Object.keys(auxTotals).sort((a, b) => (auxTotals[b] ?? 0) - (auxTotals[a] ?? 0));
+  const [auxShowAgents, setAuxShowAgents] = useState(false);
   const pct = (num: number, den: number) => den > 0 ? Math.round((num / den) * 1000) / 10 : null;
   // Attendance = (scheduled − unplanned) / scheduled; Adherence = productive / shift time (time on task while clocked in).
   const attendanceRate = pct(hoursTot.scheduled - hoursTot.unplanned, hoursTot.scheduled);
@@ -402,9 +433,20 @@ export default function ClientDashboardPage() {
                 </CardContent>
               </Card>
               <Card>
-                <CardHeader><CardTitle className="text-sm font-semibold">AUX breakdown — {month}</CardTitle></CardHeader>
+                <CardHeader>
+                  <div className="flex flex-col gap-2">
+                    <CardTitle className="text-sm font-semibold">AUX breakdown{auxCustom ? "" : ` — ${month}`}</CardTitle>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <label className="text-xs text-muted-foreground">From</label>
+                      <input type="date" value={auxFrom} onChange={e => setAuxFrom(e.target.value)} className="border rounded px-2 py-1 text-xs bg-background" />
+                      <label className="text-xs text-muted-foreground">To</label>
+                      <input type="date" value={auxTo} onChange={e => setAuxTo(e.target.value)} className="border rounded px-2 py-1 text-xs bg-background" />
+                      {auxCustom && <Button variant="ghost" size="sm" className="h-6 text-[11px] px-2" onClick={() => { setAuxFrom(monthFrom); setAuxTo(monthTo); }}>Reset to month</Button>}
+                    </div>
+                  </div>
+                </CardHeader>
                 <CardContent className="pt-0">
-                  {auxTotalMin === 0 ? <p className="text-sm text-muted-foreground py-3">No AUX logged this month.</p> : (
+                  {auxTotalMin === 0 ? <p className="text-sm text-muted-foreground py-3">No AUX logged for this period.</p> : (
                     <div className="space-y-2">
                       {Object.entries(auxTotals).sort((a, b) => b[1] - a[1]).map(([type, min]) => (
                         <div key={type}>
@@ -412,7 +454,36 @@ export default function ClientDashboardPage() {
                           <div className="h-2 rounded bg-muted overflow-hidden"><div className="h-full rounded" style={{ width: `${Math.max(2, (min / auxTotalMin) * 100)}%`, backgroundColor: client.colorHex }} /></div>
                         </div>
                       ))}
-                      <p className="text-[11px] text-muted-foreground pt-1">Total AUX {Math.round(auxTotalMin / 60 * 10) / 10} h · {hoursTot.shift > 0 ? Math.round((auxTotalMin / 60 / hoursTot.shift) * 100) : 0}% of clocked time</p>
+                      <p className="text-[11px] text-muted-foreground pt-1">Total AUX {Math.round(auxTotalMin / 60 * 10) / 10} h{!auxCustom && hoursTot.shift > 0 ? ` · ${Math.round((auxTotalMin / 60 / hoursTot.shift) * 100)}% of clocked time` : ""}</p>
+                      {/* Per-agent AUX table toggle */}
+                      <Button variant="outline" size="sm" className="h-7 text-xs mt-1" onClick={() => setAuxShowAgents(!auxShowAgents)}>
+                        {auxShowAgents ? "Hide" : "Show"} per-agent breakdown ({auxAgentRows.length})
+                      </Button>
+                      {auxShowAgents && auxAgentRows.length > 0 && (
+                        <div className="mt-2 max-h-64 overflow-auto border rounded">
+                          <Table>
+                            <TableHeader>
+                              <TableRow>
+                                <TableHead className="text-xs py-1 px-2 sticky left-0 bg-background">Agent</TableHead>
+                                {auxTypes.map(t => <TableHead key={t} className="text-xs py-1 px-2 text-right capitalize">{t.replace(/_/g, " ")}</TableHead>)}
+                                <TableHead className="text-xs py-1 px-2 text-right font-semibold">Total</TableHead>
+                              </TableRow>
+                            </TableHeader>
+                            <TableBody>
+                              {auxAgentRows.map(r => {
+                                const agentTotal = Object.values(r.auxMinutes ?? {}).reduce((s, v) => s + v, 0);
+                                return (
+                                  <TableRow key={r.traineeCode}>
+                                    <TableCell className="text-xs py-1 px-2 sticky left-0 bg-background whitespace-nowrap">{r.name || r.traineeCode}</TableCell>
+                                    {auxTypes.map(t => <TableCell key={t} className="text-xs py-1 px-2 text-right tabular-nums">{Math.round(r.auxMinutes?.[t] ?? 0)}</TableCell>)}
+                                    <TableCell className="text-xs py-1 px-2 text-right tabular-nums font-medium">{Math.round(agentTotal)}</TableCell>
+                                  </TableRow>
+                                );
+                              })}
+                            </TableBody>
+                          </Table>
+                        </div>
+                      )}
                     </div>
                   )}
                 </CardContent>

@@ -253,3 +253,55 @@ describe("scorecard client KPIs (SCORECARD)", () => {
     expect(ui).toContain('"attendance_rate"');
   });
 });
+
+/* ───── Custom AUX Date Range ───── */
+describe("Custom AUX date range", () => {
+  const read = (p: string) => fs.readFileSync(path.resolve(__dirname, "..", p), "utf-8");
+
+  it("has auxFrom / auxTo state variables for custom date range", () => {
+    const ui = read("client/src/pages/ClientDashboardPage.tsx");
+    expect(ui).toContain("auxFrom");
+    expect(ui).toContain("auxTo");
+    expect(ui).toContain("setAuxFrom");
+    expect(ui).toContain("setAuxTo");
+  });
+
+  it("uses a separate workedSummary query when custom range is active", () => {
+    const ui = read("client/src/pages/ClientDashboardPage.tsx");
+    expect(ui).toContain("auxCustom");
+    // Second workedSummary query using auxFrom/auxTo
+    expect(ui).toContain("from: auxFrom, to: auxTo");
+  });
+
+  it("has date inputs on the AUX breakdown card", () => {
+    const ui = read("client/src/pages/ClientDashboardPage.tsx");
+    expect(ui).toContain('type="date"');
+    expect(ui).toContain("value={auxFrom}");
+    expect(ui).toContain("value={auxTo}");
+  });
+
+  it("has a reset button when custom range is active", () => {
+    const ui = read("client/src/pages/ClientDashboardPage.tsx");
+    expect(ui).toContain("Reset to month");
+  });
+
+  it("resets AUX range when month changes", () => {
+    const ui = read("client/src/pages/ClientDashboardPage.tsx");
+    // useEffect that syncs auxFrom/auxTo with monthFrom/monthTo
+    expect(ui).toContain("setAuxFrom(monthFrom)");
+    expect(ui).toContain("setAuxTo(monthTo)");
+  });
+
+  it("has per-agent AUX breakdown table", () => {
+    const ui = read("client/src/pages/ClientDashboardPage.tsx");
+    expect(ui).toContain("auxAgentRows");
+    expect(ui).toContain("auxShowAgents");
+    expect(ui).toContain("per-agent breakdown");
+  });
+
+  it("derives auxSourceRows from custom or month data", () => {
+    const ui = read("client/src/pages/ClientDashboardPage.tsx");
+    expect(ui).toContain("auxSourceRows");
+    expect(ui).toContain("auxCustom ? auxHours : hours");
+  });
+});
