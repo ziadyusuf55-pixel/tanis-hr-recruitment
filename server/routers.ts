@@ -308,6 +308,13 @@ const authRouter = router({
       // F01: also deactivate any BD link in the same transaction so removal fully revokes access.
       const { bdUsers: _ruBd } = await import("../drizzle/schema");
       await db.transaction(async (tx) => {
+        // Lock the user row to prevent concurrent role changes
+        const [_ruLocked] = await tx.select({ id: users.id })
+          .from(users)
+          .where(eq(users.openId, input.openId))
+          .for("update")
+          .limit(1);
+        if (!_ruLocked) throw new TRPCError({ code: "NOT_FOUND", message: "User not found" });
         await tx.update(users).set({ role: "viewer" }).where(eq(users.openId, input.openId));
         await tx.update(_ruBd).set({ active: false }).where(eq(_ruBd.openId, input.openId));
       });
@@ -690,7 +697,7 @@ const candidatesRouter = router({
             source: z.enum(["linkedin", "email", "referral", "walk_in", "other"]).optional(),
             wave: z.number().int().min(1).optional(),
           })
-        )
+        ).max(500)
       )
       .mutation(({ input }) => bulkInsertCandidates(input)),
 
@@ -1580,7 +1587,7 @@ const requestsRouter = router({
       actualTime: z.string().regex(/^\d{2}:\d{2}$/).optional(),
       message: z.string().min(1),
       requestedDate: z.number().optional(), // UTC ms timestamp (single date)
-      requestedDates: z.array(z.string()).optional(), // multiple date strings for multi-day requests
+      requestedDates: z.array(z.string()).max(30).optional(), // multiple date strings for multi-day requests
       attachmentUrl: z.string().url().optional(), // S3 URL of uploaded file
       hrLetterPurpose: z.string().optional(), // purpose for hr_letter type
       hrLetterLanguage: z.enum(["arabic", "english"]).optional(), // language for hr_letter type
@@ -2102,20 +2109,22 @@ const workforceRouter = router({
         db.select({ traineeCode: workforceAgents.traineeCode, crdts: workforceAgents.crdts, alias: workforceAgents.alias, fullName: workforceAgents.fullName, agentStatus: workforceAgents.agentStatus })
           .from(workforceAgents).where(or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false))),
       ]);
+      const { toSubunit, fromSubunit } = await import("../shared/money");
       const agentByCrdts = new Map(agents.map(a => [a.crdts ?? "", a]));
       const agentByCode = new Map(agents.map(a => [a.traineeCode ?? "", a]));
       return records.map(r => {
         const agent = agentByCrdts.get(r.crdts ?? "") ?? agentByCode.get(r.agentCode ?? "");
-        const net = parseFloat(String(r.netPay ?? 0));
-        const comm = parseFloat(String(r.commissionEgp ?? 0));
-        const coaching = parseFloat(String(r.coachingBonus ?? 0));
-        const ded = parseFloat(String(r.totalDeductions ?? 0));
-        const expectedNet = parseFloat(String(r.baseSalary ?? 0))
-          + parseFloat(String(r.ot1x5Pay ?? 0))
-          + parseFloat(String(r.ot2xPay ?? 0))
-          + parseFloat(String(r.ot3xPay ?? 0))
-          + coaching - ded;
-        const discrepancy = Math.abs(net - expectedNet) > 0.5;
+        // Use integer-subunit arithmetic (piasters) to avoid floating-point drift
+        const netSub = toSubunit(r.netPay ?? 0);
+        const commSub = toSubunit(r.commissionEgp ?? 0);
+        const coachingSub = toSubunit(r.coachingBonus ?? 0);
+        const dedSub = toSubunit(r.totalDeductions ?? 0);
+        const expectedNetSub = toSubunit(r.baseSalary ?? 0)
+          + toSubunit(r.ot1x5Pay ?? 0)
+          + toSubunit(r.ot2xPay ?? 0)
+          + toSubunit(r.ot3xPay ?? 0)
+          + coachingSub - dedSub;
+        const discrepancy = Math.abs(netSub - expectedNetSub) > 50; // 0.50 EGP = 50 piasters
         return {
           id: r.id,
           crdts: r.crdts,
@@ -2123,13 +2132,13 @@ const workforceRouter = router({
           alias: r.alias || agent?.alias || null,
           fullName: agent?.fullName || null,
           agentStatus: agent?.agentStatus || "unknown",
-          netPay: net,
-          commissionEgp: comm,
-          baseSalary: parseFloat(String(r.baseSalary ?? 0)),
-          totalDeductions: ded,
+          netPay: parseFloat(fromSubunit(netSub)),
+          commissionEgp: parseFloat(fromSubunit(commSub)),
+          baseSalary: parseFloat(fromSubunit(toSubunit(r.baseSalary ?? 0))),
+          totalDeductions: parseFloat(fromSubunit(dedSub)),
           paymentStatus: r.paymentStatus,
           discrepancy,
-          expectedNet: Math.round(expectedNet * 100) / 100,
+          expectedNet: parseFloat(fromSubunit(expectedNetSub)),
         };
       });
     }),
@@ -3448,8 +3457,8 @@ const breakScheduleRouter = router({
         slots: z.array(z.object({
           breakStart: z.string().regex(/^\d{2}:\d{2}$/),
           breakEnd: z.string().regex(/^\d{2}:\d{2}$/),
-        })),
-      })),
+        })).max(50),
+      })).max(500),
     }))
     .mutation(({ input }) => bulkReplaceBreaks(input.entries)),
   // Admin: get breaks for a specific agent in a date range
@@ -4261,7 +4270,7 @@ const academyRouter = router({
   assign: roleProcedure("hr", "manager")
     .input(z.object({
       courseId: z.number(),
-      traineeCodes: z.array(z.string()).min(1),
+      traineeCodes: z.array(z.string()).min(1).max(1000),
       dueDate: z.string().optional(),
       reason: z.string().max(255).optional(),
     }))
@@ -4602,7 +4611,7 @@ const academyRouter = router({
   submitQuiz: agentProcedure
     .input(z.object({
       courseId: z.number(),
-      answers: z.array(z.object({ questionId: z.number(), answerIndex: z.number().int().min(0) })),
+      answers: z.array(z.object({ questionId: z.number(), answerIndex: z.number().int().min(0) })).max(100),
     }))
     .mutation(async ({ ctx, input }) => {
       const traineeCode = ctx.agent.traineeCode;
@@ -4828,7 +4837,7 @@ const violationsRouter = router({
       deduction: z.number().optional(),
       description: z.string().optional(),
       month: z.string().optional(),
-    })))
+    })).max(500))
     .mutation(async ({ input, ctx }) => {
       const uploadedBy = ctx.user?.name ?? "admin";
       const uploadedAt = Date.now();
@@ -4865,7 +4874,7 @@ const performanceV2Router = router({
         cost: z.number().optional(),
         profit: z.number().optional(),
         revPerHour: z.number().optional(),
-      })),
+      })).max(500),
     }))
     .mutation(async ({ input, ctx }) => {
       const uploadedBy = ctx.user?.name ?? "admin";
@@ -4900,7 +4909,7 @@ const cycleTrackerRouter = router({
         cost: z.number().default(0),
         profit: z.number().default(0),
         revPerHr: z.number().default(0),
-      }))
+      })).max(500)
     }))
     .mutation(async ({ input }) => {
       const cycleKey = getCurrentCycleKey();
@@ -4968,7 +4977,7 @@ const cycleTrackerRouter = router({
         hours: z.number().default(0),
         deductionAmount: z.number().default(0),
         status: z.enum(["approved", "rejected"]).default("approved"),
-      }))
+      })).max(500)
     }))
     .mutation(async ({ input }) => {
       const cycleKey = getCurrentCycleKey();
@@ -4988,7 +4997,7 @@ const cycleTrackerRouter = router({
         otType: z.string(),        // "1.5x" | "2x" | "3x"
         hours: z.number().default(0),
         egpAmount: z.number().default(0),
-      }))
+      })).max(500)
     }))
     .mutation(async ({ input }) => {
       const cycleKey = getCurrentCycleKey();
@@ -5268,7 +5277,7 @@ const cycleTrackerRouter = router({
         alias: z.string().optional(),
         date: z.string(), // YYYY-MM-DD
         cycleKey: z.string(),
-      }))
+      })).max(500)
     }))
     .mutation(({ input }) => bulkUpsertClientLogouts(input.rows)),
   getClientLogoutsByCycle: staffProcedure
@@ -5536,7 +5545,7 @@ const coachingRouter = router({
         bonusAmount: z.number().default(0),
         sessionType: z.string().optional(),
         notes: z.string().optional(),
-      }))
+      })).max(500)
     }))
     .mutation(async ({ input }) => {
       const { getDb, resolveCrdtsForWrite } = await import("./db");
@@ -5573,7 +5582,7 @@ const coachingRouter = router({
         const existing = keys.length ? await tx.select({
           id: coachingSessions.id, crdts: coachingSessions.crdts,
           sessionDate: coachingSessions.sessionDate, status: coachingSessions.status,
-        }).from(coachingSessions).where(inArray(coachingSessions.crdts, Array.from(new Set(keys)))) : [];
+        }).from(coachingSessions).where(inArray(coachingSessions.crdts, Array.from(new Set(keys)))).for("update") : [];
         const byKey = new Map<string, Array<typeof existing[number]>>();
         for (const e of existing) {
           const k = `${e.crdts}|${e.sessionDate}`;
@@ -5999,7 +6008,7 @@ const hubspotRouter = router({
         email: z.string(),
         phone: z.string(),
         stage: z.string(),
-      })),
+      })).max(500),
     }))
     .mutation(async ({ input, ctx }) => {
       const { getDb } = await import("./db");
@@ -6390,7 +6399,7 @@ const integrationsRouter = router({
         candidatePhone: z.string(),
         interviewDate: z.string(),
         meetLink: z.string(),
-      })),
+      })).max(200),
     }))
     .mutation(async ({ input }) => {
       const { getDb } = await import("./db");
@@ -6673,11 +6682,12 @@ const commissionRouter = router({
         alias: z.string().optional(),
         commissionEgp: z.number(),
         performanceMonth: z.string().optional(),
-      })),
+      })).max(2000),
       uploadedBy: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
-      const { getDb } = await import("./db");
+      const { getDb, batchResolveCrdtsForWrite, writeCommissionToPayroll } = await import("./db");
+      const { toSubunit } = await import("../shared/money");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       // Validate: warn if performanceMonth is missing or looks wrong
@@ -6690,22 +6700,28 @@ const commissionRouter = router({
       const { sql } = await import("drizzle-orm");
       const now = Date.now();
       const uploader = input.uploadedBy || (ctx as { user?: { name?: string } }).user?.name || "admin";
+
+      // Batch-resolve all CRDTS codes upfront (1 query instead of N)
+      const validRows = input.rows.filter(r => r.crdts && r.commissionEgp > 0);
+      const crdtsMap = await batchResolveCrdtsForWrite(validRows.map(r => r.crdts));
+
+      // Insert commissions in chunks of 100 (instead of one-by-one)
       let count = 0;
-      const { resolveCrdtsForWrite } = await import("./db");
-      for (const row of input.rows) {
-        if (!row.crdts || row.commissionEgp <= 0) continue;
+      const CHUNK = 100;
+      for (let i = 0; i < validRows.length; i += CHUNK) {
+        const chunk = validRows.slice(i, i + CHUNK);
+        const values = chunk.map(row => ({
+          crdts: crdtsMap.get(row.crdts) ?? row.crdts,
+          alias: row.alias ?? null,
+          commissionEgp: String(row.commissionEgp),
+          performanceMonth: row.performanceMonth ?? null,
+          paymentCycle: input.paymentCycle,
+          paymentStatus: "pending" as const,
+          uploadedBy: uploader,
+          uploadedAt: now,
+        }));
         try {
-          const rowCrdts = await resolveCrdtsForWrite(row.crdts);
-          await db.insert(commissions).values({
-            crdts: rowCrdts,
-            alias: row.alias ?? null,
-            commissionEgp: String(row.commissionEgp),
-            performanceMonth: row.performanceMonth ?? null,
-            paymentCycle: input.paymentCycle,
-            paymentStatus: "pending",
-            uploadedBy: uploader,
-            uploadedAt: now,
-          }).onDuplicateKeyUpdate({
+          await db.insert(commissions).values(values).onDuplicateKeyUpdate({
             set: {
               alias: sql`VALUES(alias)`,
               commissionEgp: sql`VALUES(commissionEgp)`,
@@ -6714,20 +6730,27 @@ const commissionRouter = router({
               uploadedAt: sql`VALUES(uploadedAt)`,
             },
           });
-          // Sync into the matching payroll row (same CRDTS + cycle). Batch 10 (FIN-04): never onto a PAID month.
-          const { writeCommissionToPayroll } = await import("./db");
+          count += chunk.length;
+        } catch (err) {
+          warnings.push({ crdts: chunk.map(r => r.crdts).join(", "), type: "insert_error", message: String(err) });
+        }
+      }
+
+      // Sync each into the matching payroll row (same CRDTS + cycle). Batch 10 (FIN-04): never onto a PAID month.
+      for (const row of validRows) {
+        try {
+          const rowCrdts = crdtsMap.get(row.crdts) ?? row.crdts;
           const synced = await db.transaction(tx => writeCommissionToPayroll(tx as never, rowCrdts, input.paymentCycle, String(row.commissionEgp)));
           if (synced.status === "paid") {
             const was = synced.before.map(b => b.commissionEgp ?? "0").join(", ");
-            if (synced.before.some(b => Math.abs(parseFloat(b.commissionEgp ?? "0") - row.commissionEgp) > 0.005)) {
+            if (synced.before.some(b => Math.abs(toSubunit(b.commissionEgp ?? "0") - toSubunit(row.commissionEgp)) >= 1)) {
               warnings.push({ crdts: row.crdts, type: "payroll_already_paid", message: `Payroll ${input.paymentCycle} is already PAID (it carries ${was} EGP commission). Not changed — add the difference as an adjustment in the next open month.` });
             }
           } else if (synced.status === "no_row") {
             warnings.push({ crdts: row.crdts, type: "no_payroll_row", message: `No payroll row yet for ${input.paymentCycle} — the commission is saved and must be on that month's payroll file (or re-uploaded after it).` });
           }
-          count++;
         } catch (err) {
-          warnings.push({ crdts: row.crdts, type: "insert_error", message: String(err) });
+          warnings.push({ crdts: row.crdts, type: "sync_error", message: String(err) });
         }
       }
       await auditEntry(ctx.user, "commission_upload", "commission", "commission", JSON.stringify({ count, warnings: warnings.length, uploadedBy: ctx.user?.name ?? ctx.user?.email }));
@@ -6877,7 +6900,7 @@ const commissionRouter = router({
         profit: z.number().optional(),
         commissionEgp: z.number().optional(),
         performanceMonth: z.string().optional(),
-      })),
+      })).max(500),
     }))
     .mutation(async ({ input }) => {
       const { upsertCommissionLeaderboard } = await import("./db");
@@ -9892,6 +9915,9 @@ const timeTrackingRouter = router({
       const shifts = shiftsWide.filter(s => s.clockIn >= fromMs);
       const shiftsByCode = new Map<string, typeof shiftsWide>();
       for (const sh of shiftsWide) { const arr = shiftsByCode.get(sh.traineeCode) ?? []; arr.push(sh); shiftsByCode.set(sh.traineeCode, arr); }
+      // Pre-index shifts in range by traineeCode for O(1) lookup
+      const shiftsByCodeInRange = new Map<string, typeof shifts>();
+      for (const sh of shifts) { const arr = shiftsByCodeInRange.get(sh.traineeCode) ?? []; arr.push(sh); shiftsByCodeInRange.set(sh.traineeCode, arr); }
       // AUX belongs to the SHIFT it falls inside: an overnight shift's late AUX counts against that shift's day,
       // not the next day. Fetch a wider window, keep rows inside one of the range's shifts, plus orphan rows
       // (no shift at all) that start inside the range.
@@ -9905,10 +9931,18 @@ const timeTrackingRouter = router({
         if (owner) return owner.clockIn >= fromMs && owner.clockIn < toMs;
         return l.startTime >= fromMs && l.startTime < toMs;
       });
+      // Pre-index AUX logs by traineeCode for O(1) lookup
+      const auxByCode = new Map<string, typeof auxLogs>();
+      for (const l of auxLogs) { const arr = auxByCode.get(l.traineeCode) ?? []; arr.push(l); auxByCode.set(l.traineeCode, arr); }
       // Approved leave overlapping the range → PTO hours; reviewed/pending late-early exceptions → count
       const { lte: lteOp, like } = await import("drizzle-orm");
       const leaves = await db.select().from(leaveRequests).where(and(inArray(leaveRequests.traineeCode, traineeCodes), eq(leaveRequests.status, "approved"), lteOp(leaveRequests.startDate, input.to), gte(leaveRequests.endDate, input.from)));
       const excs = await db.select({ traineeCode: attendanceExceptions.traineeCode, date: attendanceExceptions.date }).from(attendanceExceptions).where(and(inArray(attendanceExceptions.traineeCode, traineeCodes), gte(attendanceExceptions.date, input.from), lteOp(attendanceExceptions.date, input.to)));
+      // Pre-index leaves and exceptions by traineeCode for O(1) lookup
+      const leavesByCode = new Map<string, typeof leaves>();
+      for (const l of leaves) { const arr = leavesByCode.get(l.traineeCode) ?? []; arr.push(l); leavesByCode.set(l.traineeCode, arr); }
+      const excCountByCode = new Map<string, number>();
+      for (const e of excs) { excCountByCode.set(e.traineeCode, (excCountByCode.get(e.traineeCode) ?? 0) + 1); }
       // Last working day of former agents (resigned / terminated) so their scheduled hours stop there.
       const { agentSeparations } = await import("../drizzle/schema");
       const seps = await db.select({ agentCode: agentSeparations.agentCode, lastWorkingDay: agentSeparations.lastWorkingDay, effectiveAt: agentSeparations.effectiveAt }).from(agentSeparations).where(inArray(agentSeparations.agentCode, traineeCodes));
@@ -9943,8 +9977,8 @@ const timeTrackingRouter = router({
 
       const now = Date.now();
       const rowsOut = agents.map(agent => {
-        const myShifts = shifts.filter(s => s.traineeCode === agent.traineeCode);
-        const myAux = auxLogs.filter(l => l.traineeCode === agent.traineeCode);
+        const myShifts = shiftsByCodeInRange.get(agent.traineeCode) ?? [];
+        const myAux = auxByCode.get(agent.traineeCode) ?? [];
         // Scheduled window = report range clipped to [join date, last working day]. A mid-month joiner or
         // leaver is only scheduled for the days they were actually employed.
         const joinKey = agent.joinDate ? ttDateKeyFn(agent.joinDate) : null;
@@ -9970,14 +10004,14 @@ const timeTrackingRouter = router({
         // F12: count only the dates actually requested (Mon+Fri = 2 days, not the Mon–Fri span).
         // Batch 6 item 2: only PAID leave (casual/annual) is PTO. Approved UNPAID leave is reported on its own
         // and, per the existing policy (unplanned = scheduled − worked − PTO), stays inside unplanned hours.
-        const myLeaves = leaves.filter(l => l.traineeCode === agent.traineeCode);
+        const myLeaves = leavesByCode.get(agent.traineeCode) ?? [];
         // PTO is counted over the same window as the schedule (future leave isn't "covering" anything yet).
         const daysIn = (l: typeof myLeaves[number]) => schedTo < schedFrom ? 0 : leaveWorkingDaysInRange(l, schedFrom, schedTo, agent.offDay1, agent.offDay2);
         const ptoDays = myLeaves.filter(l => l.leaveType !== "unpaid").reduce((s, l) => s + daysIn(l), 0);
         const unpaidLeaveDays = myLeaves.filter(l => l.leaveType === "unpaid").reduce((s, l) => s + daysIn(l), 0);
         const ptoHrs = Math.round(ptoDays * dailyHrsForPto * 100) / 100;
         const unpaidLeaveHrs = Math.round(unpaidLeaveDays * dailyHrsForPto * 100) / 100;
-        const lateEarly = excs.filter(e => e.traineeCode === agent.traineeCode).length;
+        const lateEarly = excCountByCode.get(agent.traineeCode) ?? 0;
         // Open (forgotten) shifts count at most one scheduled day, never days of phantom hours.
         const openCapMs = Math.max(1, dailyHrsForPto || 9) * 3600000;
         const shiftMs = myShifts.reduce((acc, s) => acc + (s.clockOut ? Math.max(0, s.clockOut - s.clockIn) : Math.min(Math.max(0, now - s.clockIn), openCapMs)), 0);

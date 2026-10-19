@@ -1389,10 +1389,15 @@ export async function countRecentFailedLogins(identifier: string, attemptType: "
   if (!db) return 0;
   const { loginAttempts } = await import("../drizzle/schema");
   const since = Date.now() - LOCKOUT_WINDOW_MS;
-  const rows = await db.select({ failedAt: loginAttempts.failedAt })
+  // Push date filter into SQL instead of fetching all rows and filtering in JS
+  const [result] = await db.select({ count: sql<number>`count(*)` })
     .from(loginAttempts)
-    .where(and(eq(loginAttempts.identifier, identifier), eq(loginAttempts.attemptType, attemptType)));
-  return rows.filter(r => r.failedAt >= since).length;
+    .where(and(
+      eq(loginAttempts.identifier, identifier),
+      eq(loginAttempts.attemptType, attemptType),
+      gte(loginAttempts.failedAt, since)
+    ));
+  return Number(result?.count ?? 0);
 }
 export async function clearLoginAttempts(identifier: string, attemptType: "agent" | "admin") {
   const db = await getDb();
@@ -4695,4 +4700,33 @@ export async function createLeaveRequestRow(input: {
     leaveDates: exactDates ? JSON.stringify(exactDates) : null,
   }).$returningId();
   return r?.id ?? null;
+}
+
+// ─── Batch CRDTS Resolution ──────────────────────────────────────────────────
+
+/**
+ * Batch-resolve CRDTS codes to trainee codes in a single query.
+ * Used by the commission upload to avoid N+1 per-row resolution.
+ */
+export async function batchResolveCrdtsForWrite(codes: string[]): Promise<Map<string, string>> {
+  if (!codes.length) return new Map();
+  const db = await getDb();
+  if (!db) return new Map(codes.map(c => [c, c]));
+  const { workforceAgents } = await import("../drizzle/schema");
+  const rows = await db.select({
+    traineeCode: workforceAgents.traineeCode,
+    alias: workforceAgents.alias,
+    crdts: workforceAgents.crdts,
+  }).from(workforceAgents).where(
+    or(
+      inArray(workforceAgents.crdts, codes),
+      inArray(workforceAgents.alias, codes)
+    )
+  );
+  const map = new Map<string, string>();
+  for (const code of codes) {
+    const match = rows.find(r => r.crdts === code || r.alias === code);
+    map.set(code, match?.traineeCode ?? code);
+  }
+  return map;
 }

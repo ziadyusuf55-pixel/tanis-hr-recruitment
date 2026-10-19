@@ -1676,6 +1676,7 @@ export const attendanceExceptions = mysqlTable("attendance_exceptions", {
   createdAt: bigint("createdAt", { mode: "number" }).notNull(),
 }, (t) => ({
   traineeDateType: index("idx_attx_trainee_date_type").on(t.traineeCode, t.date, t.exceptionType),
+  uqException: uniqueIndex("uq_att_exception").on(t.traineeCode, t.date, t.exceptionType),
 }));
 export type AttendanceException = typeof attendanceExceptions.$inferSelect;
 export type InsertAttendanceException = typeof attendanceExceptions.$inferInsert;
