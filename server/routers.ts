@@ -274,6 +274,24 @@ const authRouter = router({
       if ((input.role === "owner" || target?.role === "owner") && ctx.user?.role !== "owner") {
         throw new TRPCError({ code: "FORBIDDEN", message: "Only an owner can grant or change the owner role." });
       }
+      if (target?.email && input.role !== "user" && input.role !== "viewer") {
+        const { workforceAgents } = await import("../drizzle/schema");
+        const { and, eq: dbEq, isNull, or } = await import("drizzle-orm");
+        const [ordinaryAgent] = await db.select({ traineeCode: workforceAgents.traineeCode })
+          .from(workforceAgents)
+          .where(and(
+            dbEq(workforceAgents.employeeType, "agent"),
+            isNull(workforceAgents.promotedAt),
+            or(dbEq(workforceAgents.email, target.email), dbEq(workforceAgents.openId, input.openId)),
+          ))
+          .limit(1);
+        if (ordinaryAgent) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Ordinary agents cannot receive Hub staff access. Promote the agent to a management role first.",
+          });
+        }
+      }
       if (input.openId === ctx.user?.openId && input.role !== "owner" && input.role !== "admin") {
         throw new TRPCError({ code: "BAD_REQUEST", message: "You can't remove your own full access. Ask another owner to change your role." });
       }

@@ -41,6 +41,35 @@ export async function createContext(
     } catch { /* leave role as-is */ }
   }
 
+  // Ordinary workforce agents must never gain Hub staff access through a
+  // stale/manual OAuth role assignment. A promoted agent is deliberately
+  // changed to a management employeeType and gets promotedAt, so legitimate
+  // managers continue to work while agent-only accounts remain portal-only.
+  if (user && user.role !== "user" && user.role !== "viewer" && user.email) {
+    try {
+      const { getDb } = await import("../db");
+      const db = await getDb();
+      if (db) {
+        const { workforceAgents } = await import("../../drizzle/schema");
+        const { and, eq, isNull, or } = await import("drizzle-orm");
+        const [ordinaryAgent] = await db.select({ traineeCode: workforceAgents.traineeCode })
+          .from(workforceAgents)
+          .where(and(
+            eq(workforceAgents.employeeType, "agent"),
+            isNull(workforceAgents.promotedAt),
+            or(
+              eq(workforceAgents.email, user.email),
+              eq(workforceAgents.openId, user.openId),
+            ),
+          ))
+          .limit(1);
+        if (ordinaryAgent) {
+          user = { ...user, role: "user" };
+        }
+      }
+    } catch { /* procedure guards remain authoritative if the check is unavailable */ }
+  }
+
   // Resolve (and, if revoked/inactive, strip) the agent cookie exactly once per request.
   let agent: AgentSession | null = null;
   try {
