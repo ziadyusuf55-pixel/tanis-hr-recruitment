@@ -4,7 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { trpc } from "@/lib/trpc";
 import { Download, Upload, TrendingUp, DollarSign, Clock, BarChart2, AlertTriangle, Copy, CheckCheck } from "lucide-react";
-import { useState, useRef } from "react";
+import { useState, useRef, useEffect } from "react";
 import { toast } from "sonner";
 import * as XLSX from "xlsx";
 
@@ -45,6 +45,8 @@ export default function PerformanceDashboard() {
 
   const [activeTab, setActiveTab] = useState<"performance" | "incomplete">("performance");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(copyTimerRef.current), []);
   const { data: incompleteAgents = [] } = trpc.workforce.incompleteProfiles.useQuery();
   type IncompleteAgent = { traineeCode: string; fullName: string; alias: string | null; missing: string[] };
   const incomplete = incompleteAgents as IncompleteAgent[];
@@ -154,7 +156,7 @@ export default function PerformanceDashboard() {
               <button
                 onClick={() => {
                   const names = incomplete.map(a => a.alias || a.fullName).join(", ");
-                  navigator.clipboard.writeText(names).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); });
+                  navigator.clipboard.writeText(names).then(() => { setCopied(true); clearTimeout(copyTimerRef.current); copyTimerRef.current = setTimeout(() => setCopied(false), 2000); });
                 }}
                 className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg border hover:bg-muted/50">
                 {copied ? <CheckCheck className="w-3.5 h-3.5 text-green-600" /> : <Copy className="w-3.5 h-3.5" />}
@@ -310,7 +312,7 @@ function SlackReminderButton({ type, label }: { type: "incomplete_profile" | "mi
   const [result, setResult] = useState<{ sent: number; skipped: number; targets: number } | null>(null);
   const send = trpc.slack.sendReminders.useMutation({
     onSuccess: (r) => { setResult(r as { sent: number; skipped: number; targets: number }); setTimeout(() => setResult(null), 5000); },
-    onError: (e) => { alert(`Slack error: ${e.message}`); },
+    onError: (e) => { toast.error(`Slack error: ${e.message}`); },
   });
   if (result) return (
     <span className="text-xs px-3 py-1.5 rounded-lg bg-green-50 text-green-700 border border-green-200">

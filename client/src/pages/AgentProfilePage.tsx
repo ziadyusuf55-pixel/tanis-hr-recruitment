@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useParams, useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -128,6 +128,13 @@ export default function AgentProfilePage() {
   const { data: agentClientPositions = [] } = trpc.clients.positions.useQuery({ clientId: agentClient?.id ?? 0 }, { enabled: agentIsPositionBased });
   const campaignsForClient = (campaigns as Array<{ id: number; name: string; clientId: number | null; clientName: string | null }>)
     .filter(c => c.clientId === transferClientId);
+
+  // Auto-select the first campaign when switching to a Quantum-style client
+  useEffect(() => {
+    if (campaignsForClient.length > 0 && transferCampaignId === null) {
+      setTransferCampaignId(campaignsForClient[0].id);
+    }
+  }, [campaignsForClient, transferCampaignId]);
 
   // ── Promote to Hub ────────────────────────────────────────────────────────
   const [promoteDialog, setPromoteDialog] = useState(false);
@@ -1215,12 +1222,7 @@ export default function AgentProfilePage() {
                     ? `No positions defined for ${transferTargetClient?.name} yet — add them in Operations → Manage positions first.`
                     : `Positions come from ${transferTargetClient?.name}'s managed list.`}
                 </p>
-                {/* Auto-select the first Quantum campaign */}
-                {campaignsForClient.length > 0 && transferCampaignId === null && (() => {
-                  // Side-effect: auto-select first campaign for Quantum
-                  setTimeout(() => setTransferCampaignId(campaignsForClient[0].id), 0);
-                  return null;
-                })()}
+                {/* Auto-select the first Quantum campaign — handled by useEffect below */}
               </div>
             )}
 

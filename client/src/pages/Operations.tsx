@@ -108,17 +108,22 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
     onError: (e: { message: string }) => toast.error(getErrorMessage(e)),
   });
   const [copiedCode, setCopiedCode] = useState(false);
+  const copyPwTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const copyCodeTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => { clearTimeout(copyPwTimerRef.current); clearTimeout(copyCodeTimerRef.current); }, []);
   function copyPassword() {
     if (!newPwResult) return;
     navigator.clipboard.writeText(newPwResult.password);
     setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    clearTimeout(copyPwTimerRef.current);
+    copyPwTimerRef.current = setTimeout(() => setCopied(false), 2000);
   }
   function copyCode() {
     if (!newPwResult) return;
     navigator.clipboard.writeText(newPwResult.traineeCode);
     setCopiedCode(true);
-    setTimeout(() => setCopiedCode(false), 2000);
+    clearTimeout(copyCodeTimerRef.current);
+    copyCodeTimerRef.current = setTimeout(() => setCopiedCode(false), 2000);
   }
 
   const resignOnSpot = trpc.separation.resignOnSpot.useMutation({

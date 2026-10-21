@@ -38,14 +38,22 @@ export function useAuth(options?: UseAuthOptions) {
     } finally {
       utils.auth.me.setData(undefined, null);
       await utils.auth.me.invalidate();
+      try { localStorage.removeItem("manus-runtime-user-info"); } catch { /* private browsing */ }
     }
   }, [logoutMutation, utils]);
 
+  // Sync user info to localStorage (side-effect belongs in useEffect, not useMemo)
+  useEffect(() => {
+    try {
+      if (meQuery.data) {
+        localStorage.setItem("manus-runtime-user-info", JSON.stringify(meQuery.data));
+      } else {
+        localStorage.removeItem("manus-runtime-user-info");
+      }
+    } catch { /* storage unavailable in private browsing */ }
+  }, [meQuery.data]);
+
   const state = useMemo(() => {
-    localStorage.setItem(
-      "manus-runtime-user-info",
-      JSON.stringify(meQuery.data)
-    );
     return {
       user: meQuery.data ?? null,
       loading: meQuery.isLoading || logoutMutation.isPending,

@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { trpc } from "@/lib/trpc";
 import { ASSIGNABLE_ROLES, ROLE_LABELS, ROLE_SUMMARY } from "@/lib/roleTabs";
@@ -154,6 +154,8 @@ function ApiKeysSection() {
   const [keyName, setKeyName] = useState("");
   const [newKey, setNewKey] = useState<{ rawKey: string; name: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(copyTimerRef.current), []);
 
   const utils = trpc.useUtils();
   const { data: keys = [], isLoading } = trpc.apiKeys.list.useQuery();
@@ -182,7 +184,8 @@ function ApiKeysSection() {
     if (!newKey) return;
     navigator.clipboard.writeText(newKey.rawKey);
     setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    clearTimeout(copyTimerRef.current);
+    copyTimerRef.current = setTimeout(() => setCopied(false), 2000);
   };
 
   return (
@@ -707,6 +710,9 @@ export default function Settings() {
   const [inviteEmail, setInviteEmail] = useState("");
   const [generatedToken, setGeneratedToken] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const inviteCopyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const regenCopyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => { clearTimeout(inviteCopyTimerRef.current); clearTimeout(regenCopyTimerRef.current); }, []);
 
   const { data: admins, refetch } = trpc.adminAuth.list.useQuery();
 
@@ -756,7 +762,8 @@ export default function Settings() {
     if (!regenLink) return;
     navigator.clipboard.writeText(regenLink);
     setRegenCopied(true);
-    setTimeout(() => setRegenCopied(false), 2000);
+    clearTimeout(regenCopyTimerRef.current);
+    regenCopyTimerRef.current = setTimeout(() => setRegenCopied(false), 2000);
   };
 
   const setActiveMutation = trpc.adminAuth.setActive.useMutation({
@@ -785,7 +792,8 @@ export default function Settings() {
     if (!inviteLink) return;
     navigator.clipboard.writeText(inviteLink);
     setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
+    clearTimeout(inviteCopyTimerRef.current);
+    inviteCopyTimerRef.current = setTimeout(() => setCopied(false), 2000);
   };
 
   return (
