@@ -13,6 +13,7 @@ import { useEffect, lazy, Suspense } from "react";
 import { useLocation, Redirect } from "wouter";
 import { portalKind, AGENT_PORTAL_ORIGIN } from "./lib/portalHost";
 import DashboardLayout from "./components/DashboardLayout";
+import PageErrorBoundary from "./components/PageErrorBoundary";
 
 // F19: every page is its own chunk — the browser only downloads the screen being opened.
 // After a redeploy, an open tab may ask for a chunk that no longer exists: reload once to pick up
@@ -112,9 +113,11 @@ function ProtectedRoute({ component: Component }: { component: React.ComponentTy
 
   return (
     <DashboardLayout>
-      <Suspense fallback={<PageFallback />}>
-        <Component />
-      </Suspense>
+      <PageErrorBoundary>
+        <Suspense fallback={<PageFallback />}>
+          <Component />
+        </Suspense>
+      </PageErrorBoundary>
     </DashboardLayout>
   );
 }
