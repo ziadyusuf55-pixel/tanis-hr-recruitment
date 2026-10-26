@@ -1,4 +1,4 @@
-import { useState, useRef, useMemo, useCallback } from "react";
+import { useState, useRef, useMemo, useCallback, useEffect } from "react";
 import { currentCycleMonth, recentCycles } from "@/lib/cycle";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -88,6 +88,8 @@ export default function CommissionAdmin() {
   // Slack message generator state
   const [slackDialog, setSlackDialog] = useState(false);
   const [slackCopied, setSlackCopied] = useState(false);
+  const slackCopyTimerRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+  useEffect(() => () => clearTimeout(slackCopyTimerRef.current), []);
   const [slackCycle, setSlackCycle] = useState<string>("");
   const [slackPerfMonth, setSlackPerfMonth] = useState<string>("");
   const [slackLeaderboard, setSlackLeaderboard] = useState<LbRow[]>([]);
@@ -1272,7 +1274,8 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                 navigator.clipboard.writeText(slackMessage).then(() => {
                   setSlackCopied(true);
                   toast.success("Message copied to clipboard!");
-                  setTimeout(() => setSlackCopied(false), 3000);
+                  clearTimeout(slackCopyTimerRef.current);
+                  slackCopyTimerRef.current = setTimeout(() => setSlackCopied(false), 3000);
                 }).catch(() => toast.error("Copy failed — please select and copy manually"));
               }}
             >

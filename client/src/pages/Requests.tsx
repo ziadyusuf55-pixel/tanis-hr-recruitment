@@ -1,5 +1,5 @@
 import { useAuth } from "@/_core/hooks/useAuth";
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 import { QueryError } from "@/components/QueryError";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { trpc } from "@/lib/trpc";
@@ -23,7 +23,6 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Inbox, Clock, CheckCircle, XCircle, Loader2, BarChart3, TrendingUp, Users, Calendar, Paperclip } from "lucide-react";
-import { useEffect } from "react";
 
 const REQUEST_TYPE_LABELS: Record<string, string> = {
   leave: "Leave",
@@ -78,10 +77,11 @@ export default function Requests() {
     onSuccess: () => utils.requests.countUnread.invalidate(),
   });
 
-  // Mark all requests as read when admin opens this page
+  // Mark all requests as read when admin opens this page (fire once on mount)
+  const markAllReadRef = useRef(markAllReadMutation);
+  markAllReadRef.current = markAllReadMutation;
   useEffect(() => {
-    markAllReadMutation.mutate();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    markAllReadRef.current.mutate();
   }, []);
 
   const updateMutation = trpc.requests.updateStatus.useMutation({

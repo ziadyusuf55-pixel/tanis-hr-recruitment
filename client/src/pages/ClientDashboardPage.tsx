@@ -106,8 +106,7 @@ export default function ClientDashboardPage() {
       const et = etMonthKey();
       setSelectedMonth(prev => (prev === currentMonth && prev !== et ? et : prev));
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dashClient?.timeTrackingEnabled]);
+  }, [dashClient?.timeTrackingEnabled, currentMonth]);
   const monthFrom = `${selectedMonth}-01`;
   const monthTo = (() => { const [y, m] = selectedMonth.split("-").map(Number); return `${selectedMonth}-${String(new Date(Date.UTC(y!, m!, 0)).getUTCDate()).padStart(2, "0")}`; })();
   const { data: hours = [], error: hoursError } = trpc.timeTracking.workedSummary.useQuery(

@@ -617,8 +617,7 @@ function BreakScheduleTab({
       merged[b.date].push({ start: b.breakStart, end: b.breakEnd });
     }
     setBreakEntries(merged);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncKey, breaksFetching, breaksLoaded, existingBreaks, breakAgentCode]);
+  }, [syncKey, synced, breaksFetching, breaksLoaded, existingBreaks, breakAgentCode]);
   const editorReady = !breakAgentCode || (synced === syncKey && !breaksFetching);
   const addBreakToDay = (date: string) => {
     const existing = breakEntries[date] ?? [];

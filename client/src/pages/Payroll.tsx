@@ -1,4 +1,4 @@
-import { useState, useRef } from "react";
+import { useMemo, useState, useRef } from "react";
 import { useIdempotencyKeys } from "@/lib/idempotency";
 import { missingPayrollColumns, findDuplicatePayrollRows } from "@shared/payrollImport";
 import { QueryError } from "@/components/QueryError";
@@ -511,26 +511,32 @@ export default function PayrollPage() {
   const adjNet = (r: StatusRecord) => sumAdjustments(r.adjustments ?? []);
   // Final pay an agent actually receives = net pay + commission + adjustments — from the SHARED formula.
   const rowTotal = (r: StatusRecord) => finalPay(r, r.adjustments ?? []);
-  const paidCount = records.filter(r => r.paymentStatus === "paid").length;
-  const pendingCount = records.length - paidCount;
-  const totalNetPay = records.reduce((sum, r) => sum + rowTotal(r), 0);
-  // Money that actually LEFT — partial payments included, same math as the
-  // server stats panel (the two used to differ by every partial payment).
-  const paidOf = (r: StatusRecord) => {
-    const paid = n((r as Record<string, unknown>).amountPaid as string | undefined);
-    if (paid > 0) return paid; // what actually left, partials included
-    return r.paymentStatus === "paid" ? rowTotal(r) : 0; // legacy paid rows with no recorded amount
-  };
-  const totalPaidNetPay = records.reduce((sum, r) => sum + paidOf(r), 0);
-  const totalPendingNetPay = Math.max(0, totalNetPay - totalPaidNetPay);
-  // Breakdown totals
-  const totalBaseSalary = records.reduce((sum, r) => sum + n(r.baseSalary), 0);
-  const totalOtPay = records.reduce((sum, r) => sum + n(r.ot1x5Pay) + n(r.ot2xPay) + n(r.ot3xPay), 0);
-  const totalCoachingBonus = records.reduce((sum, r) => sum + n(r.coachingBonus), 0);
-  const totalCommission = records.reduce((sum, r) => sum + n(r.commissionEgp), 0);
-  const totalAdjBonuses = records.reduce((sum, r) => sum + (r.adjustments ?? []).filter(a => a.type === "bonus").reduce((s, a) => s + n(a.amount), 0), 0);
-  const totalDeductions = records.reduce((sum, r) => sum + n(r.totalDeductions), 0);
-  const totalAdjDeductions = records.reduce((sum, r) => sum + (r.adjustments ?? []).filter(a => a.type === "deduction").reduce((s, a) => s + n(a.amount), 0), 0);
+  // Aggregate payroll totals — memoized to avoid 10+ reduce passes on every render.
+  const { paidCount, pendingCount, totalNetPay, totalPaidNetPay, totalPendingNetPay,
+    totalBaseSalary, totalOtPay, totalCoachingBonus, totalCommission,
+    totalAdjBonuses, totalDeductions, totalAdjDeductions } = useMemo(() => {
+    const _rowTotal = (r: StatusRecord) => finalPay(r, r.adjustments ?? []);
+    const _paidOf = (r: StatusRecord) => {
+      const paid = n((r as Record<string, unknown>).amountPaid as string | undefined);
+      if (paid > 0) return paid;
+      return r.paymentStatus === "paid" ? _rowTotal(r) : 0;
+    };
+    const pc = records.filter(r => r.paymentStatus === "paid").length;
+    const tnp = records.reduce((sum, r) => sum + _rowTotal(r), 0);
+    const tpnp = records.reduce((sum, r) => sum + _paidOf(r), 0);
+    return {
+      paidCount: pc, pendingCount: records.length - pc,
+      totalNetPay: tnp, totalPaidNetPay: tpnp,
+      totalPendingNetPay: Math.max(0, tnp - tpnp),
+      totalBaseSalary: records.reduce((sum, r) => sum + n(r.baseSalary), 0),
+      totalOtPay: records.reduce((sum, r) => sum + n(r.ot1x5Pay) + n(r.ot2xPay) + n(r.ot3xPay), 0),
+      totalCoachingBonus: records.reduce((sum, r) => sum + n(r.coachingBonus), 0),
+      totalCommission: records.reduce((sum, r) => sum + n(r.commissionEgp), 0),
+      totalAdjBonuses: records.reduce((sum, r) => sum + (r.adjustments ?? []).filter(a => a.type === "bonus").reduce((s, a) => s + n(a.amount), 0), 0),
+      totalDeductions: records.reduce((sum, r) => sum + n(r.totalDeductions), 0),
+      totalAdjDeductions: records.reduce((sum, r) => sum + (r.adjustments ?? []).filter(a => a.type === "deduction").reduce((s, a) => s + n(a.amount), 0), 0),
+    };
+  }, [records]);
 
   return (
     <div className="space-y-6">
