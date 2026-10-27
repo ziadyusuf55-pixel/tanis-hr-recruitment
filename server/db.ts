@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, getTableColumns, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
+import { TRPCError } from "@trpc/server";
 import { drizzle } from "drizzle-orm/mysql2";
 import {
   InsertUser,
@@ -53,7 +54,7 @@ export async function closeDbPool() {
 // ─── Users ────────────────────────────────────────────────────────────────────
 
 export async function upsertUser(user: InsertUser): Promise<void> {
-  if (!user.openId) throw new Error("User openId is required for upsert");
+  if (!user.openId) throw new TRPCError({ code: "BAD_REQUEST", message: "User openId is required for upsert" });
   const db = await getDb();
   if (!db) return;
 
@@ -684,7 +685,7 @@ export async function setSubStatus(id: number, subStatus: string | null) {
       await db.execute(sql`UPDATE candidates SET subStatus = ${subStatus} WHERE id = ${id}`);
     }
   } catch (err) {
-    throw new Error("No Answer feature requires DB migration. Please contact support.");
+    throw new TRPCError({ code: "BAD_REQUEST", message: "No Answer feature requires DB migration. Please contact support." });
   }
 }
 
@@ -2046,16 +2047,16 @@ async function freshExitChecklist(agentCode: string, exitType: "resignation" | "
 
 export async function markAgentResignedOnSpot(agentCode: string, reason: string, adminName: string) {
   const db = await getDb();
-  if (!db) throw new Error("Database not available");
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database not available" });
   const { workforceAgents, agentSeparations, agentCredentials, exitProcess } = await import("../drizzle/schema");
   // Get agent to find candidateId + guard against double separation (an agent
   // already resigned/terminated/blacklisted must not be re-separated: it would
   // re-open settlement and stack duplicate separation rows).
   const agent = await db.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
     .from(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode)).limit(1);
-  if (!agent[0]) throw new Error("Agent not found");
+  if (!agent[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
   if (["resigned", "terminated", "blacklisted"].includes(agent[0].agentStatus ?? "")) {
-    throw Object.assign(new Error(`Agent is already ${agent[0].agentStatus} — nothing to resign.`), { code: "BAD_REQUEST" });
+    throw new TRPCError({ code: "BAD_REQUEST", message: `Agent is already ${agent[0].agentStatus} — nothing to resign.` });
   }
   const now = Date.now();
   // Batch 10 (DATA-02): a scheduled (notice-period) exit must not fire later and overwrite this one.
@@ -2085,7 +2086,7 @@ export async function markAgentResignedOnSpot(agentCode: string, reason: string,
  */
 export async function terminateAgent(agentCode: string, reason: string, adminName: string) {
   const db = await getDb();
-  if (!db) throw new Error("Database not available");
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database not available" });
   const { workforceAgents, agentSeparations, agentCredentials, exitProcess } = await import("../drizzle/schema");
   const now = Date.now();
   // Fetch candidateId + guard: terminating an agent who already LEFT would
@@ -2093,9 +2094,9 @@ export async function terminateAgent(agentCode: string, reason: string, adminNam
   // stack a duplicate separation row (same guard approveResignationRequest has).
   const agent = await db.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
     .from(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode)).limit(1);
-  if (!agent[0]) throw new Error("Agent not found");
+  if (!agent[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
   if (["resigned", "terminated", "blacklisted"].includes(agent[0].agentStatus ?? "")) {
-    throw Object.assign(new Error(`Agent is already ${agent[0].agentStatus} — cannot terminate again.`), { code: "BAD_REQUEST" });
+    throw new TRPCError({ code: "BAD_REQUEST", message: `Agent is already ${agent[0].agentStatus} — cannot terminate again.` });
   }
   // Batch 10 (DATA-02): a scheduled (notice-period) exit must not fire later and turn "terminated" into "resigned".
   await db.delete(agentSeparations).where(and(eq(agentSeparations.agentCode, agentCode), isNull(agentSeparations.appliedAt)));
@@ -2124,16 +2125,16 @@ export async function terminateAgent(agentCode: string, reason: string, adminNam
  */
 export async function approveResignationRequest(agentCode: string, lastWorkingDay: string, reason: string, adminName: string, requestedAt: number) {
   const db = await getDb();
-  if (!db) throw new Error("Database not available");
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database not available" });
   const { workforceAgents, agentSeparations, agentCredentials, exitProcess } = await import("../drizzle/schema");
   const now = Date.now();
   // Guards: the agent must exist and not already be gone — "approving" a
   // terminated/resigned agent used to stack duplicate separation records.
   const agent = await db.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
     .from(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode)).limit(1);
-  if (!agent[0]) throw Object.assign(new Error("Agent not found"), { code: "NOT_FOUND" });
+  if (!agent[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
   if (["resigned", "terminated", "blacklisted"].includes(agent[0].agentStatus ?? "")) {
-    throw Object.assign(new Error(`Agent is already ${agent[0].agentStatus} — nothing to approve.`), { code: "BAD_REQUEST" });
+    throw new TRPCError({ code: "BAD_REQUEST", message: `Agent is already ${agent[0].agentStatus} — nothing to approve.` });
   }
   // One pending separation per agent: replace any unapplied schedule.
   await db.delete(agentSeparations)
@@ -2211,7 +2212,7 @@ export async function upsertPaymentMethod(data: {
     const r = await db.update(agentPaymentMethods).set(rest)
       .where(and(eq(agentPaymentMethods.id, id), eq(agentPaymentMethods.traineeCode, data.traineeCode)));
     const affected = (r as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
-    if (affected === 0) throw Object.assign(new Error("Payment method not found for this agent"), { code: "FORBIDDEN" });
+    if (affected === 0) throw new TRPCError({ code: "FORBIDDEN", message: "Payment method not found for this agent" });
   } else {
     await db.insert(agentPaymentMethods).values(data);
   }
@@ -2271,7 +2272,7 @@ export async function upsertAgentDocument(data: {
     const r = await db.update(agentDocuments).set({ fileUrl: data.fileUrl, fileName: data.fileName ?? null, status: "pending", adminComment: null })
       .where(and(eq(agentDocuments.id, data.id), eq(agentDocuments.traineeCode, data.traineeCode)));
     const affected = (r as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
-    if (affected === 0) throw Object.assign(new Error("Document not found for this agent"), { code: "FORBIDDEN" });
+    if (affected === 0) throw new TRPCError({ code: "FORBIDDEN", message: "Document not found for this agent" });
   } else {
     await db.insert(agentDocuments).values({ ...data, status: "pending" });
   }
@@ -3330,7 +3331,7 @@ export function getCycleKeyForDate(dateStr: string): string {
   const iso = /^\d{4}-\d{2}-\d{2}/.test(dateStr) ? dateStr.slice(0, 10) : null;
   if (!iso) {
     const d = new Date(dateStr);
-    if (isNaN(d.getTime())) throw new Error(`Invalid date: ${dateStr}`);
+    if (isNaN(d.getTime())) throw new TRPCError({ code: "BAD_REQUEST", message: `Invalid date: ${dateStr}` });
     return _cycleKeyFor(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`);
   }
   return _cycleKeyFor(iso);
@@ -3851,7 +3852,7 @@ export async function allocateTraineeCode(candidateId: number | null, source: st
       /* lost a race on the PK — re-query MAX and try again */
     }
   }
-  throw new Error("Could not allocate a unique agent ID — please try again");
+  throw new TRPCError({ code: "CONFLICT", message: "Could not allocate a unique agent ID — please try again" });
 }
 
 /**
@@ -3868,9 +3869,9 @@ export async function reserveTraineeCode(code: string, candidateId: number | nul
     await db.insert(traineeCodeLedger).values({ code, candidateId, source, assignedAt: Date.now() });
     return;
   }
-  if (row.releasedAt) throw new Error(`Agent ID ${code} was retired and can never be reused — generate a new one.`);
+  if (row.releasedAt) throw new TRPCError({ code: "BAD_REQUEST", message: `Agent ID ${code} was retired and can never be reused — generate a new one.` });
   if (row.candidateId != null && candidateId != null && row.candidateId !== candidateId) {
-    throw new Error(`Agent ID ${code} already belongs to another person.`);
+    throw new TRPCError({ code: "CONFLICT", message: `Agent ID ${code} already belongs to another person.` });
   }
   if (row.candidateId == null && candidateId != null) {
     await db.update(traineeCodeLedger).set({ candidateId }).where(eq(traineeCodeLedger.code, code));
@@ -3935,7 +3936,7 @@ export async function settleAgent(traineeCode: string, settled: boolean): Promis
   await db.transaction(async (tx) => {
     const [ag] = await tx.select({ id: workforceAgents.id }).from(workforceAgents)
       .where(eq(workforceAgents.traineeCode, traineeCode)).limit(1);
-    if (!ag) throw new Error("Agent not found");
+    if (!ag) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
     await tx.update(workforceAgents)
       .set({ salarySettled: settled, settledAt: settled ? now : null })
       .where(eq(workforceAgents.traineeCode, traineeCode));
@@ -4132,7 +4133,7 @@ export async function scheduleResignation(agentCode: string, effectiveDate: stri
   const { agentSeparations, workforceAgents } = await import("../drizzle/schema");
   const ag = await db.select({ id: workforceAgents.id })
     .from(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode)).limit(1);
-  if (!ag[0]) throw new Error("Agent not found");
+  if (!ag[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
   const now = Date.now();
   // M-06: use Cairo local midnight (UTC+2, Egypt has no DST since 2011), not UTC.
   // F18: end of the effective date in REAL Cairo time (UTC+3 in summer since DST returned in 2023).
@@ -4424,8 +4425,8 @@ export async function deductAdvance(id: number, deductCycle: string, actorName: 
   const { eq, sql: sqlOp } = await import("drizzle-orm");
   await db.transaction(async (tx) => {
     const [adv] = await tx.select().from(agentAdvances).where(eq(agentAdvances.id, id)).for("update").limit(1);
-    if (!adv) throw Object.assign(new Error("Advance not found"), { code: "NOT_FOUND" });
-    if (adv.status !== "pending") throw Object.assign(new Error(`Advance is already ${adv.status} — nothing to deduct.`), { code: "CONFLICT" });
+    if (!adv) throw new TRPCError({ code: "NOT_FOUND", message: "Advance not found" });
+    if (adv.status !== "pending") throw new TRPCError({ code: "CONFLICT", message: `Advance is already ${adv.status} — nothing to deduct.` });
     // Adjustments are keyed by CRDTS. An agent with NO crdts has no payroll
     // records at all, so a trainee-code-keyed adjustment would match NOTHING —
     // the advance would read "deducted" while no payslip or paid total ever
@@ -4460,7 +4461,7 @@ export async function cancelAdvance(id: number) {
     .set({ status: "cancelled", updatedAt: Date.now() })
     .where(and(eq(agentAdvances.id, id), eq(agentAdvances.status, "pending")));
   const affected = (res as unknown as [{ affectedRows?: number }])[0]?.affectedRows ?? (res as { rowsAffected?: number }).rowsAffected ?? 0;
-  if (!affected) throw Object.assign(new Error("Only a pending advance can be cancelled."), { code: "CONFLICT" });
+  if (!affected) throw new TRPCError({ code: "CONFLICT", message: "Only a pending advance can be cancelled." });
 }
 
 // ─── Contracts (existing) ─────────────────────────────────────────────────────
@@ -4507,9 +4508,9 @@ export type LeaveDecisionInput = {
  */
 export async function decideLeaveRequest(input: LeaveDecisionInput) {
   const db = await getDb();
-  if (!db) throw Object.assign(new Error("DB unavailable"), { code: "INTERNAL_SERVER_ERROR" });
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
   const { leaveRequests, leaveBalances, agentRequests } = await import("../drizzle/schema");
-  const fail = (code: string, message: string) => Object.assign(new Error(message), { code });
+  const fail = (code: string, message: string) => new TRPCError({ code: code as "BAD_REQUEST", message });
 
   if (input.decision === "approved" && !input.leaveType) {
     throw fail("BAD_REQUEST", "Pick the leave type (casual/annual) before approving");
@@ -4581,9 +4582,9 @@ export async function decideLeaveRequest(input: LeaveDecisionInput) {
  */
 export async function cancelLeaveRequest(input: { id: number; cancelledBy: string; byAgent?: string }) {
   const db = await getDb();
-  if (!db) throw Object.assign(new Error("DB unavailable"), { code: "INTERNAL_SERVER_ERROR" });
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
   const { leaveRequests, leaveBalances } = await import("../drizzle/schema");
-  const fail = (code: string, message: string) => Object.assign(new Error(message), { code });
+  const fail = (code: string, message: string) => new TRPCError({ code: code as "BAD_REQUEST", message });
   return db.transaction(async (tx) => {
     const [req] = await tx.select().from(leaveRequests).where(eq(leaveRequests.id, input.id)).for("update");
     if (!req) throw fail("NOT_FOUND", "Request not found");
@@ -4655,13 +4656,13 @@ export async function createLeaveRequestRow(input: {
     input.startDate = uniq[0];
     input.endDate = uniq[uniq.length - 1];
     days = uniq.length;
-    if (days > 60) throw new Error("Leave requests are capped at 60 days");
+    if (days > 60) throw new TRPCError({ code: "BAD_REQUEST", message: "Leave requests are capped at 60 days" });
   } else {
     const startMs = Date.parse(input.startDate), endMs = Date.parse(input.endDate);
-    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) throw new Error("Invalid leave dates");
-    if (endMs < startMs) throw new Error("End date is before start date");
+    if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid leave dates" });
+    if (endMs < startMs) throw new TRPCError({ code: "BAD_REQUEST", message: "End date is before start date" });
     const span = Math.round((endMs - startMs) / 86_400_000) + 1;
-    if (span > 60) throw new Error("Leave requests are capped at 60 days");
+    if (span > 60) throw new TRPCError({ code: "BAD_REQUEST", message: "Leave requests are capped at 60 days" });
     days = Math.max(1, span);
     // F13: store the span's dates too, so a Dec 30 → Jan 2 request is split across both years.
     exactDates = spanDates(input.startDate.slice(0, 10), input.endDate.slice(0, 10));
@@ -4684,7 +4685,7 @@ export async function createLeaveRequestRow(input: {
     ;
   const overlap = candidates.find(c => leaveDatesIntersect(leaveDatesOf(c), mine));
   if (overlap) {
-    throw new Error("A pending or approved leave request already covers one of those dates for this agent");
+    throw new TRPCError({ code: "CONFLICT", message: "A pending or approved leave request already covers one of those dates for this agent" });
   }
 
   const { workforceAgents: _waLv } = await import("../drizzle/schema");

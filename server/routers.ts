@@ -1494,7 +1494,7 @@ export async function applyAgentRequestDecision(opts: {
   actor?: { name?: string | null; openId?: string | null } | null;
 }) {
   const req = await getAgentRequestById(opts.id);
-  if (!req) throw Object.assign(new Error("Request not found"), { code: "NOT_FOUND" });
+  if (!req) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
   const final = opts.status === "resolved" || opts.status === "rejected";
   const alreadyFinal = req.status === "resolved" || req.status === "rejected";
   // A decided request with SIDE EFFECTS (leave balance burned, separation
@@ -1503,10 +1503,7 @@ export async function applyAgentRequestDecision(opts: {
   // burned balance stood. Same status again (reply edit) is fine.
   const sideEffectType = ["leave", "paid_leave", "day_off", "sick_note", "resignation"].includes(req.type);
   if (alreadyFinal && sideEffectType && opts.status !== req.status) {
-    throw Object.assign(
-      new Error(`This ${req.type.replace(/_/g, " ")} request was already decided. To undo it, cancel the leave in Leave Management (or manage the separation in Operations) — that updates both sides.`),
-      { code: "CONFLICT" },
-    );
+    throw new TRPCError({ code: "CONFLICT", message: `This ${req.type.replace(/_/g, " ")} request was already decided. To undo it, cancel the leave in Leave Management (or manage the separation in Operations) — that updates both sides.` });
   }
   const { getDb } = await import("./db");
   const db = await getDb();
@@ -1520,16 +1517,13 @@ export async function applyAgentRequestDecision(opts: {
     // cancelled elsewhere, do NOT silently resolve the request and tell the
     // agent "approved" for a leave that no longer exists.
     if (lr && lr.status !== "pending") {
-      throw Object.assign(
-        new Error(`This leave was already ${lr.status} in Leave Management — nothing to decide here.`),
-        { code: "CONFLICT" },
-      );
+      throw new TRPCError({ code: "CONFLICT", message: `This leave was already ${lr.status} in Leave Management — nothing to decide here.` });
     }
     if (lr && lr.status === "pending") {
       // day_off and sick_note never consume casual/annual balance → unpaid unless HR explicitly picks a type.
       const leaveType = opts.leaveType ?? (req.type === "day_off" || req.type === "sick_note" ? "unpaid" as const : undefined);
       if (opts.status === "resolved" && !leaveType) {
-        throw Object.assign(new Error("Choose the leave type (casual / annual / unpaid) to approve this leave."), { code: "BAD_REQUEST" });
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Choose the leave type (casual / annual / unpaid) to approve this leave." });
       }
       const { LEAVE_DEFAULTS } = await import("@shared/const");
       await decideLeaveRequest({ id: lr.id, decision: opts.status === "resolved" ? "approved" : "rejected", leaveType, decidedBy: opts.decidedBy, defaults: LEAVE_DEFAULTS });
@@ -3507,49 +3501,30 @@ const breakScheduleRouter = router({
 // ─── Separation Router ────────────────────────────────────────────
 const separationRouter = router({
   // Admin: mark agent as resigned on-spot (status resigned; candidate labeled resigned)
-  resignOnSpot: roleProcedure("hr", "manager")
+  resignOnSpot: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ agentCode: z.string(), reason: z.string().min(1) }))
     .mutation(async ({ input, ctx }) => {
       if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
       const adminName = ctx.user.name ?? ctx.user.email ?? "Unknown Admin";
       await markAgentResignedOnSpot(input.agentCode, input.reason, adminName);
-      const { getDb } = await import("./db");
-      const { eq } = await import("drizzle-orm");
-      const db = await getDb();
-      if (db) {
-        const { workforceAgents, exitProcess } = await import("../drizzle/schema");
-        // Revoke portal session
-        await db.update(workforceAgents).set({ sessionRevokedAt: Date.now() } as never).where(eq(workforceAgents.traineeCode, input.agentCode));
-        invalidateAgentSessionCache(input.agentCode);
-        // Auto-create exit process record if not already exists
-        const existing = await db.select({ id: exitProcess.id }).from(exitProcess).where(eq(exitProcess.traineeCode, input.agentCode)).limit(1);
-        if (!existing[0]) {
-          await db.insert(exitProcess).values({ traineeCode: input.agentCode, exitType: "resignation", notes: input.reason, createdAt: Date.now(), updatedAt: Date.now() } as never);
-        }
-      }
+      // markAgentResignedOnSpot already handles: status update, credential deletion,
+      // session revocation, candidate status, exit process row, CRDTS archiving.
+      // Just invalidate the in-memory session cache here.
+      invalidateAgentSessionCache(input.agentCode);
       return { success: true };
     }),
 
   // Admin: terminate agent
-  terminate: roleProcedure("hr", "manager")
+  terminate: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ agentCode: z.string(), reason: z.string().min(1) }))
     .mutation(async ({ input, ctx }) => {
       if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
       const adminName = ctx.user.name ?? ctx.user.email ?? "Unknown Admin";
       await terminateAgent(input.agentCode, input.reason, adminName);
-      const { getDb } = await import("./db");
-      const { eq } = await import("drizzle-orm");
-      const db = await getDb();
-      if (db) {
-        const { workforceAgents, exitProcess } = await import("../drizzle/schema");
-        await db.update(workforceAgents).set({ sessionRevokedAt: Date.now() } as never).where(eq(workforceAgents.traineeCode, input.agentCode));
-        invalidateAgentSessionCache(input.agentCode);
-        // Auto-create exit process record
-        const existing = await db.select({ id: exitProcess.id }).from(exitProcess).where(eq(exitProcess.traineeCode, input.agentCode)).limit(1);
-        if (!existing[0]) {
-          await db.insert(exitProcess).values({ traineeCode: input.agentCode, exitType: "termination", notes: input.reason, createdAt: Date.now(), updatedAt: Date.now() } as never);
-        }
-      }
+      // terminateAgent already handles: status update, credential deletion,
+      // session revocation, candidate status, exit process row, CRDTS archiving.
+      // Just invalidate the in-memory session cache here.
+      invalidateAgentSessionCache(input.agentCode);
       return { success: true };
     }),
 
@@ -7377,13 +7352,30 @@ async function assertBdDealOwnership(ctx: { user?: { role?: string; openId?: str
   }
 }
 
-/** Map a thrown db-layer error ({code, message}) onto a VALID TRPC code; anything unknown becomes 500. */
+/**
+ * Map a thrown db-layer error onto a valid tRPC code.
+ *  1. If the error carries an explicit tRPC-compatible .code → use it.
+ *  2. If not, classify by message text (covers plain "throw new Error(…)" from db.ts).
+ *  3. Everything else → INTERNAL_SERVER_ERROR (sanitised in production — correct).
+ */
 function toTrpcError(e: unknown, fallback = "Request failed"): TRPCError {
   const err = e as { code?: string; message?: string };
   const ok = new Set(["BAD_REQUEST", "NOT_FOUND", "FORBIDDEN", "UNAUTHORIZED", "CONFLICT", "PRECONDITION_FAILED"]);
-  const isKnown = !!err.code && ok.has(err.code);
-  const code = (isKnown ? err.code : "INTERNAL_SERVER_ERROR") as "BAD_REQUEST";
-  return new TRPCError({ code, message: isKnown ? (err.message ?? fallback) : fallback });
+  // 1. Explicit code (Object.assign pattern from db.ts)
+  if (err.code && ok.has(err.code)) {
+    return new TRPCError({ code: err.code as "BAD_REQUEST", message: err.message ?? fallback });
+  }
+  // 2. Classify by message text for plain Error objects
+  const msg = err.message ?? "";
+  const lo = msg.toLowerCase();
+  if (lo.includes("not found"))
+    return new TRPCError({ code: "NOT_FOUND", message: msg });
+  if (lo.includes("already ") || lo.includes("cannot ") || lo.includes("capped at")
+      || lo.includes("invalid ") || lo.includes("before start") || lo.includes("missing or")
+      || lo.includes("already covers") || lo.includes("must be"))
+    return new TRPCError({ code: "BAD_REQUEST", message: msg });
+  // 3. Unrecognised → 500 with a safe fallback (onError sanitises in prod)
+  return new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: fallback });
 }
 
 const isTerminalStatusValue = (s: string | null | undefined) => s === "resigned" || s === "terminated" || s === "blacklisted";
