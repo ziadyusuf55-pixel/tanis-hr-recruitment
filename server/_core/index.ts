@@ -18,6 +18,7 @@ import { ENV } from "./env";
 import { createHmac, timingSafeEqual, randomBytes } from "crypto";
 import { cycleKeyFor } from "./time";
 import { toDecimalHours, normalizeOtType, round2 } from "../../shared/hours";
+import { shouldRunHourlyJobs } from "./scheduler";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -173,8 +174,9 @@ const runScheduleSwapRevert = async () => {
 };
 
 // Run all hourly jobs on startup then every hour.
-// RUN_JOBS=false turns the scheduler off on extra replicas, so only one
-// instance runs the background work (each job is also idempotent on its own).
+// Production is the sole default scheduler. Development previews can point to
+// the same database and Slack hooks, so they require RUN_JOBS=true to opt in.
+// RUN_JOBS=false turns the scheduler off on extra production replicas.
 let _jobsRunning = false;
 const runHourlyJobs = async () => {
   if (_jobsRunning) { console.warn("[jobs] previous run still in progress — skipping this tick"); return; }
@@ -214,11 +216,11 @@ const runHourlyJobs = async () => {
   }
 };
 
-if (process.env.RUN_JOBS !== "false") {
+if (shouldRunHourlyJobs()) {
   runHourlyJobs();
   setInterval(runHourlyJobs, 60 * 60 * 1000).unref(); // every hour
 } else {
-  console.log("[jobs] RUN_JOBS=false — background scheduler disabled on this instance");
+  console.log("[jobs] background scheduler disabled on this instance");
 }
 
 // (Removed) the 7-month leave-eligibility job: by owner decision every agent gets
