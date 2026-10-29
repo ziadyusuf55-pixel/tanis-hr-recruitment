@@ -127,9 +127,50 @@ export default function MyProfile() {
         </Button>
       </CardContent></Card>
 
+      {/* Salary section */}
+      <MySalarySection />
+
       {/* Leave requests section */}
       <MyLeaveSection />
     </div>
+  );
+}
+
+function MySalarySection() {
+  const [selectedMonth, setSelectedMonth] = useState("");
+  const { data: salaryData, isLoading } = trpc.trainerSalaries.getMySalary.useQuery(
+    selectedMonth ? { month: selectedMonth } : {},
+  );
+  const months = Array.from({ length: 12 }, (_, i) => {
+    const d = new Date(); d.setMonth(d.getMonth() - i);
+    return d.toISOString().slice(0, 7);
+  });
+  const records = (salaryData ?? []) as Array<{ id: number; month: string; salaryEgp: string; notes: string | null }>;
+  return (
+    <Card><CardContent className="p-4 space-y-4">
+      <div className="flex items-center justify-between">
+        <p className="text-sm font-semibold">My Salary</p>
+        <select className="text-xs border rounded-md px-2 py-1 bg-background" value={selectedMonth} onChange={(e) => setSelectedMonth(e.target.value)}>
+          <option value="">All months</option>
+          {months.map((m) => <option key={m} value={m}>{m}</option>)}
+        </select>
+      </div>
+      {isLoading && <p className="text-xs text-muted-foreground text-center py-2">Loading\u2026</p>}
+      {!isLoading && records.length === 0 && <p className="text-xs text-muted-foreground text-center py-2">No salary records found.</p>}
+      {records.length > 0 && (
+        <div className="space-y-2">
+          {records.map((r) => (
+            <div key={r.id} className="flex items-center justify-between text-sm rounded-lg border px-3 py-2">
+              <div>
+                <p className="font-medium">{r.month}</p>
+                {r.notes && <p className="text-xs text-muted-foreground">{r.notes}</p>}
+              </div>
+              <span className="font-semibold" style={{ color: BRAND }}>{Number(r.salaryEgp).toLocaleString()} EGP</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </CardContent></Card>
   );
 }
 

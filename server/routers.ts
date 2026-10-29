@@ -260,7 +260,7 @@ const authRouter = router({
   }),
 
   // Owner/admin sets another user's role. Can't demote yourself out of full access by accident.
-  setUserRole: staffProcedure
+  setUserRole: roleProcedure("hr")
     .input(z.object({ openId: z.string(), role: z.enum(["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "viewer", "user"]) }))
     .mutation(async ({ ctx, input }) => {
       if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN" });
@@ -309,7 +309,7 @@ const authRouter = router({
       return { ok: true } as const;
     }),
 
-  removeUser: staffProcedure
+  removeUser: adminProcedure
     .input(z.object({ openId: z.string() }))
     .mutation(async ({ ctx, input }) => {
       if (ctx.user?.role !== "owner" && ctx.user?.role !== "admin") throw new TRPCError({ code: "FORBIDDEN" });
@@ -1705,7 +1705,7 @@ const requestsRouter = router({
     }),
 
   // Admin: count unread requests (for red dot badge)
-  countUnread: protectedProcedure.query(({ ctx }) => countUnreadAgentRequests(ctx.user?.openId ?? undefined)),
+  countUnread: staffProcedure.query(({ ctx }) => countUnreadAgentRequests(ctx.user?.openId ?? undefined)),
 
   /** Open (pending/in_progress) requests — what the Dashboard tile should show. */
   countOpen: staffProcedure.query(async () => {
@@ -2339,7 +2339,7 @@ const workforceRouter = router({
   nextTraineeCode: staffProcedure
     .query(() => getNextAvailableTraineeCode()),
 
-  create: staffProcedure
+  create: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       traineeCode: z.string().min(1),
       candidateId: z.number(),
@@ -2503,7 +2503,7 @@ const workforceRouter = router({
         }
       }
     }),
-  update: staffProcedure
+  update: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       traineeCode: z.string(),
       fullName: z.string().optional(),
@@ -2947,7 +2947,7 @@ const workforceRouter = router({
    * - If the agent's email matches an existing Hub user, auto-assigns their Hub role
    * - Otherwise they should sign in to Hub and the role will be auto-assigned on first login
    */
-  promoteToHub: staffProcedure
+  promoteToHub: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       traineeCode: z.string(),
       hubRole: z.enum(["team_lead", "manager", "hr", "ops_manager", "finance", "admin"]),
@@ -3055,7 +3055,7 @@ const paymentMethodsRouter = router({
       return deletePaymentMethod(input.id);
     }),
 
-  addComment: staffProcedure
+  addComment: roleProcedure("hr", "finance", "manager")
     .input(z.object({ id: z.number(), comment: z.string() }))
     .mutation(({ input }) => addPaymentMethodComment(input.id, input.comment)),
   adminUpsert: roleProcedure("hr", "finance", "manager")
@@ -3114,10 +3114,9 @@ const documentsRouter = router({
     return { locked: row?.value === "true", message: msgRow?.value ?? "" };
   }),
 
-  setPortalLock: staffProcedure
+  setPortalLock: adminProcedure
     .input(z.object({ locked: z.boolean(), message: z.string().max(200).optional() }))
     .mutation(async ({ ctx, input }) => {
-      if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only admins can lock the portal." });
       const { getDb } = await import("./db");
       const { appSettings } = await import("../drizzle/schema");
       const db = await getDb();
@@ -3529,7 +3528,7 @@ const separationRouter = router({
     }),
 
   // Admin: approve a resignation request submitted by agent
-  approveResignation: staffProcedure
+  approveResignation: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       agentCode: z.string(),
       requestId: z.number(),
@@ -3637,7 +3636,7 @@ const separationRouter = router({
     .input(z.object({ agentCode: z.string() }))
     .query(({ input }) => getPendingSeparationForAgent(input.agentCode)),
   // Schedule a future resignation (stays active until effectiveDate)
-  scheduleResignation: staffProcedure
+  scheduleResignation: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       agentCode: z.string(),
       effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
@@ -3649,7 +3648,7 @@ const separationRouter = router({
       return { success: true };
     }),
   // Cancel a pending scheduled separation
-  cancelScheduled: staffProcedure
+  cancelScheduled: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ agentCode: z.string() }))
     .mutation(async ({ input }) => {
       await cancelScheduledSeparation(input.agentCode);
@@ -4719,7 +4718,7 @@ const employeesRouter = router({
     }),
 
   /** Create a management employee record (Settings → Management). */
-  addManagement: staffProcedure
+  addManagement: roleProcedure("hr", "manager")
     .input(z.object({
       fullName: z.string().min(1).max(255),
       alias: z.string().max(100).optional(),
@@ -4730,7 +4729,6 @@ const employeesRouter = router({
       joinDate: z.string().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
-      if (ctx.user?.role !== "owner" && ctx.user?.role !== "admin") throw new TRPCError({ code: "FORBIDDEN" });
       const { getDb } = await import("./db");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
@@ -4754,10 +4752,9 @@ const employeesRouter = router({
     }),
 
   /** Link a Hub login to an employee record, so they can edit their own profile. */
-  linkLogin: staffProcedure
+  linkLogin: roleProcedure("hr", "manager")
     .input(z.object({ traineeCode: z.string(), openId: z.string() }))
     .mutation(async ({ ctx, input }) => {
-      if (ctx.user?.role !== "owner" && ctx.user?.role !== "admin") throw new TRPCError({ code: "FORBIDDEN" });
       const { getDb } = await import("./db");
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
@@ -4819,7 +4816,7 @@ const employeesRouter = router({
 });
 
 const violationsRouter = router({
-  bulkInsert: staffProcedure
+  bulkInsert: roleProcedure("hr", "manager", "ops_manager")
     .input(z.array(z.object({
       agentCode: z.string(),
       crdts: z.string().optional(),
@@ -4855,7 +4852,7 @@ const violationsRouter = router({
 
 // ─── Performance v2 Router ────────────────────────────────────────────────────
 const performanceV2Router = router({
-  bulkUpsert: staffProcedure
+  bulkUpsert: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       month: z.string(),
       rows: z.array(z.object({
@@ -4889,7 +4886,7 @@ const performanceV2Router = router({
 // ─── Cycle Tracker Router ────────────────────────────────────────────────────
 const cycleTrackerRouter = router({
   // Admin: upload stats Excel rows
-  uploadStats: staffProcedure
+  uploadStats: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       rows: z.array(z.object({
         crdts: z.string(),
@@ -4959,7 +4956,7 @@ const cycleTrackerRouter = router({
     }),
 
   // Admin: upload deductions Excel rows
-  uploadDeductions: staffProcedure
+  uploadDeductions: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       rows: z.array(z.object({
         crdts: z.string(),
@@ -4980,7 +4977,7 @@ const cycleTrackerRouter = router({
     }),
 
   // Admin: upload OT Excel rows
-  uploadOT: staffProcedure
+  uploadOT: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       rows: z.array(z.object({
         crdts: z.string(),
@@ -5216,7 +5213,7 @@ const cycleTrackerRouter = router({
     }),
 
   // Admin: delete all stats rows for a specific date (undo a bad upload)
-  deleteStatsForDate: staffProcedure
+  deleteStatsForDate: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }))
     .mutation(async ({ input }) => {
       const { getDb } = await import("./db");
@@ -5239,7 +5236,7 @@ const cycleTrackerRouter = router({
       return { deleted: total };
     }),
   // Admin: delete all stats for a specific cycle month (e.g. "2026-05")
-  deleteStatsForCycle: staffProcedure
+  deleteStatsForCycle: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ cycleKey: z.string().regex(/^\d{4}-\d{2}$/) }))
     .mutation(async ({ input }) => {
       const { getDb } = await import("./db");
@@ -5526,7 +5523,7 @@ const cycleTrackerRouter = router({
 // ─── Coaching Router ────────────────────────────────────────────────────────
 const coachingRouter = router({
   // Upload coaching sessions from sheet
-  upload: staffProcedure
+  upload: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       cycleKey: z.string().regex(/^\d{4}-\d{2}$/),
       sessions: z.array(z.object({
@@ -5889,7 +5886,7 @@ const coachingCasesRouter = router({
       return { ok: true };
     }),
 
-  delete: staffProcedure
+  delete: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input }) => {
       const { getDb } = await import("./db");
@@ -6459,6 +6456,31 @@ const trainerSalariesRouter = router({
         .where(and(eq(trainerSalaries.crdts, crdts), eq(trainerSalaries.month, input.month)))
         .limit(1);
       return rows[0] ?? null;
+    }),
+  /** Staff: view own salary history */
+  getMySalary: staffProcedure
+    .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/).optional() }))
+    .query(async ({ ctx, input }) => {
+      const openId = ctx.user?.openId;
+      if (!openId) return [];
+      const { getDb } = await import("./db");
+      const { trainerSalaries, workforceAgents } = await import("../drizzle/schema");
+      const { eq, and, desc } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) return [];
+      // Find workforce record by openId to get crdts
+      const [agent] = await db.select({ crdts: workforceAgents.crdts, fullName: workforceAgents.fullName })
+        .from(workforceAgents).where(eq(workforceAgents.openId, openId));
+      if (!agent?.crdts) return [];
+      const where = input.month
+        ? and(eq(trainerSalaries.crdts, agent.crdts), eq(trainerSalaries.month, input.month))
+        : eq(trainerSalaries.crdts, agent.crdts);
+      return db.select({
+        id: trainerSalaries.id,
+        month: trainerSalaries.month,
+        salaryEgp: trainerSalaries.salaryEgp,
+        notes: trainerSalaries.notes,
+      }).from(trainerSalaries).where(where).orderBy(desc(trainerSalaries.month));
     }),
   getForMonth: roleProcedure("finance", "hr", "manager")
     .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
@@ -7280,7 +7302,7 @@ const hrRouter = router({
   }),
 
   /** Decide on staff leave — only admin/owner can approve */
-  decideMyLeave: adminProcedure
+  decideMyLeave: roleProcedure("hr", "manager")
     .input(z.object({ id: z.number(), decision: z.enum(["approved", "rejected"]), leaveType: z.enum(["casual", "annual", "unpaid"]).optional() }))
     .mutation(async ({ ctx, input }) => {
       const { decideLeaveRequest } = await import("./db");
@@ -8089,7 +8111,7 @@ const presenceRouter = router({
 // ─── Warnings Router ─────────────────────────────────────────────────────────
 const warningsRouter = router({
   /** List all warnings for an agent */
-  list: staffProcedure
+  list: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({ traineeCode: z.string() }))
     .query(async ({ input }) => {
       const { getDb } = await import("./db");
@@ -8101,7 +8123,7 @@ const warningsRouter = router({
     }),
 
   /** Issue a warning — HR/manager only */
-  issue: staffProcedure
+  issue: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({
       traineeCode: z.string(),
       warningType: z.enum(["verbal", "written", "final"]),
@@ -8109,8 +8131,6 @@ const warningsRouter = router({
       note: z.string().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
-      const allowed = ["hr", "admin", "owner", "ops_manager", "manager"];
-      if (!allowed.includes(ctx.user?.role ?? "")) throw new TRPCError({ code: "FORBIDDEN", message: "Only HR and managers can issue warnings." });
       const { getDb } = await import("./db");
       const { agentWarnings } = await import("../drizzle/schema");
       const db = await getDb();
@@ -8597,7 +8617,7 @@ const exitRouter = router({
       return { ok: true };
     }),
   /** Transfer an agent to a different campaign (and thus potentially a different client) */
-  transferCampaign: staffProcedure
+  transferCampaign: roleProcedure("hr")
     .input(z.object({
       traineeCode: z.string().min(1),
       campaignId: z.number().int().positive(),
@@ -8605,9 +8625,6 @@ const exitRouter = router({
       jobTitle: z.string().min(1).optional(),
     }))
     .mutation(async ({ ctx, input }) => {
-      if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner" && ctx.user?.role !== "hr") {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Only admins and HR can transfer agents between campaigns." });
-      }
       const { updateWorkforceAgent, getDb } = await import("./db");
       // The target campaign must exist — otherwise the agent is orphaned and loses AUX/time-tracking access.
       const target = await getCampaignById(input.campaignId);
@@ -8648,19 +8665,13 @@ const exitRouter = router({
 });
 
 const sessionRouter = router({
-  list: staffProcedure.query(async ({ ctx }) => {
-    if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") {
-      throw new TRPCError({ code: "FORBIDDEN" });
-    }
+  list: adminProcedure.query(async ({ ctx }) => {
     const { listSessionLogs } = await import("./sessionLog");
     return listSessionLogs();
   }),
-  revoke: staffProcedure
+  revoke: adminProcedure
     .input(z.object({ id: z.number() }))
     .mutation(async ({ ctx, input }) => {
-      if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") {
-        throw new TRPCError({ code: "FORBIDDEN" });
-      }
       const { revokeSessionLog, getSessionLogById } = await import("./sessionLog");
       const row = await getSessionLogById(input.id);
       await revokeSessionLog(input.id, ctx.user.name || ctx.user.openId);
