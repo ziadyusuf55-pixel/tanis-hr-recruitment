@@ -515,6 +515,7 @@ const candidatesRouter = router({
           location: z.string().optional(),
           source: z.enum(["linkedin", "email", "referral", "walk_in", "other"]).optional(),
           wave: z.number().int().min(1).optional(),
+          targetClientId: z.number().int().positive().optional(),
         })
       )
       .mutation(async ({ input, ctx }) => {
@@ -549,6 +550,7 @@ const candidatesRouter = router({
           voiceNoteRating: z.number().int().min(1).max(5).nullable().optional(),
           screeningNotes: z.string().nullable().optional(),
           wave: z.number().int().min(1).nullable().optional(),
+          targetClientId: z.number().int().positive().nullable().optional(),
         })
       )
       .mutation(({ input }) => {
@@ -714,6 +716,7 @@ const candidatesRouter = router({
             location: z.string().optional(),
             source: z.enum(["linkedin", "email", "referral", "walk_in", "other"]).optional(),
             wave: z.number().int().min(1).optional(),
+            targetClientId: z.number().int().positive().optional(),
           })
         ).max(500)
       )

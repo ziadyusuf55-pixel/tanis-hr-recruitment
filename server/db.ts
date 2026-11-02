@@ -207,13 +207,81 @@ export async function applyPendingHubPromotion(openId: string, email: string | n
 export async function listCandidates() {
   const db = await getDb();
   if (!db) return [];
-  return db.select().from(candidates).orderBy(desc(candidates.createdAt));
+  const { clients } = await import("../drizzle/schema");
+  const rows = await db
+    .select({
+      id: candidates.id,
+      name: candidates.name,
+      email: candidates.email,
+      phone: candidates.phone,
+      positionApplied: candidates.positionApplied,
+      status: candidates.status,
+      age: candidates.age,
+      location: candidates.location,
+      source: candidates.source,
+      voiceNoteRating: candidates.voiceNoteRating,
+      screeningNotes: candidates.screeningNotes,
+      cvUrl: candidates.cvUrl,
+      cvFileName: candidates.cvFileName,
+      wave: candidates.wave,
+      blacklistReason: candidates.blacklistReason,
+      appliedAt: candidates.appliedAt,
+      acceptedAt: candidates.acceptedAt,
+      notes: candidates.notes,
+      resumeLink: candidates.resumeLink,
+      meetLink: candidates.meetLink,
+      teamsLink: candidates.teamsLink,
+      targetClientId: candidates.targetClientId,
+      createdAt: candidates.createdAt,
+      updatedAt: candidates.updatedAt,
+      clientName: clients.name,
+      clientColor: clients.colorHex,
+      clientShortCode: clients.shortCode,
+    })
+    .from(candidates)
+    .leftJoin(clients, eq(candidates.targetClientId, clients.id))
+    .orderBy(desc(candidates.createdAt));
+  return rows;
 }
 
 export async function getCandidateById(id: number) {
   const db = await getDb();
   if (!db) return undefined;
-  const result = await db.select().from(candidates).where(eq(candidates.id, id)).limit(1);
+  const { clients } = await import("../drizzle/schema");
+  const result = await db
+    .select({
+      id: candidates.id,
+      name: candidates.name,
+      email: candidates.email,
+      phone: candidates.phone,
+      positionApplied: candidates.positionApplied,
+      status: candidates.status,
+      age: candidates.age,
+      location: candidates.location,
+      source: candidates.source,
+      voiceNoteRating: candidates.voiceNoteRating,
+      screeningNotes: candidates.screeningNotes,
+      cvUrl: candidates.cvUrl,
+      cvFileName: candidates.cvFileName,
+      wave: candidates.wave,
+      blacklistReason: candidates.blacklistReason,
+      appliedAt: candidates.appliedAt,
+      acceptedAt: candidates.acceptedAt,
+      notes: candidates.notes,
+      resumeLink: candidates.resumeLink,
+      meetLink: candidates.meetLink,
+      teamsLink: candidates.teamsLink,
+      targetClientId: candidates.targetClientId,
+      createdAt: candidates.createdAt,
+      updatedAt: candidates.updatedAt,
+      clientName: clients.name,
+      clientColor: clients.colorHex,
+      clientShortCode: clients.shortCode,
+    })
+    .from(candidates)
+    .leftJoin(clients, eq(candidates.targetClientId, clients.id))
+    .where(eq(candidates.id, id))
+    .limit(1);
   return result[0] ?? undefined;
 }
 
@@ -229,6 +297,7 @@ export async function createCandidate(data: {
   location?: string;
   source?: "linkedin" | "email" | "referral" | "walk_in" | "other";
   wave?: number;
+  targetClientId?: number;
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
@@ -246,6 +315,7 @@ export async function createCandidate(data: {
     location: data.location ?? null,
     source: data.source ?? null,
     wave: data.wave ?? null,
+    targetClientId: data.targetClientId ?? null,
   });
   return result;
 }
@@ -267,6 +337,7 @@ export async function updateCandidate(
     voiceNoteRating?: number | null;
     screeningNotes?: string | null;
     wave?: number | null;
+    targetClientId?: number | null;
     cvUrl?: string | null;
     cvFileName?: string | null;
     callAttempts?: number;
@@ -453,6 +524,7 @@ export async function bulkInsertCandidates(
     location?: string;
     source?: "linkedin" | "email" | "referral" | "walk_in" | "other";
     wave?: number;
+    targetClientId?: number;
   }>
 ): Promise<{ inserted: number; skipped: number; skippedNames: string[] }> {
   const db = await getDb();
@@ -493,6 +565,7 @@ export async function bulkInsertCandidates(
         location: r.location ?? null,
         source: r.source ?? null,
         wave: r.wave ?? null,
+        targetClientId: r.targetClientId ?? null,
         status: "applied" as PipelineStage,
         appliedAt: now,
       }))

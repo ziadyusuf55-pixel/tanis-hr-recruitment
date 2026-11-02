@@ -79,6 +79,7 @@ type CandidateForm = {
   location: string;
   source: string;
   wave: string;
+  targetClientId: string;
 };
 
 const EMPTY_FORM: CandidateForm = {
@@ -92,6 +93,7 @@ const EMPTY_FORM: CandidateForm = {
   location: "",
   source: "",
   wave: "",
+  targetClientId: "",
 };
 
 export default function Candidates() {
@@ -100,6 +102,7 @@ export default function Candidates() {
   const utils = trpc.useUtils();
   const [showReferrals, setShowReferrals] = useState(false);
   const { data: allReferrals = [], isLoading: referralsLoading } = trpc.referrals.listAll.useQuery();
+  const { data: clientsList = [] } = trpc.clients.list.useQuery();
   const { data: calStatus } = trpc.integrations.getStatus.useQuery();
   const googleCalConnected = (calStatus as Record<string,unknown> | undefined)?.google === true;
   const msCalConnected = (calStatus as Record<string,unknown> | undefined)?.microsoft === true;
@@ -458,6 +461,7 @@ export default function Candidates() {
       location: form.location.trim() || undefined,
       source: (form.source as "linkedin" | "email" | "referral" | "walk_in" | "other") || undefined,
       wave: waveNum,
+      targetClientId: form.targetClientId ? parseInt(form.targetClientId) : undefined,
     });
   };
 
@@ -514,6 +518,11 @@ export default function Candidates() {
         const age = rawAge && !isNaN(parseInt(rawAge)) ? rawAge : "";
         const rawWave = get("wave") || "";
         const wave = rawWave && !isNaN(parseInt(rawWave)) && parseInt(rawWave) >= 1 ? rawWave : "";
+        const rawClient = get("client") || get("targetclient") || get("clientname") || "";
+        const matchedClient = rawClient ? (clientsList as Array<{ id: number; name: string; shortCode: string }>).find(
+          cl => cl.name.toLowerCase() === rawClient.toLowerCase() || cl.shortCode.toLowerCase() === rawClient.toLowerCase()
+        ) : undefined;
+        const targetClientId = matchedClient ? String(matchedClient.id) : "";
         if (!name) { skipped++; continue; }
         // Duplicate detection
         const phoneSuffix = phone.replace(/[^\d]/g, "").slice(-9);
@@ -528,6 +537,7 @@ export default function Candidates() {
           location,
           source,
           wave,
+          targetClientId,
           isDuplicate,
           isRejected,
           existingName: existing?.name,
@@ -562,6 +572,7 @@ export default function Candidates() {
         location: r.location || undefined,
         source: (r.source as "linkedin" | "email" | "referral" | "walk_in" | "other") || undefined,
         wave: r.wave ? parseInt(r.wave) : undefined,
+        targetClientId: r.targetClientId ? parseInt(r.targetClientId) : undefined,
       }))
     );
   };
@@ -1012,6 +1023,18 @@ export default function Candidates() {
               <Input type="number" min={1} placeholder="e.g. 1" value={form.wave} onChange={(e) => setForm({ ...form, wave: e.target.value })} />
             </div>
             <div className="space-y-1.5 col-span-2">
+              <Label>Target Client <span className="text-muted-foreground text-xs">(optional)</span></Label>
+              <Select value={form.targetClientId || "none"} onValueChange={(v) => setForm({ ...form, targetClientId: v === "none" ? "" : v })}>
+                <SelectTrigger><SelectValue placeholder="Which client is this candidate for?" /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="none">— Not specified —</SelectItem>
+                  {(clientsList as Array<{ id: number; name: string }>).map((cl) => (
+                    <SelectItem key={cl.id} value={String(cl.id)}>{cl.name}</SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+            <div className="space-y-1.5 col-span-2">
               <Label>Notes <span className="text-muted-foreground text-xs">(optional)</span></Label>
               <Textarea placeholder="Any additional notes..." value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} rows={2} />
             </div>
@@ -1163,7 +1186,7 @@ export default function Candidates() {
             <div className="bg-muted/40 rounded-lg p-4 text-xs text-muted-foreground space-y-1">
               <p className="font-medium text-foreground text-sm mb-2">CSV Format</p>
               <p>Required columns: <code className="bg-muted px-1 rounded">name</code>, <code className="bg-muted px-1 rounded">phone</code></p>
-              <p>Optional: <code className="bg-muted px-1 rounded">email</code>, <code className="bg-muted px-1 rounded">notes</code>, <code className="bg-muted px-1 rounded">position</code></p>
+              <p>Optional: <code className="bg-muted px-1 rounded">email</code>, <code className="bg-muted px-1 rounded">notes</code>, <code className="bg-muted px-1 rounded">position</code>, <code className="bg-muted px-1 rounded">client</code></p>
               <p className="text-muted-foreground/70">Phone numbers with country codes (020, +20, 0020) and parentheses are handled automatically. Position defaults to "Call Center Agent".</p>
             </div>
 
@@ -1310,6 +1333,10 @@ type CandidateRow = {
   createdAt: Date;
   wave?: number | null;
   callAttempts?: number | null;
+  targetClientId?: number | null;
+  clientName?: string | null;
+  clientColor?: string | null;
+  clientShortCode?: string | null;
 };
 
 function PipelineBoard({
@@ -1488,6 +1515,12 @@ function CandidateCard({
               <span className="text-[9px] font-bold px-1 py-0 rounded bg-orange-100 text-orange-700 shrink-0">
                 Attempt {candidate.callAttempts}
               </span>
+            )}
+            {candidate.clientShortCode && (
+              <span
+                className="text-[9px] font-bold px-1 py-0 rounded shrink-0"
+                style={{ backgroundColor: (candidate.clientColor || "#6366f1") + "20", color: candidate.clientColor || "#6366f1" }}
+              >{candidate.clientShortCode}</span>
             )}
 
           </div>
@@ -1669,6 +1702,12 @@ function CandidateList({
                       )}
                       {batchAssignments[c.id] && (
                         <span className="text-[9px] font-bold px-1 py-0 rounded bg-emerald-100 text-emerald-700">{batchAssignments[c.id]}</span>
+                      )}
+                      {c.clientShortCode && (
+                        <span
+                          className="text-[9px] font-bold px-1 py-0 rounded"
+                          style={{ backgroundColor: (c.clientColor || "#6366f1") + "20", color: c.clientColor || "#6366f1" }}
+                        >{c.clientShortCode}</span>
                       )}
                     </div>
                     <p className="text-[10px] text-muted-foreground">{c.email || "—"}</p>
