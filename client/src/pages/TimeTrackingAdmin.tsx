@@ -516,9 +516,9 @@ export default function TimeTrackingAdmin() {
               const esc = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
               const fmt = (ms: number | null) => ms == null ? "" : fmtEtFull(ms);
               const header = ["Employee", "Quantum Client", "Role", "Date", "AUX Type", "Start (ET)", "End (ET)", "Duration (min)", "Note"];
-              const lines = [header.join(","), ...rows.map(r => [
-                esc(r.fullName ?? r.traineeCode), esc(r.clientName ?? ""), esc(r.jobTitle ?? ""),
-                fmtEtDate(r.startTime), esc(r.auxType.replace(/_/g, " ")), fmt(r.startTime), fmt(r.endTime),
+              const lines = [header.join(","), ...rows.filter(r => { const d = r.durationMs ?? (r.endTime ? r.endTime - r.startTime : null); return d == null || d >= 30000; }).map(r => [
+                esc(r.fullName ?? r.traineeCode), esc((r.clientName ?? "").trim()), esc(r.jobTitle ?? ""),
+                esc(fmtEtDate(r.startTime)), esc(r.auxType.replace(/_/g, " ")), esc(fmt(r.startTime)), esc(fmt(r.endTime)),
                 r.durationMs != null ? Math.round(r.durationMs / 60000) : "", esc(r.note ?? ""),
               ].join(","))];
               const blob = new Blob(["﻿" + lines.join("\n")], { type: "text/csv;charset=utf-8" });
@@ -565,7 +565,7 @@ export default function TimeTrackingAdmin() {
               const esc = (v: unknown) => { const t = String(v ?? ""); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
               const header = ["Employee", "Quantum Client", "Role", "Date", "Shift (H:MM)", "Working (H:MM)", "Shift (decimal hrs)", "Working (decimal hrs)", "Break (min)", "Lunch (min)", "Other AUX (min)", "Productivity %"];
               const lines = [header.join(","), ...rows.map(r => [
-                esc(r.name), esc(r.clientName ?? ""), esc(r.role ?? ""), auxDate,
+                esc(r.name), esc((r.clientName ?? "").trim()), esc(r.role ?? ""), auxDate,
                 hhmm(r.shiftHrs), hhmm(r.workedHrs), r.shiftHrs.toFixed(2), r.workedHrs.toFixed(2),
                 auxMin(r, "break"), auxMin(r, "lunch"), otherAuxMin(r), pct(r) ?? "",
               ].join(","))];
@@ -708,7 +708,7 @@ export default function TimeTrackingAdmin() {
             const typeTotals: Record<string, number> = {};
             for (const log of filtered) {
               const dur = log.durationMs ?? (log.endTime ? log.endTime - log.startTime : null);
-              if (dur != null) typeTotals[log.auxType] = (typeTotals[log.auxType] ?? 0) + dur;
+              if (dur != null && dur >= 30000) typeTotals[log.auxType] = (typeTotals[log.auxType] ?? 0) + dur;
             }
             const activeCount = filtered.filter(l => l.endTime == null).length;
 
@@ -757,7 +757,7 @@ export default function TimeTrackingAdmin() {
                             No AUX logs{auxDate ? ` for ${auxDate}` : ""}{auxAgentFilter ? ` matching "${auxAgentFilter}"` : ""}.
                           </TableCell>
                         </TableRow>
-                      ) : filtered.map(log => {
+                      ) : filtered.filter(log => { const d = log.durationMs ?? (log.endTime ? log.endTime - log.startTime : null); return d == null || d >= 30000; }).map(log => {
                         const start = new Date(log.startTime);
                         const end = log.endTime ? new Date(log.endTime) : null;
                         const durMs = log.durationMs ?? (end ? log.endTime! - log.startTime : null);
@@ -837,7 +837,7 @@ export default function TimeTrackingAdmin() {
                 const header = ["Employee", "Quantum Client", "Role", "Start Date", "Scheduled (H:MM)", "Shift (H:MM)", "Worked (H:MM)", "PTO (H:MM)", "Unpaid leave (H:MM)", "Unplanned (H:MM)", "Sched. Hrs (decimal)", "Shift Hrs (decimal)", "Worked Hrs (decimal)", "PTO Hrs (decimal)", "Unpaid leave Hrs (decimal)", "Unplanned Hrs (decimal)", "Late / Early", "Status"];
                 const sorted = [...rows].sort((a, b) => (a.role ?? "zzz").localeCompare(b.role ?? "zzz") || a.name.localeCompare(b.name));
                 const csvRows = [header.join(","), ...sorted.map(r => [
-                  esc(r.name), esc(r.clientName ?? ""), esc(r.role ?? ""), esc(fmtUS(r.startDate)),
+                  esc(r.name), esc((r.clientName ?? "").trim()), esc(r.role ?? ""), esc(fmtUS(r.startDate)),
                   hhmm(r.scheduledHrs), hhmm(r.shiftHrs), hhmm(r.workedHrs), hhmm(r.ptoHrs), hhmm(r.unpaidLeaveHrs ?? 0), hhmm(r.unplannedHrs),
                   r.scheduledHrs, r.shiftHrs, r.workedHrs, r.ptoHrs, r.unpaidLeaveHrs ?? 0, r.unplannedHrs, r.lateEarly, esc(r.status),
                 ].join(","))];

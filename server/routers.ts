@@ -9177,6 +9177,8 @@ const contractsRouter = router({
 
 /** Safety net: an AUX row left open this long is auto-closed (an agent forgot to end a break). */
 const AUX_MAX_OPEN_MS = 12 * 60 * 60 * 1000;
+/** AUX entries shorter than this are treated as accidental clicks and excluded from aggregations. */
+const AUX_MIN_DURATION_MS = 30 * 1000;
 /** Shifts are NEVER auto-closed — an agent who leaves the portal open stays clocked in until they
  *  (or an admin) clock out. Supervisors see long-open shifts in Time Tracking → Open shifts. */
 
@@ -10043,6 +10045,7 @@ const timeTrackingRouter = router({
         for (const log of myAux) {
           // An abandoned open AUX never counts more than one scheduled day (same cap as an open shift).
           const durMs = log.durationMs ?? (log.endTime != null ? Math.max(0, log.endTime - log.startTime) : Math.min(Math.max(0, now - log.startTime), openCapMs));
+          if (durMs < AUX_MIN_DURATION_MS) continue; // skip accidental clicks
           auxByType[log.auxType] = (auxByType[log.auxType] ?? 0) + durMs;
         }
         const totalAuxMs = Object.values(auxByType).reduce((a, b) => a + b, 0);
