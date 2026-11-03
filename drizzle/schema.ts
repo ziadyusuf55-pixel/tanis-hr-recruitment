@@ -1647,6 +1647,8 @@ export const agentAuxLogs = mysqlTable("agent_aux_logs", {
   endTime: bigint("endTime", { mode: "number" }),
   durationMs: bigint("durationMs", { mode: "number" }),
   note: text("note"),
+  /** UTC epoch ms when this entry was auto-closed by the system (null = manual or still open). */
+  autoClosedAt: bigint("autoClosedAt", { mode: "number" }),
   createdAt: bigint("createdAt", { mode: "number" }).notNull(),
 }, (t) => ({
   traineeStart: index("idx_aux_trainee_start").on(t.traineeCode, t.startTime),
@@ -1700,6 +1702,8 @@ export const agentShifts = mysqlTable(
     date: varchar("date", { length: 10 }).notNull(),
     /** Milliseconds of shift duration; populated on clockOut */
     durationMs: bigint("durationMs", { mode: "number" }),
+    /** UTC epoch ms when this shift was auto-closed by the system (null = manual or still open). */
+    autoClosedAt: bigint("autoClosedAt", { mode: "number" }),
     createdAt: bigint("createdAt", { mode: "number" }).notNull(),
   },
   (t) => ({

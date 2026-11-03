@@ -9,7 +9,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "sonner";
 import { AuxByDayCard, type AuxAgentOption } from "@/components/AuxByDayCard";
-import { Clock, CalendarOff, AlertTriangle, CheckCircle2, Activity, BarChart2, Download, Trash2, LogOut, Users, Coffee, UtensilsCrossed, Timer } from "lucide-react";
+import { Clock, CalendarOff, AlertTriangle, CheckCircle2, Activity, BarChart2, Download, Trash2, LogOut, Users, Coffee, UtensilsCrossed, Timer, Eye } from "lucide-react";
 
 type PtoReq = {
   id: number;
@@ -133,6 +133,10 @@ export default function TimeTrackingAdmin() {
   const [hoursMonth, setHoursMonth] = useState(currentMonth);
   const [hoursGroupByRole, setHoursGroupByRole] = useState(true);
 
+  // ── Export time data ──
+  const [exportFrom, setExportFrom] = useState(() => etMonthKey() + "-01");
+  const [exportTo, setExportTo] = useState(() => etDateKey());
+
   // Compute from/to for the selected month
   const hoursFrom = hoursMonth + "-01";
   const hoursTo = (() => {
@@ -173,6 +177,9 @@ export default function TimeTrackingAdmin() {
   );
 
   const { data: openShifts = [] } = trpc.timeTracking.openShifts.useQuery(undefined, { refetchInterval: 60000, enabled: tab === "open" });
+  const { data: reviewData } = trpc.timeTracking.needsReview.useQuery({ from: hoursFrom, to: hoursTo }, { enabled: tab === "review" });
+  const reviewAux = (reviewData?.auxEntries ?? []) as Array<{ id: number; traineeCode: string; auxType: string; startTime: number; endTime: number | null; durationMs: number | null; note: string | null; autoClosedAt: number | null; fullName: string | null; clientName: string | null }>;
+  const reviewShifts = (reviewData?.shiftEntries ?? []) as Array<{ id: number; traineeCode: string; clockIn: number; clockOut: number | null; durationMs: number | null; date: string; autoClosedAt: number | null; fullName: string | null; clientName: string | null }>;
   const deleteAux = trpc.timeTracking.deleteAux.useMutation({
     onSuccess: () => { utils.timeTracking.auxLogs.invalidate(); utils.timeTracking.workedSummary.invalidate(); toast.success("AUX entry deleted"); },
     onError: (e) => toast.error(e.message),
@@ -196,6 +203,37 @@ export default function TimeTrackingAdmin() {
         <p className="text-sm text-muted-foreground">Review PTO requests, attendance exceptions, and AUX logs</p>
       </div>
 
+      {/* ── EXPORT TIME DATA ──────────────────────────────────────────── */}
+      <Card>
+        <CardContent className="pt-4 flex flex-wrap items-end gap-3">
+          <Download className="w-4 h-4 text-muted-foreground self-center" />
+          <span className="text-sm font-medium self-center">Export time data</span>
+          <div>
+            <label className="text-xs text-muted-foreground block mb-1">From</label>
+            <input type="date" className="h-9 rounded-md border px-2 text-sm bg-background" value={exportFrom} onChange={e => setExportFrom(e.target.value)} />
+          </div>
+          <div>
+            <label className="text-xs text-muted-foreground block mb-1">To</label>
+            <input type="date" className="h-9 rounded-md border px-2 text-sm bg-background" value={exportTo} onChange={e => setExportTo(e.target.value)} />
+          </div>
+          <Button size="sm" className="gap-1.5" disabled={!exportFrom || !exportTo || exportFrom > exportTo}
+            onClick={async () => {
+              try {
+                const res = await utils.client.timeTracking.timeExport.query({ from: exportFrom, to: exportTo });
+                if (!res.csv) { toast.error("No data for this range"); return; }
+                const blob = new Blob(["\uFEFF" + res.csv], { type: "text/csv;charset=utf-8" });
+                const url = URL.createObjectURL(blob);
+                const a = document.createElement("a");
+                a.href = url; a.download = res.filename; a.click();
+                URL.revokeObjectURL(url);
+                toast.success("Exported " + res.filename);
+              } catch (e: any) { toast.error(e.message ?? "Export failed"); }
+            }}>
+            <Download className="w-3.5 h-3.5" /> Download CSV
+          </Button>
+        </CardContent>
+      </Card>
+
       <Tabs value={tab} onValueChange={setTab}>
         <TabsList>
           <TabsTrigger value="pto" className="gap-1.5">
@@ -212,6 +250,10 @@ export default function TimeTrackingAdmin() {
           </TabsTrigger>
           <TabsTrigger value="open" className="gap-1.5">
             <Users className="w-3.5 h-3.5" /> On Shift Now
+          </TabsTrigger>
+          <TabsTrigger value="review" className="gap-1.5">
+            <Eye className="w-3.5 h-3.5" /> Needs Review
+            {(reviewAux.length + reviewShifts.length > 0) && <Badge variant="destructive" className="ml-1 text-[10px] px-1.5 py-0">{reviewAux.length + reviewShifts.length}</Badge>}
           </TabsTrigger>
         </TabsList>
 
@@ -811,6 +853,97 @@ export default function TimeTrackingAdmin() {
         </TabsContent>
 
         {/* ── MONTHLY HOURS ─────────────────────────────────────────────────── */}
+        {/* ── NEEDS REVIEW ────────────────────────────────────────────────── */}
+        <TabsContent value="review" className="mt-4">
+          <div className="flex items-center gap-3 mb-3">
+            <p className="text-xs text-muted-foreground flex-1">
+              Entries auto-closed by the system (forgotten clock-outs and abandoned AUX). Review and correct times using the AUX Logs or On Shift Now tabs.
+              Showing {hoursMonth}.
+            </p>
+          </div>
+
+          {reviewShifts.length > 0 && (
+            <Card className="mb-4">
+              <CardContent className="pt-4">
+                <h3 className="text-sm font-semibold mb-2 flex items-center gap-1.5"><Clock className="w-4 h-4 text-amber-600" /> Auto-Closed Shifts ({reviewShifts.length})</h3>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Agent</TableHead>
+                      <TableHead>Client</TableHead>
+                      <TableHead>Clock In</TableHead>
+                      <TableHead>Clock Out (auto)</TableHead>
+                      <TableHead className="text-right">Duration</TableHead>
+                      <TableHead>Auto-Closed</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {reviewShifts.map(s => (
+                      <TableRow key={"s" + s.id} className="bg-amber-50/30">
+                        <TableCell>
+                          <div className="font-medium">{s.fullName || s.traineeCode}</div>
+                          <div className="text-xs font-mono text-muted-foreground">{s.traineeCode}</div>
+                        </TableCell>
+                        <TableCell className="text-sm">{s.clientName ?? "—"}</TableCell>
+                        <TableCell className="text-sm font-mono">{fmtEtDateTime(s.clockIn)}</TableCell>
+                        <TableCell className="text-sm font-mono">{s.clockOut ? fmtEtDateTime(s.clockOut) : "—"}</TableCell>
+                        <TableCell className="text-right text-sm font-semibold tabular-nums">{s.durationMs != null ? hhmm(s.durationMs / 3600000) : "—"}</TableCell>
+                        <TableCell className="text-xs text-muted-foreground">{s.autoClosedAt ? fmtEtDateTime(s.autoClosedAt) : "—"}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          )}
+
+          {reviewAux.length > 0 && (
+            <Card className="mb-4">
+              <CardContent className="pt-4">
+                <h3 className="text-sm font-semibold mb-2 flex items-center gap-1.5"><Activity className="w-4 h-4 text-amber-600" /> Auto-Closed AUX ({reviewAux.length})</h3>
+                <Table>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHead>Agent</TableHead>
+                      <TableHead>Client</TableHead>
+                      <TableHead>Type</TableHead>
+                      <TableHead>Start</TableHead>
+                      <TableHead>End (auto)</TableHead>
+                      <TableHead className="text-right">Duration</TableHead>
+                      <TableHead>Note</TableHead>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {reviewAux.map(a => (
+                      <TableRow key={"a" + a.id} className="bg-amber-50/30">
+                        <TableCell>
+                          <div className="font-medium">{a.fullName || a.traineeCode}</div>
+                          <div className="text-xs font-mono text-muted-foreground">{a.traineeCode}</div>
+                        </TableCell>
+                        <TableCell className="text-sm">{a.clientName ?? "—"}</TableCell>
+                        <TableCell><AuxBadge type={a.auxType} /></TableCell>
+                        <TableCell className="text-sm font-mono">{fmtEtDateTime(a.startTime)}</TableCell>
+                        <TableCell className="text-sm font-mono">{a.endTime ? fmtEtDateTime(a.endTime) : "—"}</TableCell>
+                        <TableCell className="text-right text-sm font-semibold tabular-nums">{a.durationMs != null ? hhmm(a.durationMs / 3600000) : "—"}</TableCell>
+                        <TableCell className="text-xs text-muted-foreground max-w-[200px] truncate">{a.note ?? ""}</TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </CardContent>
+            </Card>
+          )}
+
+          {reviewShifts.length === 0 && reviewAux.length === 0 && (
+            <Card>
+              <CardContent className="pt-8 pb-8 text-center text-muted-foreground">
+                <CheckCircle2 className="w-8 h-8 mx-auto mb-2 text-emerald-400" />
+                No auto-closed entries for {hoursMonth}. Everything looks good.
+              </CardContent>
+            </Card>
+          )}
+        </TabsContent>
+
         <TabsContent value="hours" className="mt-4">
           <div className="flex flex-wrap items-center gap-3 mb-4">
             <div className="flex items-center gap-2">
