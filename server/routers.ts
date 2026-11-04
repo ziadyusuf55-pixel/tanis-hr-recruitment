@@ -5175,7 +5175,13 @@ const cycleTrackerRouter = router({
       const monthAdj = await dbConn.select().from(payrollAdjustments)
         .where(eq(payrollAdjustments.month, input.cycleKey));
       const adjustments = monthAdj.filter(a => adjOwnedBy(a, agent[0]?.id ?? null, identity)); // Batch 6 item 13
-      return { ...data, adjustments, cycleKey: input.cycleKey, dateRange };
+      const safeData = {
+        stats: Array.isArray(data?.stats) ? data.stats : [],
+        todayStats: Array.isArray(data?.todayStats) ? data.todayStats : [],
+        deductions: Array.isArray(data?.deductions) ? data.deductions : [],
+        ot: Array.isArray(data?.ot) ? data.ot : [],
+      };
+      return { ...safeData, adjustments, cycleKey: input.cycleKey, dateRange };
     }),
 
   // Admin: get all cycle history for a specific agent by CRDTS
@@ -10299,7 +10305,7 @@ const timeTrackingRouter = router({
           } catch {}
           auxEdits.set(id, { edited: true, originalValue: origVal, editReason: "", editedBy: al.actorName });
         }
-        if (al.targetType === "agent_shift" && (al.action === "admin_clock_out") && !shiftEdits.has(id)) {
+        if (al.targetType === "agent_shift" && ((al.action === "admin_clock_out" || al.action === "update_shift")) && !shiftEdits.has(id)) {
           let origVal = "";
           try {
             const d = JSON.parse(al.detail ?? "{}");
@@ -10453,6 +10459,71 @@ const timeTrackingRouter = router({
 
       const filename = "tanis_time_" + input.from + "_to_" + input.to + ".csv";
       return { csv: csvLines.join("\n"), filename };
+    }),
+
+  /** Admin: edit clock-in / clock-out of a CLOSED shift. Audited with before/after. */
+  updateShift: opsWriteProcedure
+    .input(z.object({
+      shiftId: z.number().int().positive(),
+      clockIn: z.number().optional(),
+      clockOut: z.number().optional(),
+      reason: z.string().min(1).max(500),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { agentShifts } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const [shift] = await db.select().from(agentShifts).where(eq(agentShifts.id, input.shiftId)).limit(1);
+      if (!shift) throw new TRPCError({ code: "NOT_FOUND", message: "Shift not found" });
+      if (!shift.clockOut) throw new TRPCError({ code: "BAD_REQUEST", message: "Cannot edit an open shift — clock the agent out first" });
+      const newClockIn = input.clockIn ?? shift.clockIn;
+      const newClockOut = input.clockOut ?? shift.clockOut;
+      if (newClockOut <= newClockIn) throw new TRPCError({ code: "BAD_REQUEST", message: "Clock-out must be after clock-in" });
+      if (newClockOut - newClockIn > 24 * 60 * 60 * 1000) throw new TRPCError({ code: "BAD_REQUEST", message: "Shift cannot exceed 24 hours" });
+      const before = { clockIn: shift.clockIn, clockOut: shift.clockOut, durationMs: shift.durationMs };
+      const after = { clockIn: newClockIn, clockOut: newClockOut, durationMs: newClockOut - newClockIn };
+      await db.update(agentShifts).set({
+        clockIn: newClockIn,
+        clockOut: newClockOut,
+        durationMs: newClockOut - newClockIn,
+      }).where(eq(agentShifts.id, input.shiftId));
+      await auditEntry(ctx.user, "update_shift", "agent_shift", String(input.shiftId), JSON.stringify({ before, after, reason: input.reason }));
+      return { ok: true };
+    }),
+
+  /** Admin: list shifts for a date range with agent details. */
+  shiftsByDate: opsReadProcedure
+    .input(z.object({
+      date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+      traineeCode: z.string().optional(),
+    }))
+    .query(async ({ input }) => {
+      const { agentShifts, workforceAgents, campaigns, clients } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq, and, gte, lt, or, isNull } = await import("drizzle-orm");
+      const { ttDayBounds } = await import("./_core/time");
+      const db = await getDb();
+      if (!db) return [];
+      const { start, end } = ttDayBounds(input.date);
+      const conds = [gte(agentShifts.clockIn, start), lt(agentShifts.clockIn, end)];
+      if (input.traineeCode) conds.push(eq(agentShifts.traineeCode, input.traineeCode));
+      return db.select({
+        id: agentShifts.id, traineeCode: agentShifts.traineeCode,
+        clockIn: agentShifts.clockIn, clockOut: agentShifts.clockOut,
+        durationMs: agentShifts.durationMs, date: agentShifts.date,
+        autoClosedAt: agentShifts.autoClosedAt,
+        fullName: workforceAgents.fullName, jobTitle: workforceAgents.jobTitle,
+        clientName: clients.name,
+      }).from(agentShifts)
+        .leftJoin(workforceAgents, eq(workforceAgents.traineeCode, agentShifts.traineeCode))
+        .leftJoin(campaigns, eq(campaigns.id, workforceAgents.campaignId))
+        .leftJoin(clients, eq(clients.id, campaigns.clientId))
+        .where(and(...conds,
+          or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false))))
+        .orderBy(agentShifts.clockIn)
+        .limit(2000);
     }),
 });
 

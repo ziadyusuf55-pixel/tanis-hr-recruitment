@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AUX_TYPE_LABELS, AUX_TYPE_OPTIONS, type AuxType } from "@shared/const";
 import { TT_TZ, TT_TZ_LABEL, etDateKey } from "@/lib/tz";
 import { finalPay, calcNet } from "@shared/pay";
@@ -67,6 +67,33 @@ const BRAND_LIGHT = "oklch(0.42 0.18 28)";
 const THEME_KEY = "tanis-agent-theme";
 
 // ─── Theme tokens ─────────────────────────────────────────────────────────────
+// ─── Error Boundary for Performance Tab ────────────────────────────────
+class PerformanceErrorBoundary extends React.Component<
+  { children: React.ReactNode; theme: any },
+  { hasError: boolean; error: string }
+> {
+  constructor(props: any) {
+    super(props);
+    this.state = { hasError: false, error: "" };
+  }
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, error: error.message || "Unknown error" };
+  }
+  render() {
+    if (this.state.hasError) {
+      const t = this.props.theme;
+      return (
+        <div className="rounded-2xl p-6 text-center space-y-2" style={{ background: t?.cardBg ?? "#fff", border: `1px solid ${t?.cardBorder ?? "#e5e7eb"}` }}>
+          <p className="text-sm font-semibold" style={{ color: t?.text ?? "#111" }}>Something went wrong loading this section.</p>
+          <p className="text-xs" style={{ color: t?.textMuted ?? "#666" }}>Try refreshing the page. If the issue persists, contact your admin.</p>
+          <button onClick={() => this.setState({ hasError: false, error: "" })} className="mt-2 px-4 py-1.5 rounded-lg text-xs font-medium" style={{ background: t?.accent ?? "#3b82f6", color: "#fff" }}>Retry</button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 type Theme = {
   bg: string;
   surface: string;
@@ -2936,7 +2963,7 @@ function MonthlyLogsView({ theme, monthKey }: { theme: Theme; monthKey: string }
     { cycleKey: monthKey, viewMode: "month" },
     { staleTime: 0, refetchOnWindowFocus: true }
   );
-  const daily = data?.daily ?? [];
+  const daily = Array.isArray(data?.daily) ? data.daily : [];
   const logoutDates = new Set(data?.logoutDates ?? []);
   const totalRevenue = daily.reduce((s, d) => s + d.revenue, 0);
   const totalHours   = daily.reduce((s, d) => s + d.loginHours, 0);
@@ -4099,10 +4126,10 @@ function MyRecords({ theme, view }: { theme: Theme; view: "cycle" | "month" | "a
   type O = { id: number; date: string; otType: string; hours: string | null; egpAmount: string | null };
   type C = { id: number; sessionDate: string; sessionType: string | null; coachingHours: string | null; bonusAmount: string | null; notes: string | null };
 
-  const adherence = ((data?.adherence ?? []) as V[]).filter(r => inRange(r.date));
-  const quality = ((data?.quality ?? []) as V[]).filter(r => inRange(r.date));
-  const coaching = ((data?.coaching ?? []) as C[]).filter(r => inRange(r.sessionDate));
-  const ot = ((data?.ot ?? []) as O[]).filter(r => inRange(r.date));
+  const adherence = (Array.isArray(data?.adherence) ? data.adherence as V[] : []).filter(r => inRange(r.date));
+  const quality = (Array.isArray(data?.quality) ? data.quality as V[] : []).filter(r => inRange(r.date));
+  const coaching = (Array.isArray(data?.coaching) ? data.coaching as C[] : []).filter(r => inRange(r.sessionDate));
+  const ot = (Array.isArray(data?.ot) ? data.ot as O[] : []).filter(r => inRange(r.date));
   if (!adherence.length && !quality.length && !coaching.length && !ot.length) return null;
 
   const n = (v: unknown) => Number(v || 0);
@@ -4188,13 +4215,13 @@ function PerformanceTab({ theme }: { theme: Theme }) {
         ))}
       </div>
 
-      {view === "cycle" && <CycleTrackerTab theme={theme} />}
+      {view === "cycle" && <PerformanceErrorBoundary theme={theme}><CycleTrackerTab theme={theme} /></PerformanceErrorBoundary>}
       {view === "month" && <ThisMonthView theme={theme} />}
       {view === "compare" && <MonthCompareView theme={theme} />}
-      {view === "all" && <PerformanceHistoryTab theme={theme} />}
+      {view === "all" && <PerformanceErrorBoundary theme={theme}><PerformanceHistoryTab theme={theme} /></PerformanceErrorBoundary>}
 
       {/* Records sit BELOW the performance cards, filtered by the same range toggle */}
-      <MyRecords theme={theme} view={view} />
+      <PerformanceErrorBoundary theme={theme}><MyRecords theme={theme} view={view} /></PerformanceErrorBoundary>
     </div>
   );
 }

@@ -3544,7 +3544,7 @@ export async function getCycleTrackerForAgent(crdts: string, cycleKey: string) {
   ]);
   // Today's stats (latest row for today)
   const todayStats = stats.filter(s => s.date === today);
-  return { stats, todayStats, deductions, ot };
+  return { stats: Array.isArray(stats) ? stats : [], todayStats: Array.isArray(todayStats) ? todayStats : [], deductions: Array.isArray(deductions) ? deductions : [], ot: Array.isArray(ot) ? ot : [] };
 }
 
 export async function getTurnoverRate(): Promise<{ rate: number; separationsThisMonth: number; currentHeadcount: number }> {

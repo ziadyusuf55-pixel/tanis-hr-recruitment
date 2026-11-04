@@ -9,7 +9,7 @@ import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "sonner";
 import { AuxByDayCard, type AuxAgentOption } from "@/components/AuxByDayCard";
-import { Clock, CalendarOff, AlertTriangle, CheckCircle2, Activity, BarChart2, Download, Trash2, LogOut, Users, Coffee, UtensilsCrossed, Timer, Eye } from "lucide-react";
+import { Clock, CalendarOff, AlertTriangle, CheckCircle2, Activity, BarChart2, Download, Trash2, LogOut, Users, Coffee, UtensilsCrossed, Timer, Eye, Pencil } from "lucide-react";
 
 type PtoReq = {
   id: number;
@@ -133,6 +133,25 @@ export default function TimeTrackingAdmin() {
   const [hoursMonth, setHoursMonth] = useState(currentMonth);
   const [hoursGroupByRole, setHoursGroupByRole] = useState(true);
 
+  // ── Shift editing (Batch 20c) ──
+  const [shiftsDate, setShiftsDate] = useState(today);
+  const { data: shiftLogs = [], isFetching: shiftsLoading } = trpc.timeTracking.shiftsByDate.useQuery(
+    { date: shiftsDate },
+    { enabled: tab === "shifts" && /^\d{4}-\d{2}-\d{2}$/.test(shiftsDate), refetchInterval: 60000 }
+  );
+  const updateShift = trpc.timeTracking.updateShift.useMutation({
+    onSuccess: () => {
+      utils.timeTracking.shiftsByDate.invalidate();
+      utils.timeTracking.workedSummary.invalidate();
+      utils.timeTracking.openShifts.invalidate();
+      setShiftEdit(null);
+      toast.success("Shift updated");
+    },
+    onError: (e: { message: string }) => toast.error(e.message),
+  });
+  const [shiftEdit, setShiftEdit] = useState<{ id: number; traineeCode: string; fullName: string | null; clockIn: number; clockOut: number | null; durationMs: number | null } | null>(null);
+  const [shiftEditForm, setShiftEditForm] = useState({ clockIn: "", clockOut: "", reason: "" });
+
   // ── Export time data ──
   const [exportFrom, setExportFrom] = useState(() => etMonthKey() + "-01");
   const [exportTo, setExportTo] = useState(() => etDateKey());
@@ -248,6 +267,9 @@ export default function TimeTrackingAdmin() {
           <TabsTrigger value="hours" className="gap-1.5">
             <BarChart2 className="w-3.5 h-3.5" /> Monthly Hours
           </TabsTrigger>
+          <TabsTrigger value="shifts" className="gap-1.5">
+            <Pencil className="w-3.5 h-3.5" /> Shifts
+          </TabsTrigger>
           <TabsTrigger value="open" className="gap-1.5">
             <Users className="w-3.5 h-3.5" /> On Shift Now
           </TabsTrigger>
@@ -256,6 +278,115 @@ export default function TimeTrackingAdmin() {
             {(reviewAux.length + reviewShifts.length > 0) && <Badge variant="destructive" className="ml-1 text-[10px] px-1.5 py-0">{reviewAux.length + reviewShifts.length}</Badge>}
           </TabsTrigger>
         </TabsList>
+
+        {/* ── SHIFTS (edit times) ───────────────────────────────────────── */}
+        <TabsContent value="shifts" className="mt-4">
+          <div className="flex flex-wrap items-center gap-3 mb-4">
+            <div className="flex items-center gap-2">
+              <label className="text-sm font-medium">Date:</label>
+              <input
+                type="date"
+                value={shiftsDate}
+                onChange={e => setShiftsDate(e.target.value)}
+                className="rounded-md border px-2.5 py-1.5 text-sm bg-background"
+              />
+            </div>
+          </div>
+
+          {/* Shift edit form (inline card) */}
+          {shiftEdit && (
+            <Card className="mb-4 border-primary/40">
+              <CardContent className="pt-4">
+                <p className="text-sm font-semibold mb-3">Edit Shift — {shiftEdit.fullName ?? shiftEdit.traineeCode}</p>
+                <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-end">
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Clock In (ET)</label>
+                    <input type="datetime-local" className="w-full h-9 rounded-md border px-2 text-sm bg-background" value={shiftEditForm.clockIn} onChange={e => setShiftEditForm(f => ({ ...f, clockIn: e.target.value }))} />
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Clock Out (ET)</label>
+                    <input type="datetime-local" className="w-full h-9 rounded-md border px-2 text-sm bg-background" value={shiftEditForm.clockOut} onChange={e => setShiftEditForm(f => ({ ...f, clockOut: e.target.value }))} />
+                  </div>
+                  <div>
+                    <label className="text-xs font-medium block mb-1">Reason for edit <span className="text-red-500">*</span></label>
+                    <input className="w-full h-9 rounded-md border px-2 text-sm bg-background" placeholder="e.g. Forgot to clock in on time" value={shiftEditForm.reason} onChange={e => setShiftEditForm(f => ({ ...f, reason: e.target.value }))} />
+                  </div>
+                  <div className="flex gap-2">
+                    <Button size="sm" disabled={updateShift.isPending || !shiftEditForm.reason.trim() || !shiftEditForm.clockIn || !shiftEditForm.clockOut} onClick={() => updateShift.mutate({
+                      shiftId: shiftEdit.id,
+                      clockIn: etFromInput(shiftEditForm.clockIn),
+                      clockOut: etFromInput(shiftEditForm.clockOut),
+                      reason: shiftEditForm.reason.trim(),
+                    })}>Save</Button>
+                    <Button size="sm" variant="ghost" onClick={() => setShiftEdit(null)}>Cancel</Button>
+                  </div>
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          <Card>
+            <CardContent className="pt-4 overflow-x-auto">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Employee</TableHead>
+                    <TableHead>Client</TableHead>
+                    <TableHead>Clock In</TableHead>
+                    <TableHead>Clock Out</TableHead>
+                    <TableHead className="text-right">Duration</TableHead>
+                    <TableHead>Status</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {shiftsLoading ? (
+                    <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-8">Loading…</TableCell></TableRow>
+                  ) : (shiftLogs as Array<{ id: number; traineeCode: string; clockIn: number; clockOut: number | null; durationMs: number | null; autoClosedAt: number | null; fullName: string | null; jobTitle: string | null; clientName: string | null }>).length === 0 ? (
+                    <TableRow><TableCell colSpan={7} className="text-center text-muted-foreground py-8">No shifts for {shiftsDate}.</TableCell></TableRow>
+                  ) : (shiftLogs as Array<{ id: number; traineeCode: string; clockIn: number; clockOut: number | null; durationMs: number | null; autoClosedAt: number | null; fullName: string | null; jobTitle: string | null; clientName: string | null }>).map(s => {
+                    const dur = s.durationMs ?? (s.clockOut ? s.clockOut - s.clockIn : Date.now() - s.clockIn);
+                    const hrs = Math.floor(dur / 3600000);
+                    const mins = Math.floor((dur % 3600000) / 60000);
+                    const status = s.autoClosedAt ? "auto-closed" : s.clockOut ? "closed" : "open";
+                    return (
+                      <TableRow key={s.id} className={s.autoClosedAt ? "bg-amber-50/40" : undefined}>
+                        <TableCell>
+                          <div className="font-medium">{s.fullName ?? s.traineeCode}</div>
+                          <div className="text-xs text-muted-foreground font-mono">{s.traineeCode}</div>
+                        </TableCell>
+                        <TableCell className="text-sm">{s.clientName ?? "—"}</TableCell>
+                        <TableCell className="text-sm font-mono">{fmtEtDateTime(s.clockIn)}</TableCell>
+                        <TableCell className="text-sm font-mono">{s.clockOut ? fmtEtDateTime(s.clockOut) : <span className="text-emerald-600 text-xs font-medium">still on shift</span>}</TableCell>
+                        <TableCell className="text-right font-mono text-sm">{hrs}h {String(mins).padStart(2, "0")}m</TableCell>
+                        <TableCell>
+                          <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium border capitalize ${
+                            status === "auto-closed" ? "text-amber-700 bg-amber-50 border-amber-200" :
+                            status === "closed" ? "text-emerald-700 bg-emerald-50 border-emerald-200" :
+                            "text-blue-700 bg-blue-50 border-blue-200"
+                          }`}>{status}</span>
+                        </TableCell>
+                        <TableCell className="text-right">
+                          {s.clockOut && (
+                            <Button size="sm" variant="ghost" className="gap-1 h-7 text-xs" onClick={() => {
+                              setShiftEdit({ id: s.id, traineeCode: s.traineeCode, fullName: s.fullName, clockIn: s.clockIn, clockOut: s.clockOut, durationMs: s.durationMs });
+                              setShiftEditForm({ clockIn: etToInput(s.clockIn), clockOut: etToInput(s.clockOut!), reason: "" });
+                            }}>
+                              <Pencil className="w-3 h-3" /> Edit
+                            </Button>
+                          )}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+              <p className="text-[11px] text-muted-foreground mt-3">
+                All times shown in US Eastern ({TT_TZ_LABEL}). Editing a shift logs the change with your name, original values, and reason in the audit trail. Only closed shifts can be edited. Open shifts must be clocked out first.
+              </p>
+            </CardContent>
+          </Card>
+        </TabsContent>
 
         {/* ── ON SHIFT NOW ─────────────────────────────────────────────────── */}
         <TabsContent value="open" className="mt-4">
