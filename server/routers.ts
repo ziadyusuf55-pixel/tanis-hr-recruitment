@@ -10423,7 +10423,7 @@ const timeTrackingRouter = router({
               const se = shiftEdits.get(sh.id);
               const exc = excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 };
               csvLines.push([
-                esc("DAY"), esc(String(sh.id)), esc(agent.traineeCode),
+                esc("DAY"), esc("day-" + sh.id), esc(agent.traineeCode),
                 esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
                 esc(dateKey),
                 esc(fmtET(sh.clockIn)), esc(fmtET(sh.clockOut)),
@@ -10483,11 +10483,12 @@ const timeTrackingRouter = router({
           // AUX rows for this day
           for (const a of dayAux) {
             const durMs = a.durationMs ?? (a.endTime ? Math.max(0, a.endTime - a.startTime) : 0);
+            if (a.endTime != null && durMs < 30000) continue; // skip sub-30s accidental clicks
             const durSec = Math.round(durMs / 1000);
             const status = a.autoClosedAt ? "auto-closed" : a.endTime ? "closed" : "open";
             const ae = auxEdits.get(a.id);
             csvLines.push([
-              esc("AUX"), esc(String(a.id)), esc(agent.traineeCode),
+              esc("AUX"), esc("aux-" + a.id), esc(agent.traineeCode),
               esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
               esc(dateKey),
               esc(""), esc(""),
