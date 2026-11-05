@@ -1204,3 +1204,11 @@
 
 ## Database Fix Archive
 - [x] Overlay `tanis_db_fix.zip` on checkpoint `927da62b`, commit and push the fix, run `npx tsc --noEmit`, and prepare a publishable checkpoint
+
+## Candidate Pipeline Client Tagging — November 5, 2026
+- [x] Add a bulk Assign client action and a single-card editing shortcut without changing pipeline stages.
+- [x] Show full client-name badges (Quantum, Apello, etc.) and optional campaign/position badges on cards and list rows.
+- [x] Add client-specific optional campaign/position selectors to candidate add/edit forms; clear stale sub-targets when switching clients.
+- [x] Add server-side ownership validation, permission checks, atomic bulk updates, and regression tests.
+- [x] Apply and verify additive migration 0031: nullable targetCampaignId and targetPositionId; `Done. ran=1 baselined=0 skipped=30`. No candidate/payroll data updates.
+- [x] Run zero-error TypeScript, 435 passing / 69 skipped tests, and a successful production build; prepare the validated state for a review checkpoint. Production remains unpublished by this task.

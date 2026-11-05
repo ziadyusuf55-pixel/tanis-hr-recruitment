@@ -8,6 +8,10 @@ import { parse as parseCookieHeader } from "cookie";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
 import { staffProcedure, protectedProcedure, adminProcedure, roleProcedure, agentProcedure, agentOrStaffProcedure, publicProcedure, router, isStaff, isFullAccess, canSeeMoney } from "./_core/trpc";
+import {
+  bulkAssignClientInput, candidateAssignmentFields,
+  hasCandidateAssignmentPatch, requireCandidateAssignmentWriteRole,
+} from "./candidateAssignments";
 
 // ─── PII / money redaction ────────────────────────────────────────────────────
 // Identity and pay data leaves the server only for MONEY_ROLES (owner/admin/manager/hr/finance).
@@ -34,6 +38,8 @@ import {
   assignCandidateToBatch,
   bulkInsertCandidates,
   checkDuplicateByPhone,
+  bulkAssignClient,
+  getCandidateAssignmentOptions,
   createBatch,
   createCandidate,
   createInterview,
@@ -497,6 +503,12 @@ const batchesRouter = router({
 const candidatesRouter = router({
   list: staffProcedure.query(() => listCandidates()),
 
+  assignmentOptions: staffProcedure.query(() => getCandidateAssignmentOptions()),
+
+  bulkAssignClient: roleProcedure("hr", "manager")
+    .input(bulkAssignClientInput)
+    .mutation(({ input, ctx }) => bulkAssignClient(input, ctx.user.name ?? ctx.user.openId)),
+
     get: staffProcedure
       .input(z.object({ id: z.number() }))
       .query(({ input }) => getCandidateById(input.id)),
@@ -515,10 +527,11 @@ const candidatesRouter = router({
           location: z.string().optional(),
           source: z.enum(["linkedin", "email", "referral", "walk_in", "other"]).optional(),
           wave: z.number().int().min(1).optional(),
-          targetClientId: z.number().int().positive().optional(),
+          ...candidateAssignmentFields,
         })
       )
       .mutation(async ({ input, ctx }) => {
+        if (hasCandidateAssignmentPatch(input)) requireCandidateAssignmentWriteRole(ctx.user.role);
         const result = await createCandidate(input);
         const insertId = (result as unknown as { insertId: number }).insertId;
         if (insertId) {
@@ -550,10 +563,11 @@ const candidatesRouter = router({
           voiceNoteRating: z.number().int().min(1).max(5).nullable().optional(),
           screeningNotes: z.string().nullable().optional(),
           wave: z.number().int().min(1).nullable().optional(),
-          targetClientId: z.number().int().positive().nullable().optional(),
+          ...candidateAssignmentFields,
         })
       )
-      .mutation(({ input }) => {
+      .mutation(({ input, ctx }) => {
+        if (hasCandidateAssignmentPatch(input)) requireCandidateAssignmentWriteRole(ctx.user.role);
         const { id, ...data } = input;
         return updateCandidate(id, data);
       }),

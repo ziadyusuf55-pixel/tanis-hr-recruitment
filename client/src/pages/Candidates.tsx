@@ -3,6 +3,8 @@ import { localDateKey } from "@/lib/cycle";
 import { useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { getErrorMessage } from "@/lib/errorMessage";
+import { CandidateAssignmentFields, EMPTY_CANDIDATE_ASSIGNMENT, type CandidateAssignmentValue } from "@/components/CandidateAssignmentFields";
+import { CandidateAssignmentBadge } from "@/components/CandidateAssignmentBadge";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
@@ -68,7 +70,7 @@ import {
 } from "lucide-react";
 import { toast } from "sonner";
 
-type CandidateForm = {
+type CandidateForm = CandidateAssignmentValue & {
   name: string;
   email: string;
   phone: string;
@@ -79,7 +81,6 @@ type CandidateForm = {
   location: string;
   source: string;
   wave: string;
-  targetClientId: string;
 };
 
 const EMPTY_FORM: CandidateForm = {
@@ -93,7 +94,7 @@ const EMPTY_FORM: CandidateForm = {
   location: "",
   source: "",
   wave: "",
-  targetClientId: "",
+  ...EMPTY_CANDIDATE_ASSIGNMENT,
 };
 
 export default function Candidates() {
@@ -103,6 +104,7 @@ export default function Candidates() {
   const [showReferrals, setShowReferrals] = useState(false);
   const { data: allReferrals = [], isLoading: referralsLoading } = trpc.referrals.listAll.useQuery();
   const { data: clientsList = [] } = trpc.clients.list.useQuery();
+  const assignmentOptions = trpc.candidates.assignmentOptions.useQuery();
   const { data: calStatus } = trpc.integrations.getStatus.useQuery();
   const googleCalConnected = (calStatus as Record<string,unknown> | undefined)?.google === true;
   const msCalConnected = (calStatus as Record<string,unknown> | undefined)?.microsoft === true;
@@ -333,6 +335,37 @@ export default function Candidates() {
   };
 
   const clearSelection = () => setSelected(new Set());
+  const canAssignClient = ["owner", "admin", "hr", "manager"].includes(String(meForCal?.role ?? ""));
+  const [assignmentIds, setAssignmentIds] = useState<number[]>([]);
+  const [assignmentValue, setAssignmentValue] = useState<CandidateAssignmentValue>(EMPTY_CANDIDATE_ASSIGNMENT);
+  const assignClient = trpc.candidates.bulkAssignClient.useMutation({
+    onSuccess: async (result) => {
+      await Promise.all([utils.candidates.list.invalidate(), utils.candidates.get.invalidate()]);
+      setAssignmentIds([]);
+      clearSelection();
+      toast.success(`Updated client tags for ${result.updated} candidate${result.updated === 1 ? "" : "s"}`);
+    },
+    onError: e => toast.error(getErrorMessage(e)),
+  });
+  const openClientAssignment = (ids: number[]) => {
+    const rows = (candidates ?? []).filter(c => ids.includes(c.id));
+    const first = rows[0];
+    const sameClient = rows.every(c => c.targetClientId === first?.targetClientId);
+    const sameCampaign = rows.every(c => c.targetCampaignId === first?.targetCampaignId);
+    const samePosition = rows.every(c => c.targetPositionId === first?.targetPositionId);
+    setAssignmentValue({
+      targetClientId: sameClient && first?.targetClientId ? String(first.targetClientId) : "",
+      targetCampaignId: sameClient && sameCampaign && first?.targetCampaignId ? String(first.targetCampaignId) : "",
+      targetPositionId: sameClient && samePosition && first?.targetPositionId ? String(first.targetPositionId) : "",
+    });
+    setAssignmentIds(ids);
+  };
+  const saveClientAssignment = () => assignClient.mutate({
+    ids: assignmentIds,
+    targetClientId: assignmentValue.targetClientId ? Number(assignmentValue.targetClientId) : null,
+    targetCampaignId: assignmentValue.targetCampaignId ? Number(assignmentValue.targetCampaignId) : null,
+    targetPositionId: assignmentValue.targetPositionId ? Number(assignmentValue.targetPositionId) : null,
+  });
 
   const handleBulkDelete = async () => {
     const ids = Array.from(selected);
@@ -373,6 +406,7 @@ export default function Candidates() {
   const { data: batchAssignments = {} } = trpc.batches.allAssignments.useQuery();
   const [search, setSearch] = useState("");
   const [waveFilter, setWaveFilter] = useState<string>("all");
+  const [clientFilter, setClientFilter] = useState("all");
   const [addOpen, setAddOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
   const [hubspotImportOpen, setHubspotImportOpen] = useState(false);
@@ -398,6 +432,8 @@ export default function Candidates() {
   // Derive unique wave numbers from all candidates for the filter dropdown
   const waveNumbers = Array.from(new Set(allCandidates.map((c) => (c as unknown as { wave?: number }).wave).filter(Boolean) as number[])).sort((a, b) => a - b);
   const filtered = allCandidates.filter((c) => {
+    if (clientFilter === "untagged" && c.targetClientId != null) return false;
+    if (clientFilter !== "all" && clientFilter !== "untagged" && String(c.targetClientId) !== clientFilter) return false;
     // If showSeparated is active, show all three terminal statuses — an
     // ex-agent relabeled blacklisted used to appear only under "Rejected".
     if (showSeparated) {
@@ -461,7 +497,11 @@ export default function Candidates() {
       location: form.location.trim() || undefined,
       source: (form.source as "linkedin" | "email" | "referral" | "walk_in" | "other") || undefined,
       wave: waveNum,
-      targetClientId: form.targetClientId ? parseInt(form.targetClientId) : undefined,
+      ...(canAssignClient ? {
+        targetClientId: form.targetClientId ? parseInt(form.targetClientId) : undefined,
+        targetCampaignId: form.targetCampaignId ? Number(form.targetCampaignId) : undefined,
+        targetPositionId: form.targetPositionId ? Number(form.targetPositionId) : undefined,
+      } : {}),
     });
   };
 
@@ -538,6 +578,8 @@ export default function Candidates() {
           source,
           wave,
           targetClientId,
+          targetCampaignId: "",
+          targetPositionId: "",
           isDuplicate,
           isRejected,
           existingName: existing?.name,
@@ -638,6 +680,14 @@ export default function Candidates() {
             className="pl-9 h-9 text-sm"
           />
         </div>
+        <Select value={clientFilter} onValueChange={v => { setClientFilter(v); clearSelection(); }}>
+          <SelectTrigger className="h-9 w-44 text-xs"><SelectValue placeholder="All clients" /></SelectTrigger>
+          <SelectContent>
+            <SelectItem value="all">All clients</SelectItem>
+            <SelectItem value="untagged">No client tag</SelectItem>
+            {clientsList.map(c => <SelectItem key={c.id} value={String(c.id)}>{c.name}</SelectItem>)}
+          </SelectContent>
+        </Select>
         {/* Wave filter */}
         {waveNumbers.length > 0 && (
           <Select value={waveFilter} onValueChange={setWaveFilter}>
@@ -713,6 +763,9 @@ export default function Candidates() {
           <span className="text-sm font-medium text-foreground flex-1">
             {selected.size} candidate{selected.size > 1 ? "s" : ""} selected
           </span>
+          {canAssignClient && <Button variant="outline" size="sm" className="h-7 text-xs gap-1.5" onClick={() => openClientAssignment(Array.from(selected))}>
+            <Building2 className="h-3 w-3" /> Assign client
+          </Button>}
           {/* Bulk Move to Stage */}
           <div className="flex items-center gap-1.5">
             <Select value={bulkTargetStage} onValueChange={(v) => setBulkTargetStage(v as PipelineStage)}>
@@ -880,6 +933,7 @@ export default function Candidates() {
           onClickCandidate={(id) => navigate(`/candidates/${id}`)}
           onDeleteCandidate={(id, name) => { setDeleteId(id); setDeleteName(name); }}
           onToggleSelect={toggleSelect}
+          onAssignClient={canAssignClient ? id => openClientAssignment([id]) : undefined}
           onToggleSelectAll={() => toggleSelectAll(filteredIds)}
           batchAssignments={batchAssignments as Record<number, string>}
         />
@@ -902,6 +956,7 @@ export default function Candidates() {
           onClickCandidate={(id) => navigate(`/candidates/${id}`)}
           onDeleteCandidate={(id, name) => { setDeleteId(id); setDeleteName(name); }}
           onToggleSelect={toggleSelect}
+          onAssignClient={canAssignClient ? id => openClientAssignment([id]) : undefined}
           batchAssignments={batchAssignments as Record<number, string>}
         />
       ) : view === "list" ? (
@@ -912,6 +967,7 @@ export default function Candidates() {
           onClickCandidate={(id) => navigate(`/candidates/${id}`)}
           onDeleteCandidate={(id, name) => { setDeleteId(id); setDeleteName(name); }}
           onToggleSelect={toggleSelect}
+          onAssignClient={canAssignClient ? id => openClientAssignment([id]) : undefined}
           onToggleSelectAll={() => toggleSelectAll(filteredIds)}
           onReject={handleReject}
           onNoShow={handleNoShow}
@@ -923,6 +979,18 @@ export default function Candidates() {
         />
       ) : null}
 
+      <Dialog open={assignmentIds.length > 0} onOpenChange={open => { if (!open && !assignClient.isPending) setAssignmentIds([]); }}>
+        <DialogContent className="sm:max-w-md max-h-[90vh] overflow-y-auto">
+          <DialogHeader><DialogTitle>Assign client to {assignmentIds.length} candidate{assignmentIds.length === 1 ? "" : "s"}</DialogTitle></DialogHeader>
+          <p className="text-sm text-muted-foreground">Apply one client tag to the selected candidates without changing their pipeline stage. Campaign or role / position is optional.</p>
+          <CandidateAssignmentFields value={assignmentValue} onChange={setAssignmentValue} disabled={assignClient.isPending} />
+          {!assignmentValue.targetClientId && <p className="text-xs text-muted-foreground">Saving with no client removes the client and campaign / position tags from these candidates.</p>}
+          <DialogFooter>
+            <Button variant="outline" disabled={assignClient.isPending} onClick={() => setAssignmentIds([])}>Cancel</Button>
+            <Button disabled={assignClient.isPending || !assignmentOptions.data || assignmentOptions.isError} onClick={saveClientAssignment}>{assignClient.isPending ? "Saving…" : "Save client tags"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {/* Blacklist Dialog */}
       <Dialog open={blacklistId !== null} onOpenChange={(v) => { if (!v) { setBlacklistId(null); setBlacklistReason(""); } }}>
         <DialogContent className="sm:max-w-md">
@@ -953,7 +1021,7 @@ export default function Candidates() {
 
       {/* Add Candidate Dialog */}
       <Dialog open={addOpen} onOpenChange={(v) => { setAddOpen(v); if (!v) setForm(EMPTY_FORM); }}>
-        <DialogContent className="sm:max-w-lg">
+        <DialogContent className="sm:max-w-lg max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Add Candidate</DialogTitle>
           </DialogHeader>
@@ -1022,18 +1090,7 @@ export default function Candidates() {
               <Label>Wave <span className="text-muted-foreground text-xs">(optional)</span></Label>
               <Input type="number" min={1} placeholder="e.g. 1" value={form.wave} onChange={(e) => setForm({ ...form, wave: e.target.value })} />
             </div>
-            <div className="space-y-1.5 col-span-2">
-              <Label>Target Client <span className="text-muted-foreground text-xs">(optional)</span></Label>
-              <Select value={form.targetClientId || "none"} onValueChange={(v) => setForm({ ...form, targetClientId: v === "none" ? "" : v })}>
-                <SelectTrigger><SelectValue placeholder="Which client is this candidate for?" /></SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="none">— Not specified —</SelectItem>
-                  {(clientsList as Array<{ id: number; name: string }>).map((cl) => (
-                    <SelectItem key={cl.id} value={String(cl.id)}>{cl.name}</SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-            </div>
+            <CandidateAssignmentFields value={form} onChange={v => setForm(prev => ({ ...prev, ...v }))} disabled={!canAssignClient} />
             <div className="space-y-1.5 col-span-2">
               <Label>Notes <span className="text-muted-foreground text-xs">(optional)</span></Label>
               <Textarea placeholder="Any additional notes..." value={form.notes} onChange={(e) => setForm({ ...form, notes: e.target.value })} rows={2} />
@@ -1334,6 +1391,10 @@ type CandidateRow = {
   wave?: number | null;
   callAttempts?: number | null;
   targetClientId?: number | null;
+  targetCampaignId?: number | null;
+  targetPositionId?: number | null;
+  targetCampaignName?: string | null;
+  targetPositionName?: string | null;
   clientName?: string | null;
   clientColor?: string | null;
   clientShortCode?: string | null;
@@ -1349,6 +1410,7 @@ function PipelineBoard({
   onClickCandidate,
   onDeleteCandidate,
   onToggleSelect,
+  onAssignClient,
   batchAssignments = {},
   hiddenStages = new Set(),
   onToggleHideStage,
@@ -1362,6 +1424,7 @@ function PipelineBoard({
   onClickCandidate: (id: number) => void;
   onDeleteCandidate: (id: number, name: string) => void;
   onToggleSelect: (id: number) => void;
+  onAssignClient?: (id: number) => void;
   batchAssignments?: Record<number, string>;
   hiddenStages?: Set<string>;
   onToggleHideStage?: (stage: string) => void;
@@ -1442,6 +1505,7 @@ function PipelineBoard({
                         onClick={() => onClickCandidate(c.id)}
                         onDelete={() => onDeleteCandidate(c.id, c.name)}
                         onToggleSelect={() => onToggleSelect(c.id)}
+                        onAssignClient={onAssignClient ? () => onAssignClient(c.id) : undefined}
                         batchName={batchAssignments[c.id]}
                       />
                     ))
@@ -1467,6 +1531,7 @@ function CandidateCard({
   onClick,
   onDelete,
   onToggleSelect,
+  onAssignClient,
   batchName,
 }: {
   candidate: CandidateRow;
@@ -1479,6 +1544,7 @@ function CandidateCard({
   onClick: () => void;
   onDelete: () => void;
   onToggleSelect: () => void;
+  onAssignClient?: () => void;
   batchName?: string;
 }) {
   const initials = candidate.name.split(" ").map((n) => n[0]).join("").toUpperCase().slice(0, 2);
@@ -1516,15 +1582,11 @@ function CandidateCard({
                 Attempt {candidate.callAttempts}
               </span>
             )}
-            {candidate.clientShortCode && (
-              <span
-                className="text-[9px] font-bold px-1 py-0 rounded shrink-0"
-                style={{ backgroundColor: (candidate.clientColor || "#6366f1") + "20", color: candidate.clientColor || "#6366f1" }}
-              >{candidate.clientShortCode}</span>
-            )}
+
 
           </div>
           <p className="text-[10px] text-muted-foreground truncate">{candidate.phone || candidate.email || "—"}</p>
+          <CandidateAssignmentBadge candidate={candidate} />
         </div>
         <div className="flex items-center gap-0.5 shrink-0" onClick={(e) => e.stopPropagation()}>
           <button
@@ -1550,6 +1612,9 @@ function CandidateCard({
         </div>
       </div>
       <div className="flex gap-1 mt-2.5 flex-wrap" onClick={(e) => e.stopPropagation()}>
+        {onAssignClient && <button onClick={onAssignClient} className="text-[10px] font-medium px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50 text-indigo-700 hover:bg-indigo-100 flex items-center gap-1" title="Assign or change client tag">
+          <Building2 className="h-2.5 w-2.5" /> {candidate.targetClientId ? "Edit client" : "Assign client"}
+        </button>}
         {/* No Show — shown when candidate has an interview scheduled */}
         {currentStage === "interview_scheduled" && (
           <button
@@ -1632,6 +1697,7 @@ function CandidateList({
   onClickCandidate,
   onDeleteCandidate,
   onToggleSelect,
+  onAssignClient,
   onToggleSelectAll,
   onReject,
   onNoShow,
@@ -1644,6 +1710,7 @@ function CandidateList({
   onClickCandidate: (id: number) => void;
   onDeleteCandidate: (id: number, name: string) => void;
   onToggleSelect: (id: number) => void;
+  onAssignClient?: (id: number) => void;
   onToggleSelectAll: () => void;
   onReject?: (id: number, name: string) => void;
   onNoShow?: (id: number, name: string) => void;
@@ -1703,14 +1770,10 @@ function CandidateList({
                       {batchAssignments[c.id] && (
                         <span className="text-[9px] font-bold px-1 py-0 rounded bg-emerald-100 text-emerald-700">{batchAssignments[c.id]}</span>
                       )}
-                      {c.clientShortCode && (
-                        <span
-                          className="text-[9px] font-bold px-1 py-0 rounded"
-                          style={{ backgroundColor: (c.clientColor || "#6366f1") + "20", color: c.clientColor || "#6366f1" }}
-                        >{c.clientShortCode}</span>
-                      )}
+
                     </div>
                     <p className="text-[10px] text-muted-foreground">{c.email || "—"}</p>
+                    <CandidateAssignmentBadge candidate={c} />
                   </div>
                 </div>
               </td>
@@ -1726,6 +1789,7 @@ function CandidateList({
               </td>
               <td className="px-4 py-3">
                 <div className="flex items-center gap-1">
+                  {onAssignClient && <button onClick={e => { e.stopPropagation(); onAssignClient(c.id); }} className="p-1 rounded hover:bg-indigo-50 text-indigo-600" title="Assign or change client tag" aria-label={`Assign client to ${c.name}`}><Building2 className="h-3.5 w-3.5" /></button>}
                   {/* No Show — shown for interview_scheduled candidates */}
                   {c.status === "interview_scheduled" && (
                     <button

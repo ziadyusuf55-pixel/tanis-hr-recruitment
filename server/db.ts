@@ -17,6 +17,11 @@ import {
   users,
 } from "../drizzle/schema";
 import { ENV } from "./_core/env";
+import {
+  bulkAssignCandidates, candidateAssignmentLookup, candidateAssignmentOptions,
+  EMPTY_CANDIDATE_ASSIGNMENT, hasCandidateAssignmentPatch, validateCandidateAssignment,
+  type BulkAssignClientInput,
+} from "./candidateAssignments";
 
 let _db: ReturnType<typeof drizzle> | null = null;
 let _pool: import("mysql2/promise").Pool | null = null;
@@ -207,7 +212,7 @@ export async function applyPendingHubPromotion(openId: string, email: string | n
 export async function listCandidates() {
   const db = await getDb();
   if (!db) return [];
-  const { clients } = await import("../drizzle/schema");
+  const { clients, campaigns, clientPositions } = await import("../drizzle/schema");
   const rows = await db
     .select({
       id: candidates.id,
@@ -232,6 +237,10 @@ export async function listCandidates() {
       meetLink: candidates.meetLink,
       teamsLink: candidates.teamsLink,
       targetClientId: candidates.targetClientId,
+      targetCampaignId: candidates.targetCampaignId,
+      targetPositionId: candidates.targetPositionId,
+      targetCampaignName: campaigns.name,
+      targetPositionName: clientPositions.name,
       createdAt: candidates.createdAt,
       updatedAt: candidates.updatedAt,
       clientName: clients.name,
@@ -240,6 +249,8 @@ export async function listCandidates() {
     })
     .from(candidates)
     .leftJoin(clients, eq(candidates.targetClientId, clients.id))
+    .leftJoin(campaigns, and(eq(candidates.targetCampaignId, campaigns.id), eq(campaigns.clientId, candidates.targetClientId)))
+    .leftJoin(clientPositions, and(eq(candidates.targetPositionId, clientPositions.id), eq(clientPositions.clientId, candidates.targetClientId)))
     .orderBy(desc(candidates.createdAt));
   return rows;
 }
@@ -247,7 +258,7 @@ export async function listCandidates() {
 export async function getCandidateById(id: number) {
   const db = await getDb();
   if (!db) return undefined;
-  const { clients } = await import("../drizzle/schema");
+  const { clients, campaigns, clientPositions } = await import("../drizzle/schema");
   const result = await db
     .select({
       id: candidates.id,
@@ -272,6 +283,10 @@ export async function getCandidateById(id: number) {
       meetLink: candidates.meetLink,
       teamsLink: candidates.teamsLink,
       targetClientId: candidates.targetClientId,
+      targetCampaignId: candidates.targetCampaignId,
+      targetPositionId: candidates.targetPositionId,
+      targetCampaignName: campaigns.name,
+      targetPositionName: clientPositions.name,
       createdAt: candidates.createdAt,
       updatedAt: candidates.updatedAt,
       clientName: clients.name,
@@ -280,9 +295,23 @@ export async function getCandidateById(id: number) {
     })
     .from(candidates)
     .leftJoin(clients, eq(candidates.targetClientId, clients.id))
+    .leftJoin(campaigns, and(eq(candidates.targetCampaignId, campaigns.id), eq(campaigns.clientId, candidates.targetClientId)))
+    .leftJoin(clientPositions, and(eq(candidates.targetPositionId, clientPositions.id), eq(clientPositions.clientId, candidates.targetClientId)))
     .where(eq(candidates.id, id))
     .limit(1);
   return result[0] ?? undefined;
+}
+
+export async function getCandidateAssignmentOptions() {
+  const db = await getDb();
+  if (!db) return { clients: [], campaigns: [], positions: [] };
+  return candidateAssignmentOptions(db);
+}
+
+export async function bulkAssignClient(input: BulkAssignClientInput, performedBy?: string) {
+  const db = await getDb();
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database not available" });
+  return bulkAssignCandidates(db, input, performedBy);
 }
 
 export async function createCandidate(data: {
@@ -297,27 +326,31 @@ export async function createCandidate(data: {
   location?: string;
   source?: "linkedin" | "email" | "referral" | "walk_in" | "other";
   wave?: number;
-  targetClientId?: number;
+  targetClientId?: number | null;
+  targetCampaignId?: number | null;
+  targetPositionId?: number | null;
 }) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   const now = Date.now();
-  const result = await db.insert(candidates).values({
-    name: data.name,
-    email: data.email,
-    phone: data.phone ?? null,
-    positionApplied: data.positionApplied ?? "Call Center Agent",
-    resumeLink: data.resumeLink ?? null,
-    notes: data.notes ?? null,
-    status: data.status ?? "applied",
-    appliedAt: now,
-    age: data.age ?? null,
-    location: data.location ?? null,
-    source: data.source ?? null,
-    wave: data.wave ?? null,
-    targetClientId: data.targetClientId ?? null,
+  return db.transaction(async (tx) => {
+    const assignment = await validateCandidateAssignment(data, EMPTY_CANDIDATE_ASSIGNMENT, candidateAssignmentLookup(tx));
+    return tx.insert(candidates).values({
+      name: data.name,
+      email: data.email,
+      phone: data.phone ?? null,
+      positionApplied: data.positionApplied ?? "Call Center Agent",
+      resumeLink: data.resumeLink ?? null,
+      notes: data.notes ?? null,
+      status: data.status ?? "applied",
+      appliedAt: now,
+      age: data.age ?? null,
+      location: data.location ?? null,
+      source: data.source ?? null,
+      wave: data.wave ?? null,
+      ...assignment,
+    });
   });
-  return result;
 }
 
 export async function updateCandidate(
@@ -338,6 +371,8 @@ export async function updateCandidate(
     screeningNotes?: string | null;
     wave?: number | null;
     targetClientId?: number | null;
+    targetCampaignId?: number | null;
+    targetPositionId?: number | null;
     cvUrl?: string | null;
     cvFileName?: string | null;
     callAttempts?: number;
@@ -345,7 +380,18 @@ export async function updateCandidate(
 ) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  await db.update(candidates).set(data).where(eq(candidates.id, id));
+  if (!hasCandidateAssignmentPatch(data)) {
+    await db.update(candidates).set(data).where(eq(candidates.id, id));
+    return;
+  }
+  await db.transaction(async (tx) => {
+    const [current] = await tx.select({ targetClientId: candidates.targetClientId,
+      targetCampaignId: candidates.targetCampaignId, targetPositionId: candidates.targetPositionId })
+      .from(candidates).where(eq(candidates.id, id)).for("update").limit(1);
+    if (!current) throw new TRPCError({ code: "NOT_FOUND", message: "Candidate not found" });
+    const assignment = await validateCandidateAssignment(data, current, candidateAssignmentLookup(tx));
+    await tx.update(candidates).set({ ...data, ...assignment }).where(eq(candidates.id, id));
+  });
 }
 
 export async function updateCandidateStatus(id: number, status: PipelineStage) {

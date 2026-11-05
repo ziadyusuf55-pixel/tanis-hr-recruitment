@@ -1,5 +1,7 @@
 import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
+import { CandidateAssignmentFields, EMPTY_CANDIDATE_ASSIGNMENT, type CandidateAssignmentValue } from "@/components/CandidateAssignmentFields";
+import { CandidateAssignmentBadge } from "@/components/CandidateAssignmentBadge";
 import { useState } from "react";
 import { useParams, useLocation } from "wouter";
 import { Button } from "@/components/ui/button";
@@ -75,7 +77,7 @@ import { toast } from "sonner";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type CandidateEditForm = {
+type CandidateEditForm = CandidateAssignmentValue & {
   name: string;
   email: string;
   phone: string;
@@ -88,7 +90,6 @@ type CandidateEditForm = {
   location: string;
   source: string;
   wave: string;
-  targetClientId: string;
   voiceNoteRating: number | null;
   screeningNotes: string;
 };
@@ -228,7 +229,6 @@ export default function CandidateDetail() {
   const id = parseInt(params.id ?? "0");
   const [, navigate] = useLocation();
   const { user } = useAuth();
-  const { data: clientsList = [] } = trpc.clients.list.useQuery();
   const utils = trpc.useUtils();
 
   const { data: candidate, isLoading } = trpc.candidates.get.useQuery({ id });
@@ -359,7 +359,7 @@ export default function CandidateDetail() {
     location: "",
     source: "",
     wave: "",
-    targetClientId: "",
+    ...EMPTY_CANDIDATE_ASSIGNMENT,
     voiceNoteRating: null,
     screeningNotes: "",
   });
@@ -389,6 +389,8 @@ export default function CandidateDetail() {
       source: (c.source as string) ?? "",
       wave: c.wave != null ? String(c.wave) : "",
       targetClientId: c.targetClientId != null ? String(c.targetClientId) : "",
+      targetCampaignId: c.targetCampaignId != null ? String(c.targetCampaignId) : "",
+      targetPositionId: c.targetPositionId != null ? String(c.targetPositionId) : "",
       voiceNoteRating: (c.voiceNoteRating as number | null) ?? null,
       screeningNotes: (c.screeningNotes as string) ?? "",
     });
@@ -420,7 +422,11 @@ export default function CandidateDetail() {
       location: editForm.location.trim() || null,
       source: (editForm.source as "linkedin" | "email" | "referral" | "walk_in" | "other") || null,
       wave: waveNum,
-      targetClientId: editForm.targetClientId ? parseInt(editForm.targetClientId) : null,
+      ...(["owner", "admin", "hr", "manager"].includes(String(user?.role ?? "")) ? {
+        targetClientId: editForm.targetClientId ? parseInt(editForm.targetClientId) : null,
+        targetCampaignId: editForm.targetCampaignId ? Number(editForm.targetCampaignId) : null,
+        targetPositionId: editForm.targetPositionId ? Number(editForm.targetPositionId) : null,
+      } : {}),
       voiceNoteRating: editForm.voiceNoteRating,
       screeningNotes: editForm.screeningNotes.trim() || null,
     });
@@ -811,14 +817,7 @@ export default function CandidateDetail() {
             ) : null} />
             <InfoRow label="Age" value={c.age != null ? `${c.age} years` : null} />
             <InfoRow label="Location" value={c.location as string | null} />
-            {(c as any).clientName && (
-              <InfoRow label="Client" value={
-                <span className="inline-flex items-center text-xs font-medium px-1.5 py-0.5 rounded"
-                  style={{ backgroundColor: (((c as any).clientColor as string) || "#6366f1") + "20", color: ((c as any).clientColor as string) || "#6366f1" }}>
-                  {(c as any).clientName as string}
-                </span>
-              } />
-            )}
+            {candidate.clientName && <InfoRow label="Recruiting for" value={<CandidateAssignmentBadge candidate={candidate} />} />}
             {c.wave != null && (
               <InfoRow label="Wave" value={
                 <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-xs font-semibold bg-indigo-100 text-indigo-700 border border-indigo-200">
@@ -1358,18 +1357,7 @@ export default function CandidateDetail() {
                   <Label>Wave <span className="text-muted-foreground text-xs">(optional)</span></Label>
                   <Input type="number" min={1} placeholder="e.g. 1" value={editForm.wave} onChange={(e) => setEditForm({ ...editForm, wave: e.target.value })} />
                 </div>
-                <div className="space-y-1.5">
-                  <Label>Target Client <span className="text-muted-foreground text-xs">(optional)</span></Label>
-                  <Select value={editForm.targetClientId || "none"} onValueChange={(v) => setEditForm({ ...editForm, targetClientId: v === "none" ? "" : v })}>
-                    <SelectTrigger><SelectValue placeholder="Which client?" /></SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="none">— Not specified —</SelectItem>
-                      {(clientsList as Array<{ id: number; name: string }>).map((cl) => (
-                        <SelectItem key={cl.id} value={String(cl.id)}>{cl.name}</SelectItem>
-                      ))}
-                    </SelectContent>
-                  </Select>
-                </div>
+                <CandidateAssignmentFields value={editForm} onChange={v => setEditForm(prev => ({ ...prev, ...v }))} disabled={!["owner", "admin", "hr", "manager"].includes(String(user?.role ?? ""))} />
                 <div className="space-y-1.5">
                   <Label>CV / Resume Link</Label>
                   <Input placeholder="https://..." value={editForm.resumeLink} onChange={(e) => setEditForm({ ...editForm, resumeLink: e.target.value })} />
