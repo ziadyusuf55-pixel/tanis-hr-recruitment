@@ -9201,7 +9201,7 @@ const AUX_MAX_OPEN_MS = 12 * 60 * 60 * 1000;
 const AUX_MIN_DURATION_MS = 30 * 1000;
 /** Shifts open longer than scheduledHours + 2 h are auto-closed (Batch 20b). Auto-closed entries
  *  are flagged with autoClosedAt and appear in the "Needs Review" tab for admin correction. */
-const SHIFT_GRACE_MS = 2 * 60 * 60 * 1000;
+const SHIFT_GRACE_MS = 60 * 60 * 1000; // 60 min grace after scheduled end
 
 async function assertTimeTrackingAccess(traineeCode: string) {
   const { getAgentTimeTrackingAccess } = await import("./db");
@@ -9263,13 +9263,14 @@ async function closeStaleOpenShifts(traineeCode: string) {
     .where(eq(workforceAgents.traineeCode, traineeCode)).limit(1);
   const dailyHrs = shiftHoursPerDay(agent?.shiftHours ?? null);
   // Use scheduled hours + 2h grace; if no schedule configured, fall back to 12h
-  const maxOpenMs = dailyHrs > 0 ? (dailyHrs * 3600000) + SHIFT_GRACE_MS : AUX_MAX_OPEN_MS;
+  const DEFAULT_SHIFT_MS = 9 * 3600000; // 9h default when no schedule configured
+    const maxOpenMs = dailyHrs > 0 ? (dailyHrs * 3600000) + SHIFT_GRACE_MS : DEFAULT_SHIFT_MS + SHIFT_GRACE_MS;
   const stale = await db.select().from(agentShifts)
     .where(and(eq(agentShifts.traineeCode, traineeCode), isNull(agentShifts.clockOut)));
   for (const shift of stale) {
     if (now - shift.clockIn < maxOpenMs) continue; // still within grace
     // Cap endTime at clockIn + scheduled shift duration (without grace)
-    const capMs = dailyHrs > 0 ? dailyHrs * 3600000 : AUX_MAX_OPEN_MS;
+    const capMs = dailyHrs > 0 ? dailyHrs * 3600000 : DEFAULT_SHIFT_MS;
     const clockOut = shift.clockIn + capMs;
     const durMs = capMs;
     // Close any open AUX entries for this shift too, capped at the shift's clockOut
@@ -9627,7 +9628,7 @@ const timeTrackingRouter = router({
 
   /** Admin: clock an agent out (forgot to clock out). Ends any open AUX too. Audited. */
   adminClockOut: opsWriteProcedure
-    .input(z.object({ shiftId: z.number().int().positive(), at: z.number().optional() }))
+    .input(z.object({ shiftId: z.number().int().positive(), at: z.number().optional(), reason: z.string().min(1, "Edit reason is required").max(500).default("Admin clock-out") }))
     .mutation(async ({ ctx, input }) => {
       const { agentShifts, agentAuxLogs } = await import("../drizzle/schema");
       const { getDb } = await import("./db");
@@ -9641,7 +9642,7 @@ const timeTrackingRouter = router({
       for (const a of open) await db.update(agentAuxLogs).set({ endTime: at, durationMs: Math.max(0, at - a.startTime) }).where(eq(agentAuxLogs.id, a.id));
       await db.update(agentShifts).set({ clockOut: at, durationMs: Math.max(0, at - shift.clockIn) }).where(eq(agentShifts.id, shift.id));
       await syncPresenceFromState(shift.traineeCode, null);
-      await auditEntry(ctx.user, "admin_clock_out", "agent_shift", String(shift.id), JSON.stringify({ traineeCode: shift.traineeCode, at }));
+      await auditEntry(ctx.user, "admin_clock_out", "agent_shift", String(shift.id), JSON.stringify({ traineeCode: shift.traineeCode, before: { clockOut: null, durationMs: null }, at, reason: input.reason }));
       return { ok: true };
     }),
 
@@ -10204,7 +10205,7 @@ const timeTrackingRouter = router({
         .leftJoin(campaigns, eq(campaigns.id, workforceAgents.campaignId))
         .leftJoin(clients, eq(clients.id, campaigns.clientId))
         .where(and(
-          isNotNull(agentShifts.autoClosedAt),
+          or(isNotNull(agentShifts.autoClosedAt), gte(agentShifts.durationMs, 39600000)),
           gte(agentShifts.clockIn, fromMs), lt(agentShifts.clockIn, toMs),
           notDemo
         ))
@@ -10312,20 +10313,25 @@ const timeTrackingRouter = router({
         const id = Number(al.targetId);
         if (al.targetType === "agent_aux_log" && (al.action === "update_aux") && !auxEdits.has(id)) {
           let origVal = "";
+          let reason = "";
           try {
             const d = JSON.parse(al.detail ?? "{}");
             if (d.before?.durationMs != null) origVal = String(Math.round(d.before.durationMs / 1000));
             else if (d.before?.endTime != null && d.before?.startTime != null) origVal = String(Math.round((d.before.endTime - d.before.startTime) / 1000));
+            if (d.reason) reason = d.reason;
           } catch {}
-          auxEdits.set(id, { edited: true, originalValue: origVal, editReason: "", editedBy: al.actorName });
+          auxEdits.set(id, { edited: true, originalValue: origVal, editReason: reason, editedBy: al.actorName });
         }
         if (al.targetType === "agent_shift" && ((al.action === "admin_clock_out" || al.action === "update_shift")) && !shiftEdits.has(id)) {
           let origVal = "";
+          let reason = "";
           try {
             const d = JSON.parse(al.detail ?? "{}");
-            if (d.at) origVal = fmtET(d.at);
+            if (d.before?.clockOut != null) origVal = fmtET(d.before.clockOut);
+            else if (d.at) origVal = fmtET(d.at);
+            if (d.reason) reason = d.reason;
           } catch {}
-          shiftEdits.set(id, { edited: true, originalValue: origVal, editReason: "", editedBy: al.actorName });
+          shiftEdits.set(id, { edited: true, originalValue: origVal, editReason: reason, editedBy: al.actorName });
         }
       }
 
@@ -10398,8 +10404,9 @@ const timeTrackingRouter = router({
           if (dayShifts.length > 0) {
             // One DAY row per shift on this day
             for (const sh of dayShifts) {
-              const shiftMs = sh.clockOut ? Math.max(0, sh.clockOut - sh.clockIn) : 0;
-              const shiftMin = Math.round(shiftMs / 60000);
+              const isOpen = !sh.clockOut;
+              const shiftMs = sh.clockOut ? Math.max(0, sh.clockOut - sh.clockIn) : null;
+              const shiftMin = shiftMs != null ? Math.round(shiftMs / 60000) : null;
               // Sum AUX for this shift (AUX that falls within shift boundaries)
               let auxTotalMs = 0;
               for (const a of dayAux) {
@@ -10409,9 +10416,9 @@ const timeTrackingRouter = router({
                 }
               }
               const auxMin = Math.round(auxTotalMs / 60000);
-              const workedMin = Math.max(0, shiftMin - auxMin);
+              const workedMin = shiftMin != null ? Math.max(0, shiftMin - auxMin) : null;
               const ptoMin = isPto ? scheduledMin : 0;
-              const unpaidMin = Math.max(0, scheduledMin - workedMin - ptoMin);
+              const unpaidMin = workedMin != null ? Math.max(0, scheduledMin - workedMin - ptoMin) : null;
               const status = sh.autoClosedAt ? "auto-closed" : sh.clockOut ? "closed" : "open";
               const se = shiftEdits.get(sh.id);
               const exc = excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 };
@@ -10423,30 +10430,54 @@ const timeTrackingRouter = router({
                 esc(""), esc(""), esc(""),
                 esc(status),
                 esc(""),
-                esc(String(scheduledMin)), esc(String(shiftMin)), esc(String(auxMin)), esc(String(workedMin)),
-                esc(String(ptoMin)), esc(String(unpaidMin)),
+                esc(String(scheduledMin)), esc(shiftMin != null ? String(shiftMin) : ""), esc(String(auxMin)), esc(workedMin != null ? String(workedMin) : ""),
+                esc(String(ptoMin)), esc(unpaidMin != null ? String(unpaidMin) : ""),
                 esc(String(exc.lateMins || "")), esc(String(exc.earlyMins || "")),
                 esc(se?.edited ? "Y" : "N"), esc(se?.originalValue ?? ""), esc(se?.editReason ?? ""), esc(se?.editedBy ?? "")
               ].join(","));
             }
           } else {
-            // No shift — absent day or PTO-only day
-            const ptoMin = isPto ? scheduledMin : 0;
-            const unpaidMin = Math.max(0, scheduledMin - ptoMin);
-            const exc = excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 };
-            csvLines.push([
-              esc("DAY"), esc(""), esc(agent.traineeCode),
-              esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
-              esc(dateKey),
-              esc(""), esc(""),
-              esc(""), esc(""), esc(""),
-              esc(isOffDay ? "" : "absent"),
-              esc(""),
-              esc(String(isOffDay ? 0 : scheduledMin)), esc("0"), esc("0"), esc("0"),
-              esc(String(ptoMin)), esc(String(unpaidMin)),
-              esc(String(exc.lateMins || "")), esc(String(exc.earlyMins || "")),
-              esc("N"), esc(""), esc(""), esc("")
-            ].join(","));
+            // No shift on this day.
+            // Skip absent rows when: Scheduled = 0 (no schedule set), weekends/off-days,
+            // or dates before the agent's start date.
+            // Only emit PTO days if the agent has a schedule and PTO is approved.
+            if (scheduledMin === 0) continue; // no schedule configured → no absent row
+            if (isOffDay) continue; // weekend / off day → skip
+            // PTO-only day
+            if (isPto) {
+              const ptoMin = scheduledMin;
+              const stableId = "abs-" + Buffer.from(agent.traineeCode + ":" + dateKey).toString("base64url").slice(0, 12);
+              csvLines.push([
+                esc("DAY"), esc(stableId), esc(agent.traineeCode),
+                esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
+                esc(dateKey),
+                esc(""), esc(""),
+                esc(""), esc(""), esc(""),
+                esc("pto"),
+                esc(""),
+                esc(String(scheduledMin)), esc(""), esc("0"), esc(""),
+                esc(String(ptoMin)), esc("0"),
+                esc(""), esc(""),
+                esc("N"), esc(""), esc(""), esc("")
+              ].join(","));
+            } else {
+              // Absent row — agent was scheduled but didn't show
+              const stableId = "abs-" + Buffer.from(agent.traineeCode + ":" + dateKey).toString("base64url").slice(0, 12);
+              const exc = excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 };
+              csvLines.push([
+                esc("DAY"), esc(stableId), esc(agent.traineeCode),
+                esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
+                esc(dateKey),
+                esc(""), esc(""),
+                esc(""), esc(""), esc(""),
+                esc("absent"),
+                esc(""),
+                esc(String(scheduledMin)), esc(""), esc("0"), esc(""),
+                esc("0"), esc(String(scheduledMin)),
+                esc(String(exc.lateMins || "")), esc(String(exc.earlyMins || "")),
+                esc("N"), esc(""), esc(""), esc("")
+              ].join(","));
+            }
           }
 
           // AUX rows for this day

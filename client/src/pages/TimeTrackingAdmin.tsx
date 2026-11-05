@@ -156,6 +156,12 @@ export default function TimeTrackingAdmin() {
   const [exportFrom, setExportFrom] = useState(() => etMonthKey() + "-01");
   const [exportTo, setExportTo] = useState(() => etDateKey());
 
+  // ── AUX editing ──
+  const [editingAux, setEditingAux] = useState<{ id: number; startTime: number; endTime: number } | null>(null);
+  const [auxEditStart, setAuxEditStart] = useState("");
+  const [auxEditEnd, setAuxEditEnd] = useState("");
+  const [auxEditReason, setAuxEditReason] = useState("");
+
   // Compute from/to for the selected month
   const hoursFrom = hoursMonth + "-01";
   const hoursTo = (() => {
