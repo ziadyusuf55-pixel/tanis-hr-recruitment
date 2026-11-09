@@ -1,3 +1,4 @@
+import React from "react";
 import { useState } from "react";
 import { etDateKey, etMonthKey, etToInput, etFromInput, fmtEtTime, fmtEtDateTime, fmtEtDate, fmtEtFull, TT_TZ_LABEL } from "@/lib/tz";
 import { trpc } from "@/lib/trpc";
@@ -162,6 +163,28 @@ export default function TimeTrackingAdmin() {
   const [auxEditEnd, setAuxEditEnd] = useState("");
   const [auxEditReason, setAuxEditReason] = useState("");
 
+  // ── Live Operations ──
+  const [liveCampaignId, setLiveCampaignId] = useState<number | null>(null);
+  const [showScheduleEditor, setShowScheduleEditor] = useState(false);
+  type ScheduleBreak = { label: string; start: string; end: string; required: boolean };
+  type ScheduleForm = { shiftStart: string; shiftEnd: string; gracePeriodMin: number; breaks: ScheduleBreak[] };
+  const [scheduleForm, setScheduleForm] = useState<ScheduleForm>({ shiftStart: "09:00", shiftEnd: "17:00", gracePeriodMin: 5, breaks: [] });
+  const { data: liveCampaigns = [] } = trpc.timeTracking.campaignsWithSchedule.useQuery(undefined, { enabled: tab === "live" });
+  const { data: liveData } = trpc.timeTracking.liveOperations.useQuery({ campaignId: liveCampaignId! }, { refetchInterval: 30000, enabled: tab === "live" && liveCampaignId != null });
+  const { data: campScheduleData } = trpc.timeTracking.getCampaignSchedule.useQuery({ campaignId: liveCampaignId! }, { enabled: tab === "live" && liveCampaignId != null });
+  const updateSchedule = trpc.timeTracking.updateCampaignSchedule.useMutation({
+    onSuccess: () => { toast.success("Schedule saved"); utils.timeTracking.invalidate(); setShowScheduleEditor(false); },
+    onError: (e: { message: string }) => toast.error(e.message),
+  });
+  // Load campaign schedule into form when selected
+  const loadedScheduleRef = React.useRef<number | null>(null);
+  if (campScheduleData && liveCampaignId !== loadedScheduleRef.current) {
+    loadedScheduleRef.current = liveCampaignId;
+    const s = campScheduleData.schedule as ScheduleForm | null;
+    if (s) setScheduleForm(s);
+    else setScheduleForm({ shiftStart: "09:00", shiftEnd: "17:00", gracePeriodMin: 5, breaks: [] });
+  }
+
   // Compute from/to for the selected month
   const hoursFrom = hoursMonth + "-01";
   const hoursTo = (() => {
@@ -282,6 +305,10 @@ export default function TimeTrackingAdmin() {
           <TabsTrigger value="review" className="gap-1.5">
             <Eye className="w-3.5 h-3.5" /> Needs Review
             {(reviewAux.length + reviewShifts.length > 0) && <Badge variant="destructive" className="ml-1 text-[10px] px-1.5 py-0">{reviewAux.length + reviewShifts.length}</Badge>}
+          </TabsTrigger>
+          <TabsTrigger value="live" className="gap-1.5">
+            <Activity className="w-3.5 h-3.5" /> Live Ops
+            {liveData?.agents?.some((a: { alerts: string[] }) => a.alerts.length > 0) && <span className="ml-1 w-2 h-2 rounded-full bg-red-500 animate-pulse" />}
           </TabsTrigger>
         </TabsList>
 
@@ -1079,6 +1106,177 @@ export default function TimeTrackingAdmin() {
               </CardContent>
             </Card>
           )}
+        </TabsContent>
+
+        {/* ── LIVE OPERATIONS ─────────────────────────────────────────── */}
+        <TabsContent value="live" className="mt-4">
+          {/* Campaign selector */}
+          <div className="flex items-center gap-3 mb-4 flex-wrap">
+            <select
+              value={liveCampaignId ?? ""}
+              onChange={e => { setLiveCampaignId(Number(e.target.value) || null); setShowScheduleEditor(false); loadedScheduleRef.current = null; }}
+              className="border rounded-md px-3 py-1.5 text-sm bg-background"
+            >
+              <option value="">Select campaign…</option>
+              {(liveCampaigns as Array<{ id: number; name: string; clientName: string | null; schedule: unknown }>).map(c => (
+                <option key={c.id} value={c.id}>{c.clientName ? c.clientName + " — " : ""}{c.name}{c.schedule ? " ✓" : ""}</option>
+              ))}
+            </select>
+            {liveCampaignId != null && (
+              <Button variant="outline" size="sm" onClick={() => setShowScheduleEditor(!showScheduleEditor)}>
+                {showScheduleEditor ? "Cancel" : (campScheduleData?.schedule ? "Edit Schedule" : "Configure Schedule")}
+              </Button>
+            )}
+            {liveData && <span className="text-xs text-muted-foreground ml-auto">Last updated: {new Date(liveData.now as number).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit" })} ET</span>}
+          </div>
+
+          {/* Schedule editor */}
+          {showScheduleEditor && liveCampaignId != null && (
+            <Card className="mb-4">
+              <CardContent className="pt-4 space-y-3">
+                <h3 className="text-sm font-semibold">Campaign Schedule (times in US Eastern)</h3>
+                <div className="grid grid-cols-3 gap-3">
+                  <label className="text-xs">
+                    Shift Start
+                    <input type="time" value={scheduleForm.shiftStart} onChange={e => setScheduleForm(p => ({ ...p, shiftStart: e.target.value }))} className="block w-full border rounded px-2 py-1 mt-0.5 text-sm" />
+                  </label>
+                  <label className="text-xs">
+                    Shift End
+                    <input type="time" value={scheduleForm.shiftEnd} onChange={e => setScheduleForm(p => ({ ...p, shiftEnd: e.target.value }))} className="block w-full border rounded px-2 py-1 mt-0.5 text-sm" />
+                  </label>
+                  <label className="text-xs">
+                    Grace (min)
+                    <input type="number" min={0} max={60} value={scheduleForm.gracePeriodMin} onChange={e => setScheduleForm(p => ({ ...p, gracePeriodMin: Number(e.target.value) }))} className="block w-full border rounded px-2 py-1 mt-0.5 text-sm" />
+                  </label>
+                </div>
+                <div>
+                  <div className="flex items-center justify-between mb-1">
+                    <span className="text-xs font-medium">Break Windows</span>
+                    <Button variant="ghost" size="sm" className="h-6 text-xs" onClick={() => setScheduleForm(p => ({ ...p, breaks: [...p.breaks, { label: "Break", start: "12:00", end: "12:30", required: true }] }))}>+ Add Break</Button>
+                  </div>
+                  {scheduleForm.breaks.map((b, i) => (
+                    <div key={i} className="grid grid-cols-[1fr_auto_auto_auto_auto] gap-2 items-end mb-1">
+                      <input placeholder="Label" value={b.label} onChange={e => { const br = [...scheduleForm.breaks]; br[i] = { ...br[i], label: e.target.value }; setScheduleForm(p => ({ ...p, breaks: br })); }} className="border rounded px-2 py-1 text-sm" />
+                      <input type="time" value={b.start} onChange={e => { const br = [...scheduleForm.breaks]; br[i] = { ...br[i], start: e.target.value }; setScheduleForm(p => ({ ...p, breaks: br })); }} className="border rounded px-2 py-1 text-sm" />
+                      <input type="time" value={b.end} onChange={e => { const br = [...scheduleForm.breaks]; br[i] = { ...br[i], end: e.target.value }; setScheduleForm(p => ({ ...p, breaks: br })); }} className="border rounded px-2 py-1 text-sm" />
+                      <label className="flex items-center gap-1 text-xs"><input type="checkbox" checked={b.required} onChange={e => { const br = [...scheduleForm.breaks]; br[i] = { ...br[i], required: e.target.checked }; setScheduleForm(p => ({ ...p, breaks: br })); }} /> Req</label>
+                      <Button variant="ghost" size="sm" className="h-7 w-7 p-0 text-red-500" onClick={() => setScheduleForm(p => ({ ...p, breaks: p.breaks.filter((_, j) => j !== i) }))}>✕</Button>
+                    </div>
+                  ))}
+                </div>
+                <div className="flex gap-2">
+                  <Button size="sm" onClick={() => updateSchedule.mutate({ campaignId: liveCampaignId, schedule: scheduleForm })} disabled={updateSchedule.isPending}>
+                    {updateSchedule.isPending ? "Saving…" : "Save Schedule"}
+                  </Button>
+                  {campScheduleData?.schedule && (
+                    <Button variant="destructive" size="sm" onClick={() => { if (confirm("Remove this campaign's schedule?")) updateSchedule.mutate({ campaignId: liveCampaignId, schedule: null }); }}>
+                      Remove Schedule
+                    </Button>
+                  )}
+                </div>
+              </CardContent>
+            </Card>
+          )}
+
+          {/* Schedule summary bar */}
+          {campScheduleData?.schedule && !showScheduleEditor && liveCampaignId != null && (() => {
+            const s = campScheduleData.schedule as ScheduleForm;
+            return (
+              <div className="text-xs text-muted-foreground mb-3 bg-muted/50 rounded px-3 py-1.5">
+                <strong>Schedule:</strong> {s.shiftStart} – {s.shiftEnd} ET
+                {s.breaks.length > 0 && <> · Breaks: {s.breaks.map(b => b.label + " " + b.start + "–" + b.end).join(", ")}</>}
+                {" "}· Grace: {s.gracePeriodMin} min
+              </div>
+            );
+          })()}
+
+          {/* Live operations grid */}
+          {liveData && liveData.agents && (liveData.agents as Array<{ traineeCode: string; fullName: string; jobTitle: string | null; status: string; clockIn: number | null; clockOut: number | null; breakType: string | null; breakStart: number | null; breakScheduled: boolean; alerts: string[]; isOffDay: boolean }>).length > 0 ? (() => {
+            type LiveAgent = { traineeCode: string; fullName: string; jobTitle: string | null; status: string; clockIn: number | null; clockOut: number | null; breakType: string | null; breakStart: number | null; breakScheduled: boolean; alerts: string[]; isOffDay: boolean };
+            const agents = liveData.agents as LiveAgent[];
+            const statusStyles: Record<string, string> = {
+              working: "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-400",
+              on_break: "bg-blue-50 text-blue-700 dark:bg-blue-950/30 dark:text-blue-400",
+              late: "bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400",
+              absent: "bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-400",
+              day_off: "bg-slate-50 text-slate-500 dark:bg-slate-800/30 dark:text-slate-500",
+              off_shift: "bg-slate-50 text-slate-500 dark:bg-slate-800/30 dark:text-slate-500",
+              not_started: "bg-slate-50 text-slate-600 dark:bg-slate-800/30 dark:text-slate-400",
+              overtime: "bg-purple-50 text-purple-700 dark:bg-purple-950/30 dark:text-purple-400",
+              early_departure: "bg-amber-50 text-amber-700 dark:bg-amber-950/30 dark:text-amber-400",
+              no_schedule: "bg-slate-50 text-slate-400 dark:bg-slate-800/30 dark:text-slate-500",
+            };
+            const statusLabels: Record<string, string> = {
+              working: "Working", on_break: "On Break", late: "Late", absent: "Absent",
+              day_off: "Day Off", off_shift: "Off Shift", not_started: "Not Started",
+              overtime: "Overtime", early_departure: "Left Early", no_schedule: "No Schedule",
+            };
+            const statusDots: Record<string, string> = {
+              working: "bg-emerald-500", on_break: "bg-blue-500", late: "bg-amber-500",
+              absent: "bg-red-500", day_off: "bg-slate-300", off_shift: "bg-slate-300",
+              not_started: "bg-slate-400", overtime: "bg-purple-500", early_departure: "bg-amber-500",
+              no_schedule: "bg-slate-300",
+            };
+            // Summary counts
+            const counts: Record<string, number> = {};
+            for (const a of agents) counts[a.status] = (counts[a.status] ?? 0) + 1;
+            const alertCount = agents.filter(a => a.alerts.length > 0).length;
+            return (
+              <>
+                <div className="flex gap-3 mb-3 flex-wrap text-xs">
+                  {Object.entries(counts).map(([s, n]) => (
+                    <span key={s} className={"inline-flex items-center gap-1 px-2 py-0.5 rounded-full " + (statusStyles[s] ?? "")}><span className={"w-1.5 h-1.5 rounded-full " + (statusDots[s] ?? "")} />{statusLabels[s] ?? s}: {n}</span>
+                  ))}
+                  {alertCount > 0 && <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-400">⚠ {alertCount} alert{alertCount > 1 ? "s" : ""}</span>}
+                </div>
+                <Card>
+                  <CardContent className="pt-4">
+                    <Table>
+                      <TableHeader>
+                        <TableRow>
+                          <TableHead className="w-8"></TableHead>
+                          <TableHead>Agent</TableHead>
+                          <TableHead>Status</TableHead>
+                          <TableHead>Clock In</TableHead>
+                          <TableHead>Activity</TableHead>
+                          <TableHead>Alerts</TableHead>
+                        </TableRow>
+                      </TableHeader>
+                      <TableBody>
+                        {agents.map(a => (
+                          <TableRow key={a.traineeCode} className={a.alerts.length > 0 ? "bg-red-50/40 dark:bg-red-950/10" : ""}>
+                            <TableCell><span className={"inline-block w-2.5 h-2.5 rounded-full " + (statusDots[a.status] ?? "bg-slate-300") + (a.status === "working" ? " animate-pulse" : "")} /></TableCell>
+                            <TableCell>
+                              <div className="font-medium text-sm">{a.fullName}</div>
+                              <div className="text-[11px] text-muted-foreground font-mono">{a.traineeCode}{a.jobTitle ? " · " + a.jobTitle : ""}</div>
+                            </TableCell>
+                            <TableCell><span className={"text-xs font-medium px-2 py-0.5 rounded-full " + (statusStyles[a.status] ?? "")}>{statusLabels[a.status] ?? a.status}</span></TableCell>
+                            <TableCell className="text-sm font-mono">{a.clockIn ? fmtEtDateTime(a.clockIn) : "—"}</TableCell>
+                            <TableCell className="text-sm">
+                              {a.breakType ? (<><span className="font-medium">{a.breakType}</span>{a.breakStart ? <span className="text-muted-foreground text-xs ml-1">since {fmtEtDateTime(a.breakStart)}</span> : null}{a.breakScheduled ? <span className="text-xs text-emerald-600 ml-1">✓ scheduled</span> : a.status === "on_break" ? <span className="text-xs text-amber-600 ml-1">⚠ unscheduled</span> : null}</>) : a.status === "working" ? "On shift" : "—"}
+                            </TableCell>
+                            <TableCell>{a.alerts.length > 0 ? a.alerts.map((al, i) => <div key={i} className="text-xs text-red-600 dark:text-red-400">{al}</div>) : <span className="text-xs text-emerald-600">✓</span>}</TableCell>
+                          </TableRow>
+                        ))}
+                      </TableBody>
+                    </Table>
+                  </CardContent>
+                </Card>
+              </>
+            );
+          })() : liveCampaignId != null && !campScheduleData?.schedule ? (
+            <Card>
+              <CardContent className="pt-8 pb-8 text-center text-muted-foreground">
+                No schedule configured for this campaign. Click <strong>Configure Schedule</strong> to set shift times and break windows.
+              </CardContent>
+            </Card>
+          ) : liveCampaignId == null ? (
+            <Card>
+              <CardContent className="pt-8 pb-8 text-center text-muted-foreground">
+                Select a campaign to view live operations.
+              </CardContent>
+            </Card>
+          ) : null}
         </TabsContent>
 
         <TabsContent value="hours" className="mt-4">

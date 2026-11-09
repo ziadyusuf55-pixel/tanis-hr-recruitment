@@ -10571,6 +10571,236 @@ const timeTrackingRouter = router({
         .orderBy(agentShifts.clockIn)
         .limit(2000);
     }),
+
+  /* ══════════ LIVE OPERATIONS ══════════════════════════════════════ */
+
+  /** List campaigns eligible for time tracking, with their schedule. */
+  campaignsWithSchedule: opsReadProcedure
+    .query(async () => {
+      const { campaigns, clients } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) return [];
+      return db.select({
+        id: campaigns.id, name: campaigns.name,
+        clientName: clients.name, schedule: campaigns.schedule,
+      }).from(campaigns)
+        .leftJoin(clients, eq(clients.id, campaigns.clientId))
+        .where(eq(clients.timeTrackingEnabled, true));
+    }),
+
+  /** Read one campaign's schedule. */
+  getCampaignSchedule: opsReadProcedure
+    .input(z.object({ campaignId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const { campaigns } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) return { schedule: null };
+      const [row] = await db.select({ schedule: campaigns.schedule })
+        .from(campaigns).where(eq(campaigns.id, input.campaignId));
+      return { schedule: row?.schedule ?? null };
+    }),
+
+  /** Set or clear a campaign's schedule. */
+  updateCampaignSchedule: opsWriteProcedure
+    .input(z.object({
+      campaignId: z.number().int().positive(),
+      schedule: z.object({
+        shiftStart: z.string().regex(/^\d{2}:\d{2}$/),
+        shiftEnd: z.string().regex(/^\d{2}:\d{2}$/),
+        gracePeriodMin: z.number().int().min(0).max(60).default(5),
+        breaks: z.array(z.object({
+          label: z.string().min(1).max(100),
+          start: z.string().regex(/^\d{2}:\d{2}$/),
+          end: z.string().regex(/^\d{2}:\d{2}$/),
+          required: z.boolean().default(true),
+        })).max(10),
+      }).nullable(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { campaigns } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      await db.update(campaigns).set({ schedule: input.schedule }).where(eq(campaigns.id, input.campaignId));
+      await auditEntry(ctx.user, "update_campaign_schedule", "campaign", String(input.campaignId),
+        JSON.stringify(input.schedule));
+      return { ok: true };
+    }),
+
+  /** Live operations — real-time agent status vs schedule. */
+  liveOperations: opsReadProcedure
+    .input(z.object({ campaignId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const { agentShifts, agentAuxLogs, workforceAgents, campaigns, clients } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq, and, gte, lt, inArray, or, isNull, isNotNull } = await import("drizzle-orm");
+      const { ttDayBounds, ttDateKey: ttDateKeyFn, TIME_TRACKING_TZ } = await import("./_core/time");
+      const { shiftHoursPerDay } = await import("../shared/shiftHours");
+      const db = await getDb();
+      if (!db) return { agents: [], schedule: null, campaignName: "" };
+
+      // Campaign + schedule
+      const [camp] = await db.select({ name: campaigns.name, schedule: campaigns.schedule, clientName: clients.name })
+        .from(campaigns).leftJoin(clients, eq(clients.id, campaigns.clientId))
+        .where(eq(campaigns.id, input.campaignId));
+      if (!camp) return { agents: [], schedule: null, campaignName: "" };
+
+      const schedule = camp.schedule as {
+        shiftStart: string; shiftEnd: string; gracePeriodMin: number;
+        breaks: Array<{ label: string; start: string; end: string; required: boolean }>;
+      } | null;
+
+      // Agents
+      const notDemo = or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false));
+      const agentRows = await db.select({
+        traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName,
+        jobTitle: workforceAgents.jobTitle, offDay1: workforceAgents.offDay1,
+        offDay2: workforceAgents.offDay2,
+      }).from(workforceAgents).where(and(eq(workforceAgents.campaignId, input.campaignId), notDemo));
+      if (!agentRows.length) return { agents: [], schedule, campaignName: camp.name };
+      const codes = agentRows.map(a => a.traineeCode);
+
+      // Today's data
+      const now = Date.now();
+      const todayKey = ttDateKeyFn(now);
+      const { start: dayStart, end: dayEnd } = ttDayBounds(todayKey);
+
+      const todayShifts = await db.select().from(agentShifts).where(and(
+        inArray(agentShifts.traineeCode, codes),
+        gte(agentShifts.clockIn, dayStart), lt(agentShifts.clockIn, dayEnd)
+      ));
+      const allAux = await db.select().from(agentAuxLogs).where(and(
+        inArray(agentAuxLogs.traineeCode, codes),
+        gte(agentAuxLogs.startTime, dayStart), lt(agentAuxLogs.startTime, dayEnd)
+      ));
+
+      // Index by traineeCode
+      const shiftMap = new Map<string, typeof todayShifts>();
+      for (const s of todayShifts) { const a = shiftMap.get(s.traineeCode) ?? []; a.push(s); shiftMap.set(s.traineeCode, a); }
+      const openAuxMap = new Map<string, (typeof allAux)[0]>();
+      const closedAuxMap = new Map<string, typeof allAux>();
+      for (const a of allAux) {
+        if (!a.endTime) { openAuxMap.set(a.traineeCode, a); }
+        else { const arr = closedAuxMap.get(a.traineeCode) ?? []; arr.push(a); closedAuxMap.set(a.traineeCode, arr); }
+      }
+
+      // Time helpers
+      const toMin = (hhmm: string) => { const [h, m] = hhmm.split(":").map(Number); return h * 60 + m; };
+      const etFmt = new Intl.DateTimeFormat("en-US", { timeZone: TIME_TRACKING_TZ, hour: "2-digit", minute: "2-digit", hour12: false });
+      const nowET = etFmt.format(new Date(now)).replace(/^24:/, "00:");
+      const nowMin = toMin(nowET);
+
+      const dow = new Date(todayKey + "T12:00:00Z").getUTCDay();
+
+      const result = agentRows.map(agent => {
+        const shifts = shiftMap.get(agent.traineeCode) ?? [];
+        const latest = shifts.length ? shifts[shifts.length - 1] : null;
+        const curAux = openAuxMap.get(agent.traineeCode) ?? null;
+        const doneAux = closedAuxMap.get(agent.traineeCode) ?? [];
+        const isOffDay = dow === agent.offDay1 || dow === agent.offDay2;
+
+        let status = "off_shift";
+        const alerts: string[] = [];
+        let clockIn: number | null = null;
+        let clockOut: number | null = null;
+        let breakType: string | null = null;
+        let breakStart: number | null = null;
+        let breakScheduled = false;
+
+        if (isOffDay && !latest) {
+          status = "day_off";
+        } else if (latest) {
+          clockIn = latest.clockIn;
+          clockOut = latest.clockOut ?? null;
+          if (latest.clockOut) {
+            // Clocked out
+            if (schedule && nowMin < toMin(schedule.shiftEnd)) {
+              status = "early_departure";
+              alerts.push("Clocked out before shift end");
+            } else { status = "off_shift"; }
+          } else if (curAux) {
+            // On break
+            status = "on_break";
+            breakType = curAux.auxType.replace(/_/g, " ");
+            breakStart = curAux.startTime;
+            if (schedule) {
+              const bStartET = etFmt.format(new Date(curAux.startTime)).replace(/^24:/, "00:");
+              const bStartMin = toMin(bStartET);
+              const inWindow = schedule.breaks.some(b => bStartMin >= toMin(b.start) && bStartMin < toMin(b.end));
+              breakScheduled = inWindow;
+              if (!inWindow) alerts.push("Break outside scheduled window");
+              // Check extended break
+              for (const b of schedule.breaks) {
+                if (bStartMin >= toMin(b.start) && nowMin > toMin(b.end)) {
+                  const durMin = Math.round((now - curAux.startTime) / 60000);
+                  const windowMin = toMin(b.end) - toMin(b.start);
+                  if (durMin > windowMin + 5) alerts.push("Extended " + b.label + " (" + durMin + " min vs " + windowMin + " min window)");
+                }
+              }
+            }
+          } else {
+            status = "working";
+            if (schedule && nowMin > toMin(schedule.shiftEnd)) status = "overtime";
+            // Check late clock-in
+            if (schedule) {
+              const ciET = etFmt.format(new Date(latest.clockIn)).replace(/^24:/, "00:");
+              const lateMin = toMin(ciET) - toMin(schedule.shiftStart);
+              if (lateMin > (schedule.gracePeriodMin ?? 5)) alerts.push("Clocked in " + lateMin + " min late");
+            }
+          }
+          // Check missed required breaks
+          if (schedule && !latest.clockOut) {
+            for (const b of schedule.breaks) {
+              if (b.required && nowMin > toMin(b.end)) {
+                const allAgentAux = [...doneAux, ...(curAux ? [curAux] : [])];
+                const taken = allAgentAux.some(a => {
+                  const st = etFmt.format(new Date(a.startTime)).replace(/^24:/, "00:");
+                  return toMin(st) >= toMin(b.start) - 5 && toMin(st) < toMin(b.end) + 5;
+                });
+                if (!taken) alerts.push("Missed " + b.label + " (" + b.start + "\u2013" + b.end + ")");
+              }
+            }
+          }
+        } else if (schedule) {
+          // No shift today — should they be here?
+          if (nowMin >= toMin(schedule.shiftStart) && nowMin <= toMin(schedule.shiftEnd)) {
+            const lateMin = nowMin - toMin(schedule.shiftStart);
+            if (lateMin <= (schedule.gracePeriodMin ?? 5)) {
+              status = "late";
+              alerts.push(lateMin + " min past shift start");
+            } else {
+              status = "absent";
+              alerts.push("Not clocked in (" + lateMin + " min late)");
+            }
+          } else if (nowMin < toMin(schedule.shiftStart)) {
+            status = "not_started";
+          }
+        } else {
+          status = "no_schedule";
+        }
+
+        return {
+          traineeCode: agent.traineeCode, fullName: agent.fullName,
+          jobTitle: agent.jobTitle, status, clockIn, clockOut,
+          breakType, breakStart, breakScheduled, alerts, isOffDay,
+        };
+      });
+
+      // Sort: alerts first, then by status priority
+      const prio: Record<string, number> = { absent: 0, late: 1, on_break: 2, early_departure: 3, overtime: 4, working: 5, not_started: 6, day_off: 7, off_shift: 8, no_schedule: 9 };
+      result.sort((a, b) => {
+        if (a.alerts.length && !b.alerts.length) return -1;
+        if (!a.alerts.length && b.alerts.length) return 1;
+        return (prio[a.status] ?? 99) - (prio[b.status] ?? 99);
+      });
+
+      return { agents: result, schedule, campaignName: camp.name, now, nowET };
+    }),
 });
 
 export const appRouter = router({

@@ -3,7 +3,7 @@ import {
   index,
   mysqlEnum,
   mysqlTable,
-  text,
+  text, json,
   timestamp,
   varchar,
   bigint,
@@ -497,6 +497,7 @@ export const campaigns = mysqlTable("campaigns", {
   minHeadcount: int("minHeadcount").notNull().default(1),
   workDays: mysqlEnum("workDays", ["all", "weekdays"]).default("all").notNull(),
   notes: text("notes"),
+  schedule: json("schedule"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
