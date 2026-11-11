@@ -1789,20 +1789,20 @@ export async function listWorkforceAgentsByClient(clientId: number, includeForme
  * substring match on the client name. Returns the agent's client and whether
  * the feature is enabled for it.
  */
-export async function getAgentTimeTrackingAccess(traineeCode: string): Promise<{ allowed: boolean; clientId: number | null; clientName: string | null; positionBased: boolean }> {
+export async function getAgentTimeTrackingAccess(traineeCode: string): Promise<{ allowed: boolean; clientId: number | null; clientName: string | null; positionBased: boolean; portalMode: string; schedule: unknown }> {
   const db = await getDb();
-  if (!db) return { allowed: false, clientId: null, clientName: null, positionBased: false };
+  if (!db) return { allowed: false, clientId: null, clientName: null, positionBased: false, portalMode: "full", schedule: null };
   const { workforceAgents, campaigns, clients } = await import("../drizzle/schema");
   const rows = await db
-    .select({ clientId: clients.id, clientName: clients.name, enabled: clients.timeTrackingEnabled, isActive: clients.isActive, positionBased: clients.positionBased })
+    .select({ clientId: clients.id, clientName: clients.name, enabled: clients.timeTrackingEnabled, isActive: clients.isActive, positionBased: clients.positionBased, portalMode: clients.portalMode, schedule: workforceAgents.schedule })
     .from(workforceAgents)
     .innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
     .innerJoin(clients, eq(campaigns.clientId, clients.id))
     .where(eq(workforceAgents.traineeCode, traineeCode))
     .limit(1);
   const r = rows[0];
-  if (!r) return { allowed: false, clientId: null, clientName: null, positionBased: false };
-  return { allowed: !!r.enabled && !!r.isActive, clientId: r.clientId, clientName: r.clientName, positionBased: !!r.positionBased };
+  if (!r) return { allowed: false, clientId: null, clientName: null, positionBased: false, portalMode: "full", schedule: null };
+  return { allowed: !!r.enabled && !!r.isActive, clientId: r.clientId, clientName: r.clientName, positionBased: !!r.positionBased, portalMode: (r.portalMode as string) ?? "full", schedule: r.schedule ?? null };
 }
 
 // ─── Workforce Agents ─────────────────────────────────────────────────────────

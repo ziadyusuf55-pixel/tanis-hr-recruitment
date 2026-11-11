@@ -465,6 +465,7 @@ export const clients = mysqlTable("clients", {
   timeTrackingEnabled: boolean("timeTrackingEnabled").notNull().default(false),
   /** Position-based client (e.g. Quantum): agents are grouped by jobTitle, not by campaign. */
   positionBased: boolean("positionBased").notNull().default(false),
+  portalMode: varchar("portalMode", { length: 20 }).notNull().default("full"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
@@ -497,6 +498,7 @@ export const campaigns = mysqlTable("campaigns", {
   minHeadcount: int("minHeadcount").notNull().default(1),
   workDays: mysqlEnum("workDays", ["all", "weekdays"]).default("all").notNull(),
   notes: text("notes"),
+  manualPayroll: boolean("manualPayroll").notNull().default(false),
   schedule: json("schedule"),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),

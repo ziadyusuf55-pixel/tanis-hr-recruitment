@@ -249,6 +249,8 @@ export default function AgentPortal() {
   const [activeTab, setActiveTab] = useState<Tab>("profile");
   const [showMoreNav, setShowMoreNav] = useState(false);
   const { data: headerAuxLogs = [] } = trpc.timeTracking.myAuxLogs.useQuery({ date: localDateKey() }, { enabled: !!auxAccess?.allowed, refetchInterval: 30000 });
+  const agentSchedule = (auxAccess as { schedule?: { shiftStart: string; shiftEnd: string; gracePeriodMin?: number } } | undefined)?.schedule ?? null;
+  const { data: alarmShift } = trpc.timeTracking.myShiftToday.useQuery({ date: localDateKey() }, { enabled: !!agentSchedule, refetchInterval: 30000 });
   const headerAuxLogsTyped = headerAuxLogs as { id: number; auxType: string; startTime: number; endTime: number | null; durationMs: number | null }[];
   const headerActiveAux = headerAuxLogsTyped.find(l => !l.endTime);
   // Auto-redirect to profile if profile is incomplete
@@ -347,19 +349,24 @@ export default function AgentPortal() {
   // Primary nav (shown prominently) — 6 tabs max
   // Position-based (Quantum) agents have no CRDTS / campaign leaderboard / commission / campaign op-plan.
   const positionBased = !!auxAccess?.positionBased;
+  // ── Pre-shift alarm ──
+  const [alarmTick, setAlarmTick] = React.useState(0);
+  React.useEffect(() => { if (!agentSchedule) return; const iv = setInterval(() => setAlarmTick(t => t + 1), 60000); return () => clearInterval(iv); }, [!!agentSchedule]);
+  const portalMode = (auxAccess as { portalMode?: string } | undefined)?.portalMode ?? "full";
+  const isRestricted = portalMode === "restricted";
   const primaryNavItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: "profile",     label: "Profile",      icon: <User className="w-4 h-4" /> },
-    ...(positionBased ? [] : [{ id: "performance" as Tab, label: "Performance",  icon: <TrendingUp className="w-4 h-4" /> }]),
+    ...(positionBased || isRestricted ? [] : [{ id: "performance" as Tab, label: "Performance",  icon: <TrendingUp className="w-4 h-4" /> }]),
     { id: "payroll",     label: "Payroll",      icon: <CreditCard className="w-4 h-4" /> },
-    ...(positionBased ? [] : [{ id: "commission" as Tab,  label: "Commission",   icon: <BarChart2 className="w-4 h-4" /> }]),
+    ...(positionBased || isRestricted ? [] : [{ id: "commission" as Tab,  label: "Commission",   icon: <BarChart2 className="w-4 h-4" /> }]),
     { id: "requests",    label: "Requests",     icon: <MessageSquare className="w-4 h-4" /> },
-    { id: "notifications", label: "Alerts",      icon: <Bell className="w-4 h-4" /> },
-    { id: "documents",   label: "Documents",    icon: <FileText className="w-4 h-4" /> },
-    // AUX tracker — only visible for Quantum agents
-    ...(auxAccess?.allowed ? [{ id: "aux" as Tab, label: "AUX", icon: <Coffee className="w-4 h-4" /> }] : []),
+    ...(isRestricted ? [] : [{ id: "notifications" as Tab, label: "Alerts", icon: <Bell className="w-4 h-4" /> }]),
+    ...(isRestricted ? [] : [{ id: "documents" as Tab, label: "Documents", icon: <FileText className="w-4 h-4" /> }]),
+    // AUX tracker — only visible when time tracking is enabled
+    ...(!isRestricted && auxAccess?.allowed ? [{ id: "aux" as Tab, label: "AUX", icon: <Coffee className="w-4 h-4" /> }] : []),
   ];
   // Secondary nav (in "More" section)
-  const secondaryNavItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
+  const secondaryNavItems: { id: Tab; label: string; icon: React.ReactNode }[] = isRestricted ? [] : [
     ...(positionBased ? [] : [{ id: "opplan" as Tab,   label: "Op Plan",       icon: <LayoutGrid className="w-4 h-4" /> }]),
     { id: "academy",  label: "Tanis Academy", icon: <GraduationCap className="w-4 h-4" /> },
     { id: "payment",  label: "Payment",       icon: <Wallet className="w-4 h-4" /> },
@@ -539,6 +546,27 @@ export default function AgentPortal() {
             <button onClick={() => setActiveTab("profile")} className="text-xs px-3 py-1.5 rounded-lg font-semibold bg-amber-500 text-white hover:bg-amber-600">Complete now</button>
           </div>
         )}
+        {/* Pre-shift alarm */}
+        {agentSchedule && (() => {
+          void alarmTick; // trigger re-render
+          const etNow = new Date().toLocaleString("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", hour12: false }).replace(/^24:/, "00:");
+          const [h, m] = etNow.split(":").map(Number);
+          const nowMin = h * 60 + m;
+          const [sh, sm] = agentSchedule.shiftStart.split(":").map(Number);
+          const startMin = sh * 60 + sm;
+          const diff = startMin - nowMin;
+          const todayClockIn = (alarmShift as { clockIn?: number; clockOut?: number | null } | undefined);
+          if (todayClockIn?.clockIn && !todayClockIn?.clockOut) {
+            return <div style={{ background: "#065f46", color: "#d1fae5", padding: "8px 16px", borderRadius: 8, marginBottom: 12, fontSize: 13, fontWeight: 500, textAlign: "center" }}>✓ On shift</div>;
+          }
+          if (diff > 0 && diff <= 15) {
+            return <div style={{ background: "#92400e", color: "#fef3c7", padding: "8px 16px", borderRadius: 8, marginBottom: 12, fontSize: 13, fontWeight: 500, textAlign: "center" }}>⏰ Your shift starts in {diff} minute{diff !== 1 ? "s" : ""}</div>;
+          }
+          if (diff <= 0 && diff > -60 && !todayClockIn?.clockIn) {
+            return <div style={{ background: "#991b1b", color: "#fee2e2", padding: "8px 16px", borderRadius: 8, marginBottom: 12, fontSize: 13, fontWeight: 500, textAlign: "center" }}>⚠ Shift started {Math.abs(diff)} min ago — please clock in</div>;
+          }
+          return null;
+        })()}
         {activeTab === "profile" && <ProfileTab agent={agent} theme={theme} />}
         {activeTab === "opplan" && <OperationPlanTab theme={theme} />}
         {activeTab === "performance" && <PerformanceTab theme={theme} />}

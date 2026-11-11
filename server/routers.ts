@@ -2374,6 +2374,9 @@ const workforceRouter = router({
       dialerCredentials: z.string().optional(),
     }))
     .mutation(async ({ input }) => {
+            // ── Campaign Required Guard ──────────────────────────────────────────
+      if (!input.campaignId) throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign is required when adding an agent" });
+
       // ── Trainee Code Reuse Guard ──────────────────────────────────────────
       // Block reuse of any traineeCode that was ever assigned — regardless of
       // current status (active, resigned, terminated, inactive).
@@ -9329,7 +9332,7 @@ async function resolveTeamLeadFilter(ctx: { user?: { role?: string; openId?: str
 const timeTrackingRouter = router({
   /** Whether the current agent's client has time tracking enabled. */
   checkAccess: publicProcedure.query(async ({ ctx }) => {
-    if (!ctx.agent) return { allowed: false, clientName: null as string | null, clientId: null as number | null, positionBased: false };
+    if (!ctx.agent) return { allowed: false, clientName: null as string | null, clientId: null as number | null, positionBased: false, portalMode: "full" as string, schedule: null as unknown };
     const { getAgentTimeTrackingAccess } = await import("./db");
     return getAgentTimeTrackingAccess(ctx.agent.traineeCode);
   }),
