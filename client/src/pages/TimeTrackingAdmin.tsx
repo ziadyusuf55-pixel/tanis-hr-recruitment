@@ -169,21 +169,15 @@ export default function TimeTrackingAdmin() {
   type ScheduleBreak = { label: string; start: string; end: string; required: boolean };
   type ScheduleForm = { shiftStart: string; shiftEnd: string; gracePeriodMin: number; breaks: ScheduleBreak[] };
   const [scheduleForm, setScheduleForm] = useState<ScheduleForm>({ shiftStart: "09:00", shiftEnd: "17:00", gracePeriodMin: 5, breaks: [] });
+  const [selectedAgents, setSelectedAgents] = useState<Set<string>>(new Set());
   const { data: liveCampaigns = [] } = trpc.timeTracking.campaignsWithSchedule.useQuery(undefined, { enabled: tab === "live" });
   const { data: liveData } = trpc.timeTracking.liveOperations.useQuery({ campaignId: liveCampaignId! }, { refetchInterval: 30000, enabled: tab === "live" && liveCampaignId != null });
-  const { data: campScheduleData } = trpc.timeTracking.getCampaignSchedule.useQuery({ campaignId: liveCampaignId! }, { enabled: tab === "live" && liveCampaignId != null });
-  const updateSchedule = trpc.timeTracking.updateCampaignSchedule.useMutation({
-    onSuccess: () => { toast.success("Schedule saved"); utils.timeTracking.invalidate(); setShowScheduleEditor(false); },
+  // Per-agent schedules — returned in liveData, no separate query needed.
+  const updateAgentSched = trpc.timeTracking.updateAgentSchedule.useMutation({
+    onSuccess: (d) => { toast.success(d.count + " agent(s) updated"); utils.timeTracking.invalidate(); setSelectedAgents(new Set()); },
     onError: (e: { message: string }) => toast.error(e.message),
   });
-  // Load campaign schedule into form when selected
-  const loadedScheduleRef = React.useRef<number | null>(null);
-  if (campScheduleData && liveCampaignId !== loadedScheduleRef.current) {
-    loadedScheduleRef.current = liveCampaignId;
-    const s = campScheduleData.schedule as ScheduleForm | null;
-    if (s) setScheduleForm(s);
-    else setScheduleForm({ shiftStart: "09:00", shiftEnd: "17:00", gracePeriodMin: 5, breaks: [] });
-  }
+  // Per-agent schedules — template applied manually to selected agents.
 
   // Compute from/to for the selected month
   const hoursFrom = hoursMonth + "-01";
@@ -1114,7 +1108,7 @@ export default function TimeTrackingAdmin() {
           <div className="flex items-center gap-3 mb-4 flex-wrap">
             <select
               value={liveCampaignId ?? ""}
-              onChange={e => { setLiveCampaignId(Number(e.target.value) || null); setShowScheduleEditor(false); loadedScheduleRef.current = null; }}
+              onChange={e => { setLiveCampaignId(Number(e.target.value) || null); setShowScheduleEditor(false); setSelectedAgents(new Set()); }}
               className="border rounded-md px-3 py-1.5 text-sm bg-background"
             >
               <option value="">Select campaign…</option>
@@ -1124,7 +1118,7 @@ export default function TimeTrackingAdmin() {
             </select>
             {liveCampaignId != null && (
               <Button variant="outline" size="sm" onClick={() => setShowScheduleEditor(!showScheduleEditor)}>
-                {showScheduleEditor ? "Cancel" : (campScheduleData?.schedule ? "Edit Schedule" : "Configure Schedule")}
+                {showScheduleEditor ? "Cancel" : "Set Schedules"}
               </Button>
             )}
             {liveData && <span className="text-xs text-muted-foreground ml-auto">Last updated: {new Date(liveData.now as number).toLocaleTimeString("en-US", { timeZone: "America/New_York", hour: "2-digit", minute: "2-digit", second: "2-digit" })} ET</span>}
@@ -1164,35 +1158,53 @@ export default function TimeTrackingAdmin() {
                     </div>
                   ))}
                 </div>
-                <div className="flex gap-2">
-                  <Button size="sm" onClick={() => updateSchedule.mutate({ campaignId: liveCampaignId, schedule: scheduleForm })} disabled={updateSchedule.isPending}>
-                    {updateSchedule.isPending ? "Saving…" : "Save Schedule"}
+                <hr className="my-2" />
+                <div>
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-medium">Apply to agents</span>
+                    <label className="flex items-center gap-1.5 text-xs cursor-pointer">
+                      <input type="checkbox" checked={liveData?.agents ? selectedAgents.size === (liveData.agents as Array<{traineeCode: string}>).length : false} onChange={e => { if (liveData?.agents) { if (e.target.checked) setSelectedAgents(new Set((liveData.agents as Array<{traineeCode: string}>).map(a => a.traineeCode))); else setSelectedAgents(new Set()); } }} />
+                      Select all
+                    </label>
+                  </div>
+                  <div className="max-h-48 overflow-y-auto border rounded p-2 space-y-1">
+                    {(liveData?.agents as Array<{ traineeCode: string; fullName: string; jobTitle: string | null; hasSchedule: boolean }> ?? []).map(a => (
+                      <label key={a.traineeCode} className="flex items-center gap-2 text-xs cursor-pointer hover:bg-muted/50 rounded px-1 py-0.5">
+                        <input type="checkbox" checked={selectedAgents.has(a.traineeCode)} onChange={e => { const s = new Set(selectedAgents); if (e.target.checked) s.add(a.traineeCode); else s.delete(a.traineeCode); setSelectedAgents(s); }} />
+                        <span className="font-medium">{a.fullName}</span>
+                        <span className="text-muted-foreground">{a.traineeCode}{a.jobTitle ? " · " + a.jobTitle : ""}</span>
+                        {a.hasSchedule && <span className="text-emerald-600 ml-auto">✓</span>}
+                      </label>
+                    ))}
+                  </div>
+                </div>
+                <div className="flex gap-2 mt-2">
+                  <Button size="sm" onClick={() => { if (selectedAgents.size === 0) { toast.error("Select at least one agent"); return; } updateAgentSched.mutate({ traineeCodes: Array.from(selectedAgents), schedule: scheduleForm }); }} disabled={updateAgentSched.isPending || selectedAgents.size === 0}>
+                    {updateAgentSched.isPending ? "Applying…" : "Apply to " + selectedAgents.size + " Agent" + (selectedAgents.size !== 1 ? "s" : "")}
                   </Button>
-                  {campScheduleData?.schedule && (
-                    <Button variant="destructive" size="sm" onClick={() => { if (confirm("Remove this campaign's schedule?")) updateSchedule.mutate({ campaignId: liveCampaignId, schedule: null }); }}>
-                      Remove Schedule
-                    </Button>
-                  )}
+                  <Button variant="outline" size="sm" onClick={() => { if (selectedAgents.size === 0) { toast.error("Select at least one agent"); return; } if (confirm("Clear schedule for " + selectedAgents.size + " agent(s)?")) updateAgentSched.mutate({ traineeCodes: Array.from(selectedAgents), schedule: null }); }}>
+                    Clear Selected
+                  </Button>
                 </div>
               </CardContent>
             </Card>
           )}
 
           {/* Schedule summary bar */}
-          {campScheduleData?.schedule && !showScheduleEditor && liveCampaignId != null && (() => {
-            const s = campScheduleData.schedule as ScheduleForm;
+          {liveData?.agents && !showScheduleEditor && liveCampaignId != null && (() => {
+            const ag = liveData.agents as Array<{ hasSchedule: boolean }>;
+            const ct = ag.filter(a => a.hasSchedule).length;
+            if (ct === 0) return null;
             return (
               <div className="text-xs text-muted-foreground mb-3 bg-muted/50 rounded px-3 py-1.5">
-                <strong>Schedule:</strong> {s.shiftStart} – {s.shiftEnd} ET
-                {s.breaks.length > 0 && <> · Breaks: {s.breaks.map(b => b.label + " " + b.start + "–" + b.end).join(", ")}</>}
-                {" "}· Grace: {s.gracePeriodMin} min
+                <strong>{ct}</strong> of {ag.length} agents have a schedule. Click <strong>Set Schedules</strong> to configure.
               </div>
             );
           })()}
 
           {/* Live operations grid */}
-          {liveData && liveData.agents && (liveData.agents as Array<{ traineeCode: string; fullName: string; jobTitle: string | null; status: string; clockIn: number | null; clockOut: number | null; breakType: string | null; breakStart: number | null; breakScheduled: boolean; alerts: string[]; isOffDay: boolean }>).length > 0 ? (() => {
-            type LiveAgent = { traineeCode: string; fullName: string; jobTitle: string | null; status: string; clockIn: number | null; clockOut: number | null; breakType: string | null; breakStart: number | null; breakScheduled: boolean; alerts: string[]; isOffDay: boolean };
+          {liveData && liveData.agents && (liveData.agents as Array<{ traineeCode: string; fullName: string; jobTitle: string | null; status: string; clockIn: number | null; clockOut: number | null; breakType: string | null; breakStart: number | null; breakScheduled: boolean; alerts: string[]; isOffDay: boolean; hasSchedule: boolean }>).length > 0 ? (() => {
+            type LiveAgent = { traineeCode: string; fullName: string; jobTitle: string | null; status: string; clockIn: number | null; clockOut: number | null; breakType: string | null; breakStart: number | null; breakScheduled: boolean; alerts: string[]; isOffDay: boolean; hasSchedule: boolean };
             const agents = liveData.agents as LiveAgent[];
             const statusStyles: Record<string, string> = {
               working: "bg-emerald-50 text-emerald-700 dark:bg-emerald-950/30 dark:text-emerald-400",
@@ -1244,11 +1256,11 @@ export default function TimeTrackingAdmin() {
                       </TableHeader>
                       <TableBody>
                         {agents.map(a => (
-                          <TableRow key={a.traineeCode} className={a.alerts.length > 0 ? "bg-red-50/40 dark:bg-red-950/10" : ""}>
+                          <TableRow key={a.traineeCode} className={(a.alerts.length > 0 ? "bg-red-50/40 dark:bg-red-950/10 " : "") + "cursor-pointer hover:bg-muted/30"} onClick={() => { setShowScheduleEditor(true); setSelectedAgents(new Set([a.traineeCode])); }}>
                             <TableCell><span className={"inline-block w-2.5 h-2.5 rounded-full " + (statusDots[a.status] ?? "bg-slate-300") + (a.status === "working" ? " animate-pulse" : "")} /></TableCell>
                             <TableCell>
                               <div className="font-medium text-sm">{a.fullName}</div>
-                              <div className="text-[11px] text-muted-foreground font-mono">{a.traineeCode}{a.jobTitle ? " · " + a.jobTitle : ""}</div>
+                              <div className="text-[11px] text-muted-foreground font-mono">{a.traineeCode}{a.jobTitle ? " · " + a.jobTitle : ""}{!a.hasSchedule ? " · no schedule" : ""}</div>
                             </TableCell>
                             <TableCell><span className={"text-xs font-medium px-2 py-0.5 rounded-full " + (statusStyles[a.status] ?? "")}>{statusLabels[a.status] ?? a.status}</span></TableCell>
                             <TableCell className="text-sm font-mono">{a.clockIn ? fmtEtDateTime(a.clockIn) : "—"}</TableCell>
@@ -1264,10 +1276,10 @@ export default function TimeTrackingAdmin() {
                 </Card>
               </>
             );
-          })() : liveCampaignId != null && !campScheduleData?.schedule ? (
+          })() : liveCampaignId != null && !(liveData?.agents as Array<{ hasSchedule: boolean }> ?? []).some(a => a.hasSchedule) ? (
             <Card>
               <CardContent className="pt-8 pb-8 text-center text-muted-foreground">
-                No schedule configured for this campaign. Click <strong>Configure Schedule</strong> to set shift times and break windows.
+                No agent schedules set. Click <strong>Set Schedules</strong> to configure shift times and break windows.
               </CardContent>
             </Card>
           ) : liveCampaignId == null ? (

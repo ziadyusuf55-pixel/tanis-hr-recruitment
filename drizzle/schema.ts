@@ -563,6 +563,7 @@ export const workforceAgents = mysqlTable("workforce_agents", {
   // Batch 11 (AUX-01): management staff who must clock in/out via AUX tab instead of Time Tracking.
   mustLogAux: boolean("mustLogAux").default(false).notNull(),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
+  schedule: json("schedule"),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 }, (t) => ({
   candidateIdx: index("idx_wa_candidate").on(t.candidateId),

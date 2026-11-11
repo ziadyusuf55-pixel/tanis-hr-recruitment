@@ -10632,6 +10632,36 @@ const timeTrackingRouter = router({
       return { ok: true };
     }),
 
+  /** Set schedule for one or more agents. Pass null to clear. */
+  updateAgentSchedule: opsWriteProcedure
+    .input(z.object({
+      traineeCodes: z.array(z.string().min(1)).min(1).max(200),
+      schedule: z.object({
+        shiftStart: z.string().regex(/^\d{2}:\d{2}$/),
+        shiftEnd: z.string().regex(/^\d{2}:\d{2}$/),
+        gracePeriodMin: z.number().int().min(0).max(60).default(5),
+        breaks: z.array(z.object({
+          label: z.string().min(1).max(100),
+          start: z.string().regex(/^\d{2}:\d{2}$/),
+          end: z.string().regex(/^\d{2}:\d{2}$/),
+          required: z.boolean().default(true),
+        })).max(10),
+      }).nullable(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { workforceAgents } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { inArray } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      await db.update(workforceAgents).set({ schedule: input.schedule })
+        .where(inArray(workforceAgents.traineeCode, input.traineeCodes));
+      await auditEntry(ctx.user, "update_agent_schedule", "workforce_agent",
+        input.traineeCodes.length === 1 ? input.traineeCodes[0] : input.traineeCodes.length + " agents",
+        JSON.stringify({ traineeCodes: input.traineeCodes, schedule: input.schedule }));
+      return { ok: true, count: input.traineeCodes.length };
+    }),
+
   /** Live operations — real-time agent status vs schedule. */
   liveOperations: opsReadProcedure
     .input(z.object({ campaignId: z.number().int().positive() }))
@@ -10642,18 +10672,15 @@ const timeTrackingRouter = router({
       const { ttDayBounds, ttDateKey: ttDateKeyFn, TIME_TRACKING_TZ } = await import("./_core/time");
       const { shiftHoursPerDay } = await import("../shared/shiftHours");
       const db = await getDb();
-      if (!db) return { agents: [], schedule: null, campaignName: "" };
+      if (!db) return { agents: [], campaignName: "", now: Date.now(), nowET: "" };
 
       // Campaign + schedule
       const [camp] = await db.select({ name: campaigns.name, schedule: campaigns.schedule, clientName: clients.name })
         .from(campaigns).leftJoin(clients, eq(clients.id, campaigns.clientId))
         .where(eq(campaigns.id, input.campaignId));
-      if (!camp) return { agents: [], schedule: null, campaignName: "" };
+      if (!camp) return { agents: [], campaignName: "", now: Date.now(), nowET: "" };
 
-      const schedule = camp.schedule as {
-        shiftStart: string; shiftEnd: string; gracePeriodMin: number;
-        breaks: Array<{ label: string; start: string; end: string; required: boolean }>;
-      } | null;
+      // Per-agent schedule — read from each agent's record inside the map.
 
       // Agents
       const notDemo = or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false));
@@ -10661,8 +10688,9 @@ const timeTrackingRouter = router({
         traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName,
         jobTitle: workforceAgents.jobTitle, offDay1: workforceAgents.offDay1,
         offDay2: workforceAgents.offDay2,
+        schedule: workforceAgents.schedule,
       }).from(workforceAgents).where(and(eq(workforceAgents.campaignId, input.campaignId), notDemo));
-      if (!agentRows.length) return { agents: [], schedule, campaignName: camp.name };
+      if (!agentRows.length) return { agents: [], campaignName: camp.name, now: Date.now(), nowET: "" };
       const codes = agentRows.map(a => a.traineeCode);
 
       // Today's data
@@ -10702,6 +10730,7 @@ const timeTrackingRouter = router({
         const latest = shifts.length ? shifts[shifts.length - 1] : null;
         const curAux = openAuxMap.get(agent.traineeCode) ?? null;
         const doneAux = closedAuxMap.get(agent.traineeCode) ?? [];
+        const schedule = agent.schedule as { shiftStart: string; shiftEnd: string; gracePeriodMin: number; breaks: Array<{ label: string; start: string; end: string; required: boolean }> } | null;
         const isOffDay = dow === agent.offDay1 || dow === agent.offDay2;
 
         let status = "off_shift";
@@ -10788,6 +10817,7 @@ const timeTrackingRouter = router({
           traineeCode: agent.traineeCode, fullName: agent.fullName,
           jobTitle: agent.jobTitle, status, clockIn, clockOut,
           breakType, breakStart, breakScheduled, alerts, isOffDay,
+          hasSchedule: schedule != null,
         };
       });
 
@@ -10799,7 +10829,7 @@ const timeTrackingRouter = router({
         return (prio[a.status] ?? 99) - (prio[b.status] ?? 99);
       });
 
-      return { agents: result, schedule, campaignName: camp.name, now, nowET };
+      return { agents: result, campaignName: camp.name, now, nowET };
     }),
 });
 
