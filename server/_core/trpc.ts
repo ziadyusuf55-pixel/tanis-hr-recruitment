@@ -50,6 +50,11 @@ const requireStaff = t.middleware(async ({ ctx, next }) => {
   if (!isStaff(ctx.user.role)) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Your account has not been given access yet. Ask an owner to assign your role." });
   }
+  // Batch 24: per-user permissions — locked-out users (permissions = null) can't call staff APIs.
+  // Owner always bypasses. Users with ["*"] or explicit paths pass through.
+  if (ctx.user.role !== "owner" && ctx.user.permissions === null) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
+  }
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
@@ -57,6 +62,9 @@ const requireStaff = t.middleware(async ({ ctx, next }) => {
 const requireAdmin = t.middleware(async ({ ctx, next }) => {
   if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
   if (!isFullAccess(ctx.user.role)) throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
+  if (ctx.user.role !== "owner" && ctx.user.permissions === null) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
+  }
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
@@ -67,6 +75,9 @@ export function requireRole(...roles: HubRole[]) {
     const role = ctx.user.role as HubRole;
     if (!isFullAccess(role) && !roles.includes(role)) {
       throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
+    }
+    if (role !== "owner" && ctx.user.permissions === null) {
+      throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
     }
     return next({ ctx: { ...ctx, user: ctx.user } });
   });

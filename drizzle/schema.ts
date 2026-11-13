@@ -26,7 +26,8 @@ export const users = mysqlTable("users", {
   /** Hub JWTs issued BEFORE this instant are rejected — set by "revoke sessions" / password events. */
   sessionsRevokedAt: bigint("sessionsRevokedAt", { mode: "number" }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+  permissions: json("permissions"),
+    updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
   lastSignedIn: timestamp("lastSignedIn").defaultNow().notNull(),
 });
 

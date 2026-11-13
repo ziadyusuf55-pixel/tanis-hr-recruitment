@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from "react";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { trpc } from "@/lib/trpc";
-import { ASSIGNABLE_ROLES, ROLE_LABELS, ROLE_SUMMARY } from "@/lib/roleTabs";
+import { useAuth } from "@/_core/hooks/useAuth";
+import { ASSIGNABLE_ROLES, ROLE_LABELS, ROLE_SUMMARY, MODULE_GROUPS, ALL_MODULE_PATHS } from "@/lib/roleTabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -716,14 +717,21 @@ export default function Settings() {
 
   const { data: admins, refetch } = trpc.adminAuth.list.useQuery();
 
-  // Central permissions: Google-login users + their roles
+  const { user } = useAuth();
+
+    // Central permissions: Google-login users + their roles
   const utilsRoles = trpc.useUtils();
-  const { data: appUsers = [] } = trpc.auth.listAppUsers.useQuery(undefined, { retry: false });
+  const { data: _rawAppUsers = [] } = trpc.auth.listAppUsers.useQuery(undefined, { retry: false });
+  const appUsers = _rawAppUsers as unknown as Array<{ openId: string; name: string | null; email: string | null; role: string; permissions: string[] | null; lastSignedIn: Date }>;
   const removeUserMutation = trpc.auth.removeUser.useMutation({
     onSuccess: () => { utilsRoles.auth.listAppUsers.invalidate(); toast.success("User access revoked"); },
     onError: (e) => toast.error(e.message),
   });
-  const setRoleMutation = trpc.auth.setUserRole.useMutation({
+  const updatePermsMutation = trpc.auth.updateUserPermissions.useMutation({
+    onSuccess: () => { utilsRoles.auth.listAppUsers.invalidate(); toast.success("Permissions updated"); },
+    onError: (e: { message: string }) => toast.error(e.message),
+  });
+    const setRoleMutation = trpc.auth.setUserRole.useMutation({
     onSuccess: () => { utilsRoles.auth.listAppUsers.invalidate(); toast.success("Role updated"); },
     onError: (e) => toast.error(e.message),
   });
@@ -817,8 +825,9 @@ export default function Settings() {
             <p className="text-sm text-muted-foreground py-4">No users yet — they'll show up here after they sign in for the first time.</p>
           ) : (
             <div className="divide-y">
-              {appUsers.map((u: { openId: string; name: string | null; email: string | null; role: string }) => (
-                <div key={u.openId} className="flex items-center justify-between gap-3 py-2.5">
+              {appUsers.map((u: { openId: string; name: string | null; email: string | null; role: string } & { permissions: string[] | null }) => (
+                <div key={u.openId} className="py-2.5 space-y-1">
+                  <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <p className="text-sm font-medium truncate">{u.name || u.email || "Unknown"}</p>
                     <p className="text-xs text-muted-foreground truncate">{u.email}</p>
@@ -845,6 +854,42 @@ export default function Settings() {
                     >Remove</button>
                   </div>
                 </div>
+                {(user as { role?: string } | null)?.role === "owner" && u.role !== "owner" && u.role !== "user" && u.role !== "viewer" && (
+                  <details className="mt-0.5 pl-1">
+                    <summary className="text-xs text-primary cursor-pointer select-none">
+                      Module access{" "}
+                      {u.permissions?.includes("*") ? "(full)" : u.permissions ? `(${u.permissions.length} paths)` : "(locked out)"}
+                    </summary>
+                    <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                      {MODULE_GROUPS.map((g) => {
+                        const perms: string[] = u.permissions ?? [];
+                        const isWild = perms.includes("*");
+                        const allOn = isWild || (g.paths as readonly string[]).every((p: string) => perms.includes(p));
+                        return (
+                          <label key={g.key} className="flex items-center gap-1.5 text-xs cursor-pointer">
+                            <input type="checkbox" checked={allOn} onChange={(e) => {
+                              let next: string[];
+                              if (isWild) {
+                                next = ALL_MODULE_PATHS.filter((p: string) => !(g.paths as readonly string[]).includes(p));
+                              } else if (e.target.checked) {
+                                next = Array.from(new Set([...perms, ...(g.paths as readonly string[])]));
+                              } else {
+                                next = perms.filter((p: string) => !(g.paths as readonly string[]).includes(p));
+                              }
+                              updatePermsMutation.mutate({ openId: u.openId, permissions: next.length > 0 ? next : null });
+                            }} />
+                            {g.label}
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <div className="flex gap-2 mt-2">
+                      <button className="text-[10px] px-2 py-0.5 rounded border hover:bg-muted" onClick={() => updatePermsMutation.mutate({ openId: u.openId, permissions: ["*"] })}>Full Access</button>
+                      <button className="text-[10px] px-2 py-0.5 rounded border text-red-600 hover:bg-red-50" onClick={() => { if (confirm("Lock out " + (u.name || u.email) + "?")) updatePermsMutation.mutate({ openId: u.openId, permissions: null }); }}>Lock Out</button>
+                    </div>
+                  </details>
+                )}
+              </div>
               ))}
             </div>
           )}

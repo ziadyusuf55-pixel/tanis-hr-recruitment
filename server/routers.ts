@@ -260,10 +260,28 @@ const authRouter = router({
     const { users } = await import("../drizzle/schema");
     const rows = await db.select({
       openId: users.openId, name: users.name, email: users.email,
-      role: users.role, lastSignedIn: users.lastSignedIn,
+      role: users.role, permissions: users.permissions, lastSignedIn: users.lastSignedIn,
     }).from(users).orderBy(desc(users.lastSignedIn));
     return rows;
   }),
+
+  /** Batch 24: owner sets per-user module access. */
+  updateUserPermissions: staffProcedure
+    .input(z.object({
+      openId: z.string().min(1),
+      permissions: z.array(z.string()).nullable(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner can manage permissions" });
+      const { users } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      await db.update(users).set({ permissions: input.permissions }).where(eq(users.openId, input.openId));
+      await auditEntry(ctx.user, "update_user_permissions", "user", input.openId, JSON.stringify(input.permissions));
+      return { ok: true } as const;
+    }),
 
   // Owner/admin sets another user's role. Can't demote yourself out of full access by accident.
   setUserRole: roleProcedure("hr")
@@ -343,6 +361,63 @@ const authRouter = router({
         await tx.update(_ruBd).set({ active: false }).where(eq(_ruBd.openId, input.openId));
       });
       await auditEntry(ctx.user, "remove_user", "user", input.openId, JSON.stringify({ hadRole: _ruTarget?.role ?? null, email: _ruTarget?.email ?? null }));
+      return { ok: true } as const;
+    }),
+
+  /** Batch 24: manual payroll entry for campaigns with manualPayroll flag. */
+  createManualPayrollRecord: staffProcedure
+    .input(z.object({
+      agentCode: z.string().min(1),
+      month: z.string().regex(/^\d{4}-\d{2}$/),
+      baseSalary: z.string().regex(/^\d+(\.\d{1,2})?$/),
+      commissionEgp: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
+      coachingBonus: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
+      totalDeductions: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
+      netPay: z.string().regex(/^\d+(\.\d{1,2})?$/),
+      notes: z.string().max(1000).optional(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const role = (ctx.user as { role?: string })?.role;
+      if (role !== "owner" && role !== "admin" && role !== "hr" && role !== "finance") {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Not authorised for manual payroll" });
+      }
+      const { payrollRecords } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      // Verify the agent belongs to a manual-payroll campaign (manualPayroll added via migration, not in Drizzle schema)
+      const { sql: _mpSql } = await import("drizzle-orm");
+      const _mpCheck = await db.execute(_mpSql`
+        SELECT c.manualPayroll, wa.candidateId AS waCandidateId, wa.crdts AS waCrdts
+        FROM workforce_agents wa
+        INNER JOIN campaigns c ON c.id = wa.campaignId
+        WHERE wa.traineeCode = ${input.agentCode}
+        LIMIT 1
+      `);
+      const _mpRows = Array.isArray(_mpCheck) ? _mpCheck : (_mpCheck as { rows?: unknown[] }).rows ?? [];
+      const _mpRow = (Array.isArray(_mpRows[0]) ? _mpRows[0][0] : _mpRows[0]) as { manualPayroll?: boolean | number; waCandidateId?: number; waCrdts?: string } | undefined;
+      if (_mpRow && !_mpRow.manualPayroll) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign does not allow manual payroll entry" });
+      }
+      const now = Date.now();
+      await db.insert(payrollRecords).values({
+        agentCode: input.agentCode,
+        candidateId: _mpRow?.waCandidateId ?? null,
+        crdts: _mpRow?.waCrdts ?? null,
+        month: input.month,
+        baseSalary: input.baseSalary,
+        commissionEgp: input.commissionEgp,
+        coachingBonus: input.coachingBonus,
+        totalDeductions: input.totalDeductions,
+        netPay: input.netPay,
+        notes: input.notes ?? null,
+        uploadedBy: (ctx.user as { name?: string }).name ?? "Admin (manual)",
+        uploadedAt: now,
+        recordUpdatedAt: now,
+        paymentStatus: "pending",
+        status: "pending",
+      });
+      await auditEntry(ctx.user, "manual_payroll_entry", "payroll", input.agentCode + "/" + input.month, JSON.stringify(input));
       return { ok: true } as const;
     }),
 });

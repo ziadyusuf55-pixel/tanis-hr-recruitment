@@ -88,14 +88,14 @@ const allLeaves = (items: NavItem[]): NavLeaf[] =>
   items.flatMap(i => isGroup(i) ? i.children : [i]);
 
 // Filter the nav to only what a role may reach (owner/admin get everything).
-function navForRole(role: string | undefined | null): NavItem[] {
-  if (isFullAccess(role)) return NAV;
+function navForUser(role: string | undefined | null, permissions?: string[] | null): NavItem[] {
+  if (isFullAccess(role, permissions)) return NAV;
   const out: NavItem[] = [];
   for (const item of NAV) {
     if (isGroup(item)) {
-      const kids = item.children.filter(c => canAccessPath(role, c.path));
+      const kids = item.children.filter(c => canAccessPath(role, c.path, permissions));
       if (kids.length) out.push({ ...item, children: kids });
-    } else if (canAccessPath(role, item.path)) {
+    } else if (canAccessPath(role, item.path, permissions)) {
       out.push(item);
     }
   }
@@ -194,10 +194,11 @@ function DashboardLayoutContent({
   const [location, setLocation] = useLocation();
   const { state, toggleSidebar } = useSidebar();
   const { isBd } = useBdRole();
-  const userRole = (user as { role?: string } | null)?.role;
+  const userRole = (user as { role?: string; permissions?: string[] } | null)?.role;
+  const userPerms = (user as { permissions?: string[] } | null)?.permissions ?? null;
   const NAV_VISIBLE = isBd
     ? NAV.filter(n => { const item = n as NavGroup & NavLeaf; return item.key === "operations" || item.path === "/business-development"; })
-    : navForRole(userRole);
+    : navForUser(userRole, userPerms);
   const isCollapsed = state === "collapsed";
   const [isResizing, setIsResizing] = useState(false);
   const sidebarRef = useRef<HTMLDivElement>(null);
@@ -334,7 +335,7 @@ function DashboardLayoutContent({
   };
 
   // No role assigned yet (and not a BD login) → hold at a waiting screen until an owner grants access.
-  if (!isBd && !hasAnyAccess(userRole)) {
+  if (!isBd && !hasAnyAccess(userRole, userPerms)) {
     return (
       <div className="flex items-center justify-center min-h-screen bg-background">
         <div className="flex flex-col items-center gap-5 p-8 max-w-sm w-full text-center">

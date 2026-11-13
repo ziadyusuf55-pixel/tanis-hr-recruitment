@@ -85,12 +85,13 @@ function ProtectedRoute({ component: Component }: { component: React.ComponentTy
   }, [isAuthenticated, isBd, bdAllowed, navigate]);
 
   // Role-level lock: a user with a scoped role can't open a page outside their tabs.
-  const role = (user as { role?: string } | null)?.role;
+  const role = (user as { role?: string; permissions?: string[] } | null)?.role;
+  const permissions = (user as { permissions?: string[] } | null)?.permissions ?? null;
   useEffect(() => {
-    if (isAuthenticated && !isBd && hasAnyAccess(role) && !isFullAccess(role) && !canAccessPath(role, location)) {
-      navigate(firstAllowedPath(role));
+    if (isAuthenticated && !isBd && hasAnyAccess(role, permissions) && !isFullAccess(role, permissions) && !canAccessPath(role, location, permissions)) {
+      navigate(firstAllowedPath(role, permissions));
     }
-  }, [isAuthenticated, isBd, role, location, navigate]);
+  }, [isAuthenticated, isBd, role, permissions, location, navigate]);
 
   useEffect(() => {
     if (!loading && !isAuthenticated) {
