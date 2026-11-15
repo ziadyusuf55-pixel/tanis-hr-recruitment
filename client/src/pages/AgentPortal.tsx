@@ -253,6 +253,9 @@ export default function AgentPortal() {
   const { data: alarmShift } = trpc.timeTracking.myShiftToday.useQuery({ date: localDateKey() }, { enabled: !!agentSchedule, refetchInterval: 30000 });
   const headerAuxLogsTyped = headerAuxLogs as { id: number; auxType: string; startTime: number; endTime: number | null; durationMs: number | null }[];
   const headerActiveAux = headerAuxLogsTyped.find(l => !l.endTime);
+// ── Pre-shift alarm ──
+  const [alarmTick, setAlarmTick] = useState(0);
+  useEffect(() => { if (!agentSchedule) return; const iv = setInterval(() => setAlarmTick(t => t + 1), 60000); return () => clearInterval(iv); }, [!!agentSchedule]);
   // Auto-redirect to profile if profile is incomplete
   useEffect(() => {
     if (_wfProfile !== undefined && !_profileComplete && activeTab !== "profile") {
@@ -349,10 +352,7 @@ export default function AgentPortal() {
   // Primary nav (shown prominently) — 6 tabs max
   // Position-based (Quantum) agents have no CRDTS / campaign leaderboard / commission / campaign op-plan.
   const positionBased = !!auxAccess?.positionBased;
-  // ── Pre-shift alarm ──
-  const [alarmTick, setAlarmTick] = React.useState(0);
-  React.useEffect(() => { if (!agentSchedule) return; const iv = setInterval(() => setAlarmTick(t => t + 1), 60000); return () => clearInterval(iv); }, [!!agentSchedule]);
-  const portalMode = (auxAccess as { portalMode?: string } | undefined)?.portalMode ?? "full";
+    const portalMode = (auxAccess as { portalMode?: string } | undefined)?.portalMode ?? "full";
   const isRestricted = portalMode === "restricted";
   const primaryNavItems: { id: Tab; label: string; icon: React.ReactNode }[] = [
     { id: "profile",     label: "Profile",      icon: <User className="w-4 h-4" /> },
