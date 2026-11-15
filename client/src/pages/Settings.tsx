@@ -727,7 +727,12 @@ export default function Settings() {
     onSuccess: () => { utilsRoles.auth.listAppUsers.invalidate(); toast.success("User access revoked"); },
     onError: (e) => toast.error(e.message),
   });
-  const updatePermsMutation = trpc.auth.updateUserPermissions.useMutation({
+  const { data: roleDefaults = [], refetch: refetchRoleDefaults } = trpc.auth.getRoleDefaults.useQuery(undefined, { retry: false });
+  const updateRoleDefaultMutation = trpc.auth.updateRoleDefault.useMutation({
+    onSuccess: () => { refetchRoleDefaults(); toast.success("Role default updated"); },
+    onError: (e: { message: string }) => toast.error(e.message),
+  });
+    const updatePermsMutation = trpc.auth.updateUserPermissions.useMutation({
     onSuccess: () => { utilsRoles.auth.listAppUsers.invalidate(); toast.success("Permissions updated"); },
     onError: (e: { message: string }) => toast.error(e.message),
   });
@@ -814,7 +819,59 @@ export default function Settings() {
       {/* Central permissions — tab-level roles on Google-login users */}
       <Card>
         <CardHeader className="pb-4">
-          <CardTitle className="text-base">Team Roles &amp; Access</CardTitle>
+
+      {/* ── Role Access Defaults ─────────────────────────────── */}
+      {(user as { role?: string } | null)?.role === "owner" && (
+        <Card>
+          <CardHeader className="pb-3">
+            <CardTitle className="text-base">Role Access Defaults</CardTitle>
+            <p className="text-xs text-muted-foreground">Set the default modules each role gets when assigned. Changes apply to future role assignments, not existing users.</p>
+          </CardHeader>
+          <CardContent>
+            <div className="space-y-3">
+              {(["admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd"] as const).map((role) => {
+                const rd = (roleDefaults as Array<{ role: string; permissions: unknown }>).find(r => r.role === role);
+                const perms: string[] = Array.isArray(rd?.permissions) ? rd.permissions as string[] : [];
+                const isWild = perms.includes("*");
+                return (
+                  <details key={role} className="group border rounded-md px-3 py-2">
+                    <summary className="text-sm font-medium cursor-pointer select-none flex items-center justify-between">
+                      <span>{ROLE_LABELS[role] || role}</span>
+                      <span className="text-xs text-muted-foreground">{isWild ? "Full access" : perms.length + " paths"}</span>
+                    </summary>
+                    <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-1.5">
+                      {MODULE_GROUPS.map((g) => {
+                        const allOn = isWild || (g.paths as readonly string[]).every((p: string) => perms.includes(p));
+                        return (
+                          <label key={g.key} className="flex items-center gap-1.5 text-xs cursor-pointer">
+                            <input type="checkbox" checked={allOn} onChange={(e) => {
+                              let next: string[];
+                              if (isWild) {
+                                next = ALL_MODULE_PATHS.filter((p: string) => !(g.paths as readonly string[]).includes(p));
+                              } else if (e.target.checked) {
+                                next = Array.from(new Set([...perms, ...(g.paths as readonly string[])]));
+                              } else {
+                                next = perms.filter((p: string) => !(g.paths as readonly string[]).includes(p));
+                              }
+                              updateRoleDefaultMutation.mutate({ role, permissions: next });
+                            }} />
+                            {g.label}
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <div className="flex gap-2 mt-2">
+                      <button className="text-[10px] px-2 py-0.5 rounded border hover:bg-muted" onClick={() => updateRoleDefaultMutation.mutate({ role, permissions: ["*"] })}>Full Access</button>
+                    </div>
+                  </details>
+                );
+              })}
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+<CardTitle className="text-base">Team Roles &amp; Access</CardTitle>
           <CardDescription className="text-sm mt-0.5">
             Control what each person can see. Set a role and everything outside it is hidden and blocked.
             People appear here after their first sign-in.

@@ -34,6 +34,15 @@ export const users = mysqlTable("users", {
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
 
+/** Per-role permission defaults — owner-editable. When assigning a role, the user gets these permissions. */
+export const rolePermissionDefaults = mysqlTable("role_permission_defaults", {
+  role: varchar("role", { length: 20 }).primaryKey(),
+  permissions: json("permissions").notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+export type RolePermissionDefault = typeof rolePermissionDefaults.$inferSelect;
+
+
 /**
  * Tanis recruitment pipeline stages (in order):
  * applied → whatsapp_sent → voice_note_reviewed → interview_scheduled → accepted → teams_invitation_sent

@@ -265,6 +265,40 @@ const authRouter = router({
     return rows;
   }),
 
+  /** Batch 26: list all role permission defaults. */
+  getRoleDefaults: staffProcedure.query(async ({ ctx }) => {
+    if (ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner can view role defaults" });
+    const { rolePermissionDefaults } = await import("../drizzle/schema");
+    const { getDb } = await import("./db");
+    const db = await getDb();
+    if (!db) return [];
+    return db.select().from(rolePermissionDefaults);
+  }),
+
+  /** Batch 26: owner sets default permissions for a role. */
+  updateRoleDefault: staffProcedure
+    .input(z.object({
+      role: z.string().min(1),
+      permissions: z.array(z.string()),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner can change role defaults" });
+      const { rolePermissionDefaults } = await import("../drizzle/schema");
+      const { getDb } = await import("./db");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      // Upsert: insert or update
+      const [existing] = await db.select().from(rolePermissionDefaults).where(eq(rolePermissionDefaults.role, input.role)).limit(1);
+      if (existing) {
+        await db.update(rolePermissionDefaults).set({ permissions: input.permissions }).where(eq(rolePermissionDefaults.role, input.role));
+      } else {
+        await db.insert(rolePermissionDefaults).values({ role: input.role, permissions: input.permissions });
+      }
+      await auditEntry(ctx.user, "update_role_default", "role_default", input.role, JSON.stringify(input.permissions));
+      return { ok: true } as const;
+    }),
+
   /** Batch 24: owner sets per-user module access. */
   updateUserPermissions: staffProcedure
     .input(z.object({
@@ -320,6 +354,20 @@ const authRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: "You can't remove your own full access. Ask another owner to change your role." });
       }
       await db.update(users).set({ role: input.role }).where(eq(users.openId, input.openId));
+      // Batch 26: Only owner-triggered assignments may override permissions with role defaults.
+      // Admin-triggered staff assignments preserve owner-set permissions.
+      if (ctx.user?.role === "owner" && input.role !== "owner" && input.role !== "user" && input.role !== "viewer") {
+        try {
+          const { rolePermissionDefaults } = await import("../drizzle/schema");
+          const [roleDefault] = await db.select().from(rolePermissionDefaults).where(eq(rolePermissionDefaults.role, input.role)).limit(1);
+          if (roleDefault?.permissions) {
+            await db.update(users).set({ permissions: roleDefault.permissions }).where(eq(users.openId, input.openId));
+          }
+        } catch (_e) { /* role defaults table may not exist yet during migration */ }
+      } else if (input.role === "viewer" || input.role === "user") {
+        // Lock out: set permissions to null
+        await db.update(users).set({ permissions: null }).where(eq(users.openId, input.openId));
+      }
       if (input.role === "viewer") {
         // F01: explicit demotion to viewer revokes any BD link too.
         const { bdUsers: _srBd } = await import("../drizzle/schema");

@@ -1419,7 +1419,7 @@ export default function Operations() {
       <div className="flex gap-1 mb-4 border-b">
         {[
           { id: "agents", label: "Agents", icon: Users },
-          { id: "campaigns", label: "Campaigns", icon: Settings },
+          { id: "campaigns", label: "Teams", icon: Settings },
           { id: "forecast", label: "Headcount Forecast", icon: BarChart3 },
           { id: "plan", label: "Operation Plan", icon: Grid3X3 },
           { id: "breaks", label: "Break Schedule", icon: Clock },
