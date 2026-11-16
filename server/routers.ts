@@ -2500,7 +2500,7 @@ const workforceRouter = router({
   nextTraineeCode: staffProcedure
     .query(() => getNextAvailableTraineeCode()),
 
-  create: roleProcedure("hr", "manager", "ops_manager")
+  create: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({
       traineeCode: z.string().min(1),
       candidateId: z.number(),
@@ -2668,7 +2668,7 @@ const workforceRouter = router({
         }
       }
     }),
-  update: roleProcedure("hr", "manager", "ops_manager")
+  update: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({
       traineeCode: z.string(),
       fullName: z.string().optional(),
@@ -2709,10 +2709,10 @@ const workforceRouter = router({
       agentStatus: z.enum(["active", "inactive", "frozen", "resigned", "terminated", "blacklisted"]).optional(),
     }))
      .mutation(async ({ ctx, input }) => {
-      // Role guard — only HR, managers, admins and owners can edit agent profiles
-      const allowedRoles = ["hr", "admin", "owner", "ops_manager", "manager"];
+      // Keep the handler's role guard aligned with the workforce.update middleware.
+      const allowedRoles = ["hr", "admin", "owner", "ops_manager", "manager", "team_lead"];
       if (!allowedRoles.includes(ctx.user?.role ?? "")) {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Only HR and managers can edit agent profiles." });
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only HR, managers and team leaders can edit agent profiles." });
       }
       // Status rules (Batch 6 item 1): terminal statuses need the Separation flow, and a leaver
       // (resigned/terminated/blacklisted) can ONLY come back through workforce.rehire.
