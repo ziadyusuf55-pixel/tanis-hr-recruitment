@@ -825,6 +825,8 @@ export default function Operations() {
 
   const { user: _opsUser } = useAuth();
   const _opsRole = (_opsUser as { role?: string } | null)?.role ?? "";
+  const canWriteTeams = ["owner", "admin", "hr", "manager", "ops_manager"].includes(_opsRole);
+  const canDeleteTeams = ["owner", "admin"].includes(_opsRole);
   const [selectedPosition, setSelectedPosition] = useState<string | "all">("all");
   const [search, setSearch] = useState("");
   const [tlFilter, setTlFilter] = useState<string>("all");
@@ -840,6 +842,18 @@ export default function Operations() {
 
   // Data
   const { data: campaigns = [], isLoading: loadingCampaigns } = trpc.campaigns.list.useQuery();
+
+  const { data: teamsList = [], error: teamsError, refetch: refetchTeams } = trpc.teams.list.useQuery(
+    typeof clientFilter === "number" ? { clientId: clientFilter } : undefined
+  );
+  const { data: teamRoster = [], error: teamRosterError, isLoading: teamRosterLoading } = trpc.workforce.list.useQuery({ includeFormer: true }, { enabled: activeTab === "campaigns" });
+  const createTeamMut = trpc.teams.create.useMutation({ onSuccess: () => { refetchTeams(); setTeamDialog(false); toast.success("Team created"); }, onError: (e) => toast.error(getErrorMessage(e)) });
+  const updateTeamMut = trpc.teams.update.useMutation({ onSuccess: () => { refetchTeams(); setTeamDialog(false); toast.success("Team updated"); }, onError: (e) => toast.error(getErrorMessage(e)) });
+  const deleteTeamMut = trpc.teams.delete.useMutation({ onSuccess: () => { refetchTeams(); toast.success("Team deleted"); }, onError: (e) => toast.error(getErrorMessage(e)) });
+  const assignAgentTeamMut = trpc.teams.assignAgent.useMutation({ onSuccess: () => { refetchTeams(); utils.workforce.list.invalidate(); toast.success("Agent assigned"); }, onError: (e) => toast.error(getErrorMessage(e)) });
+  const [teamDialog, setTeamDialog] = useState(false);
+  const [editingTeam, setEditingTeam] = useState<{ id: number; name: string; clientId: number | null; campaignId: number | null } | null>(null);
+  const [teamForm, setTeamForm] = useState({ name: "", campaignId: "", minHeadcount: "1", notes: "" });
   const { data: clients = [] } = trpc.clients.list.useQuery();
   // No "All Clients" view any more — Apello and Quantum are separate worlds. Default to the first active client.
   useEffect(() => {
@@ -1681,6 +1695,86 @@ export default function Operations() {
       {/* Campaigns Tab */}
       {activeTab === "campaigns" && (
         <div className="space-y-3">
+          {/* ── Teams Section ── */}
+          <div className="mb-6 p-4 rounded-xl border bg-muted/20">
+            <div className="flex items-center justify-between mb-3">
+              <div>
+                <h3 className="text-sm font-semibold">Teams under {(clients as ClientItem[]).find(cl => cl.id === clientFilter)?.name ?? "selected client"}</h3>
+                <p className="text-xs text-muted-foreground">Client → Campaign → Team → Agents. Headcounts exclude demo accounts.</p>
+              </div>
+              {canWriteTeams && <Button size="sm" className="gap-1.5" disabled={typeof clientFilter !== "number"} onClick={() => {
+                setEditingTeam(null); setTeamForm({ name: "", campaignId: "", minHeadcount: "1", notes: "" }); setTeamDialog(true);
+              }}><Plus className="h-3.5 w-3.5" /> New Team</Button>}
+            </div>
+            {(teamsError || teamRosterError) && <p className="text-sm text-destructive">{getErrorMessage(teamsError || teamRosterError)}</p>}
+            {teamsList.length === 0 ? <p className="text-xs text-muted-foreground py-2">No teams yet. Create one under a campaign.</p> : (
+              <div className="space-y-2">
+                {teamsList.filter(team => team.isActive).map(team => {
+                  const teamAgents = teamRoster.filter(agent => agent.teamId === team.id);
+                  const counted = teamAgents.filter(agent => agent.isActive && !agent.isDemo && agent.agentStatus === "active");
+                  const eligible = teamRoster.filter(agent => agent.isActive && agent.campaignId === team.campaignId && agent.teamId !== team.id && agent.agentStatus === "active" && !agent.isDemo);
+                  const campName = campaigns.find(campaign => campaign.id === team.campaignId)?.name ?? "No campaign";
+                  return <div key={team.id} className="rounded-lg border p-3 bg-background">
+                    <div className="flex items-center justify-between mb-1">
+                      <div className="flex items-center gap-2"><span className="font-medium text-sm">{team.name}</span><span className="text-xs text-muted-foreground">({campName})</span><Badge variant="outline" className="text-xs">{counted.length} / {team.minHeadcount}</Badge></div>
+                      <div className="flex gap-1">
+                        {canWriteTeams && <Button variant="ghost" size="sm" className="h-7 w-7 p-0" aria-label={`Edit team ${team.name}`} onClick={() => {
+                          setEditingTeam(team); setTeamForm({ name: team.name, campaignId: String(team.campaignId ?? ""), minHeadcount: String(team.minHeadcount), notes: team.notes ?? "" }); setTeamDialog(true);
+                        }}><Pencil className="h-3 w-3" /></Button>}
+                        {canDeleteTeams && <Button variant="ghost" size="sm" className="h-7 w-7 p-0 text-muted-foreground hover:text-red-600" disabled={teamRosterLoading || teamAgents.length > 0 || deleteTeamMut.isPending} title={teamAgents.length ? "Unassign all linked agents first" : "Delete team"} aria-label={`Delete team ${team.name}`} onClick={() => {
+                          if (confirm(`Delete team "${team.name}"?`)) deleteTeamMut.mutate({ id: team.id });
+                        }}><Trash2 className="h-3 w-3" /></Button>}
+                      </div>
+                    </div>
+                    {team.notes && <p className="text-xs text-muted-foreground mb-1">{team.notes}</p>}
+                    {teamRosterLoading ? <p className="text-xs text-muted-foreground">Loading team roster...</p> : <div className="flex flex-wrap gap-1 mt-1">
+                      {teamAgents.map(agent => <span key={agent.traineeCode} className="text-[11px] bg-muted px-1.5 py-0.5 rounded inline-flex items-center gap-1">
+                        {agent.fullName} ({agent.traineeCode}){agent.agentStatus !== "active" ? ` — ${agent.agentStatus}` : ""}{agent.isDemo ? " — TEST" : ""}
+                        {canWriteTeams && <button type="button" disabled={assignAgentTeamMut.isPending} aria-label={`Unassign ${agent.fullName} from ${team.name}`} className="text-muted-foreground hover:text-destructive" onClick={() => assignAgentTeamMut.mutate({ traineeCode: agent.traineeCode, teamId: null })}>×</button>}
+                      </span>)}
+                    </div>}
+                    {canWriteTeams && <select aria-label={`Assign agent to ${team.name}`} className="mt-2 h-9 rounded-md border border-input bg-background px-2 text-sm max-w-full" value="" disabled={teamRosterLoading || !!teamRosterError || assignAgentTeamMut.isPending || eligible.length === 0} onChange={event => {
+                      if (event.target.value) assignAgentTeamMut.mutate({ traineeCode: event.target.value, teamId: team.id });
+                    }}>
+                      <option value="">{eligible.length ? "Assign / move an agent from this campaign" : "No eligible agents in this campaign"}</option>
+                      {eligible.map(agent => <option key={agent.traineeCode} value={agent.traineeCode}>{agent.fullName} ({agent.traineeCode}){agent.teamId ? " — move from current team" : ""}</option>)}
+                    </select>}
+                  </div>;
+                })}
+              </div>
+            )}
+          </div>
+          <Dialog open={teamDialog && canWriteTeams} onOpenChange={setTeamDialog}>
+            <DialogContent className="max-w-md">
+              <DialogHeader><DialogTitle>{editingTeam ? "Edit Team" : "Create Team"}</DialogTitle></DialogHeader>
+              <div className="space-y-3">
+                <div><label htmlFor="team-name" className="text-xs font-medium text-muted-foreground">Team Name</label>
+                  <Input id="team-name" value={teamForm.name} maxLength={255} onChange={event => setTeamForm(form => ({ ...form, name: event.target.value }))} /></div>
+                <div><label htmlFor="team-campaign" className="text-xs font-medium text-muted-foreground">Campaign (required)</label>
+                  <select id="team-campaign" className="w-full border border-input bg-background rounded-md px-3 py-2 text-sm mt-1" value={teamForm.campaignId} onChange={event => setTeamForm(form => ({ ...form, campaignId: event.target.value }))}>
+                    <option value="">Select a campaign</option>
+                    {campaigns.filter(campaign => campaign.clientId === (editingTeam?.clientId ?? clientFilter)).map(campaign => <option key={campaign.id} value={campaign.id}>{campaign.name}</option>)}
+                  </select></div>
+                <div><label htmlFor="team-headcount" className="text-xs font-medium text-muted-foreground">Min Headcount</label>
+                  <Input id="team-headcount" type="number" min="1" step="1" value={teamForm.minHeadcount} onChange={event => setTeamForm(form => ({ ...form, minHeadcount: event.target.value }))} /></div>
+                <div><label htmlFor="team-notes" className="text-xs font-medium text-muted-foreground">Notes</label>
+                  <textarea id="team-notes" maxLength={5000} className="w-full border border-input bg-background rounded-md px-3 py-2 text-sm mt-1" rows={2} value={teamForm.notes} onChange={event => setTeamForm(form => ({ ...form, notes: event.target.value }))} /></div>
+              </div>
+              <DialogFooter>
+                <Button variant="outline" disabled={createTeamMut.isPending || updateTeamMut.isPending} onClick={() => setTeamDialog(false)}>Cancel</Button>
+                <Button disabled={!teamForm.name.trim() || !teamForm.campaignId || createTeamMut.isPending || updateTeamMut.isPending} onClick={() => {
+                  const campaign = campaigns.find(item => item.id === Number(teamForm.campaignId));
+                  const minHeadcount = Number(teamForm.minHeadcount);
+                  if (!campaign?.clientId || campaign.clientId !== (editingTeam?.clientId ?? clientFilter)) { toast.error("Select a campaign belonging to this client"); return; }
+                  if (!Number.isInteger(minHeadcount) || minHeadcount < 1) { toast.error("Min headcount must be a positive integer"); return; }
+                  const payload = { name: teamForm.name.trim(), campaignId: campaign.id, clientId: campaign.clientId, minHeadcount, notes: teamForm.notes.trim() };
+                  if (editingTeam) updateTeamMut.mutate({ id: editingTeam.id, ...payload });
+                  else createTeamMut.mutate(payload);
+                }}>{createTeamMut.isPending || updateTeamMut.isPending ? "Saving..." : editingTeam ? "Save" : "Create"}</Button>
+              </DialogFooter>
+            </DialogContent>
+          </Dialog>
+
           {loadingCampaigns ? (
             <div className="space-y-2">{[1,2,3].map(i => <div key={i} className="h-20 rounded-xl bg-muted/40 animate-pulse" />)}</div>
           ) : (campaigns as Campaign[]).length === 0 ? (

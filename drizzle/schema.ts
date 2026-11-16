@@ -516,6 +516,22 @@ export const campaigns = mysqlTable("campaigns", {
 export type Campaign = typeof campaigns.$inferSelect;
 export type InsertCampaign = typeof campaigns.$inferInsert;
 
+/** Teams — grouping layer under campaigns. Client → Campaign → Team → Agents. */
+export const teams = mysqlTable("teams", {
+  id: int("id").autoincrement().primaryKey(),
+  name: varchar("name", { length: 255 }).notNull(),
+  clientId: int("clientId"),
+  campaignId: int("campaignId"),
+  minHeadcount: int("minHeadcount").notNull().default(1),
+  notes: text("notes"),
+  isActive: boolean("isActive").notNull().default(true),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+});
+export type Team = typeof teams.$inferSelect;
+export type InsertTeam = typeof teams.$inferInsert;
+
+
 /**
  * Workforce agents — agents who have passed mock call and joined operations.
  * Separate from training; linked to a candidate record by traineeCode.
@@ -525,6 +541,7 @@ export const workforceAgents = mysqlTable("workforce_agents", {
   id: int("id").autoincrement().primaryKey(),
   traineeCode: varchar("traineeCode", { length: 100 }).notNull().unique(),
   candidateId: int("candidateId").notNull(),
+  teamId: int("teamId"),
   campaignId: int("campaignId"),
   fullName: varchar("fullName", { length: 255 }).notNull(),
   alias: varchar("alias", { length: 100 }),           // English alias used on campaign

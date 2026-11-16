@@ -1,11 +1,13 @@
 import { useMemo, useState, useRef } from "react";
+import { useAuth } from "@/_core/hooks/useAuth";
+import { ManualPayrollEntry } from "@/components/ManualPayrollEntry";
 import { useIdempotencyKeys } from "@/lib/idempotency";
 import { missingPayrollColumns, findDuplicatePayrollRows } from "@shared/payrollImport";
 import { QueryError } from "@/components/QueryError";
 import { currentCycleMonth, payrollWorkingMonth } from "@/lib/cycle";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { Badge } from "@/components/ui/badge";
 import { Upload, Download, ChevronDown, ChevronUp, FileSpreadsheet, CheckCircle2, Clock, Trash2, Pencil, AlertTriangle, Info, PlusCircle, X } from "lucide-react";
@@ -105,8 +107,10 @@ function n(v: string | number | null | undefined) {
 // ─── Main Component ───────────────────────────────────────────────────────────
 
 export default function PayrollPage() {
+  const { user } = useAuth();
+  const canManageManualPayroll = ["owner", "admin", "hr", "finance"].includes(user?.role ?? "");
   const utils = trpc.useUtils();
-  const [activeTab, setActiveTab] = useState<"status" | "upload" | "adjustments" | "trainers" | "bulk" | "stats">("status");
+  const [activeTab, setActiveTab] = useState<"status" | "upload" | "adjustments" | "trainers" | "bulk" | "stats" | "manual_entry">("status");
 
   // Trainee Salaries tab state
   const [trainerMonth, setTrainerMonth] = useState<string>(() => {
@@ -594,7 +598,7 @@ export default function PayrollPage() {
 
       {/* Tab bar */}
       <div className="flex gap-1 border-b overflow-x-auto">
-        {(["status", "bulk", "stats", "adjustments", "trainers", "upload"] as const).map(tab => (
+        {(["status", "bulk", "stats", "adjustments", "trainers", "upload", "manual_entry"] as const).filter(tab => tab !== "manual_entry" || canManageManualPayroll).map(tab => (
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
@@ -604,7 +608,7 @@ export default function PayrollPage() {
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            {tab === "status" ? "Payment Status" : tab === "bulk" ? "Bulk Pay" : tab === "stats" ? "Stats" : tab === "adjustments" ? "Manual Adjustments" : tab === "trainers" ? "Trainee Salaries" : "Upload History"}
+            {tab === "status" ? "Payment Status" : tab === "bulk" ? "Bulk Pay" : tab === "stats" ? "Stats" : tab === "adjustments" ? "Manual Adjustments" : tab === "trainers" ? "Trainee Salaries" : tab === "manual_entry" ? "Manual Entry" : "Upload History"}
           </button>
         ))}
       </div>
@@ -1545,6 +1549,9 @@ export default function PayrollPage() {
           </div>
         </div>
       )}
+
+      {/* ── Manual Payroll Entry Tab ── */}
+      {activeTab === "manual_entry" && canManageManualPayroll && <ManualPayrollEntry />}
 
       {/* ── Edit Record Dialog ── */}
       <Dialog open={editingRow !== null} onOpenChange={(o) => { if (!o) { setEditingRow(null); setEditValues({}); } }}>

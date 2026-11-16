@@ -1,0 +1,81 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { appRouter } from "./routers";
+import { getDb } from "./db";
+import type { TrpcContext } from "./_core/context";
+
+vi.mock("./db", async importOriginal => ({
+  ...await importOriginal<typeof import("./db")>(),
+  getDb: vi.fn(),
+}));
+vi.mock("./audit", () => ({ writeAudit: vi.fn().mockResolvedValue(undefined) }));
+
+type Role = NonNullable<TrpcContext["user"]>["role"];
+function caller(role: Role = "finance", permissions: string[] | null = ["*"]) {
+  return appRouter.createCaller({
+    user: {
+      id: 1, openId: `test-${role}`, name: "Payroll tester", email: "test@example.com",
+      role, permissions, loginMethod: "manus", createdAt: new Date(), updatedAt: new Date(), lastSignedIn: new Date(),
+    } as NonNullable<TrpcContext["user"]>,
+    agent: null,
+    req: { protocol: "https", headers: {} } as TrpcContext["req"],
+    res: {} as TrpcContext["res"],
+  });
+}
+const entry = {
+  agentCode: "T-TEST", month: "2026-11", baseSalary: "10000.00", coachingBonus: "500.00",
+  commissionEgp: "1200.00", totalDeductions: "250.00", netPay: "99999.00",
+};
+const stored = vi.fn().mockResolvedValue([{ insertId: 1 }]);
+const limit = vi.fn();
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  limit.mockResolvedValue([{ waCandidateId: 7, waCrdts: "114000" }]);
+  const chain = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
+  vi.mocked(getDb).mockResolvedValue({ select: vi.fn(() => chain), insert: vi.fn(() => ({ values: stored })) } as never);
+});
+
+describe("Batch 27 manual payroll server safeguards", () => {
+  for (const role of ["owner", "admin", "hr", "finance"] as Role[]) {
+    it(`${role} can save an eligible agent and server ignores arbitrary submitted net`, async () => {
+      await expect(caller(role).auth.createManualPayrollRecord(entry)).resolves.toEqual({ ok: true });
+      expect(stored).toHaveBeenCalledWith(expect.objectContaining({
+        agentCode: "T-TEST", candidateId: 7, crdts: "114000", netPay: "10250.00", commissionEgp: "1200.00",
+      }));
+    });
+  }
+  for (const role of ["manager", "ops_manager", "team_lead", "bd", "user", "viewer"] as Role[]) {
+    it(`${role} cannot submit or read the manual payroll picker`, async () => {
+      await expect(caller(role).auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(caller(role).auth.listManualPayrollAgents()).rejects.toMatchObject({ code: "FORBIDDEN" });
+      expect(getDb).not.toHaveBeenCalled();
+      expect(stored).not.toHaveBeenCalled();
+    });
+  }
+  it("rejects unknown agents, missing campaigns and campaigns not flagged for manual payroll", async () => {
+    limit.mockResolvedValue([]);
+    await expect(caller().auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(stored).not.toHaveBeenCalled();
+  });
+  it("rejects negative recomputed net instead of clamping or trusting supplied net", async () => {
+    await expect(caller().auth.createManualPayrollRecord({ ...entry, totalDeductions: "20000.00" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(stored).not.toHaveBeenCalled();
+  });
+  it("rejects an invalid calendar month", async () => {
+    await expect(caller().auth.createManualPayrollRecord({ ...entry, month: "2026-13" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(getDb).not.toHaveBeenCalled();
+  });
+  it("rejects amounts beyond DECIMAL(10,2) before insert", async () => {
+    await expect(caller().auth.createManualPayrollRecord({ ...entry, commissionEgp: "100000000.00" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(stored).not.toHaveBeenCalled();
+  });
+  it("rejects revoked finance access", async () => {
+    await expect(caller("finance", null).auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(getDb).not.toHaveBeenCalled();
+  });
+  it("fails closed if the database is unavailable", async () => {
+    vi.mocked(getDb).mockResolvedValue(null);
+    await expect(caller().auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "INTERNAL_SERVER_ERROR" });
+    expect(stored).not.toHaveBeenCalled();
+  });
+});

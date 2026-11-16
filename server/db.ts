@@ -1,3 +1,4 @@
+import { assertTeamAssignment, nextTeamId } from "./teamAssignments";
 import { and, asc, desc, eq, getTableColumns, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -1685,18 +1686,49 @@ export async function ensureClientCampaign(clientId: number): Promise<{ campaign
   });
 }
 
-export async function updateCampaign(id: number, data: Partial<{ name: string; clientId: number | null; minHeadcount: number; workDays: "all" | "weekdays"; notes: string }>) {
+export async function updateCampaign(id: number, data: Partial<{ name: string; clientId: number | null; minHeadcount: number; workDays: "all" | "weekdays"; notes: string }>, allowClientReassignment = true) {
   const db = await getDb();
   if (!db) return;
-  const { campaigns } = await import("../drizzle/schema");
-  await db.update(campaigns).set(data).where(eq(campaigns.id, id));
+  const { campaigns, clients, teams } = await import("../drizzle/schema");
+  if (data.clientId === undefined) {
+    await db.update(campaigns).set(data).where(eq(campaigns.id, id));
+    return;
+  }
+  await db.transaction(async (tx) => {
+    const [campaign] = await tx.select({ id: campaigns.id, clientId: campaigns.clientId })
+      .from(campaigns).where(eq(campaigns.id, id)).for("update").limit(1);
+    if (!campaign) throw new TRPCError({ code: "NOT_FOUND", message: "Campaign not found" });
+    if (data.clientId !== campaign.clientId) {
+      // Check the actual ownership change under the lock, not a stale route-level read.
+      if (!allowClientReassignment) throw new TRPCError({ code: "FORBIDDEN", message: "Your role cannot change campaign ownership." });
+      // Current read: even an inactive or empty team must keep its campaign/client parents.
+      const [team] = await tx.select({ id: teams.id }).from(teams)
+        .where(eq(teams.campaignId, id)).for("update").limit(1);
+      if (team) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "This campaign still has teams. Move or delete all teams before changing its client." });
+      if (data.clientId !== null && data.clientId !== undefined) {
+        // Serialize assignment with client deletion; team writes also hold this parent lock.
+        const [client] = await tx.select({ id: clients.id }).from(clients)
+          .where(eq(clients.id, data.clientId)).for("update").limit(1);
+        if (!client) throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
+      }
+    }
+    await tx.update(campaigns).set(data).where(eq(campaigns.id, id));
+  });
 }
 
 export async function deleteCampaign(id: number) {
   const db = await getDb();
   if (!db) return;
-  const { campaigns } = await import("../drizzle/schema");
-  await db.delete(campaigns).where(eq(campaigns.id, id));
+  const { campaigns, teams } = await import("../drizzle/schema");
+  await db.transaction(async (tx) => {
+    const [campaign] = await tx.select({ id: campaigns.id }).from(campaigns)
+      .where(eq(campaigns.id, id)).for("update").limit(1);
+    if (!campaign) return;
+    const [team] = await tx.select({ id: teams.id }).from(teams)
+      .where(eq(teams.campaignId, id)).for("update").limit(1);
+    if (team) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "This campaign still has teams. Move or delete all teams before deleting the campaign." });
+    await tx.delete(campaigns).where(eq(campaigns.id, id));
+  });
 }
 
 // ─── Clients ──────────────────────────────────────────────────────────────────
@@ -1727,10 +1759,7 @@ export async function updateClient(id: number, data: Partial<{ name: string; sho
 }
 
 export async function assignCampaignToClient(campaignId: number, clientId: number | null) {
-  const db = await getDb();
-  if (!db) return;
-  const { campaigns } = await import("../drizzle/schema");
-  await db.update(campaigns).set({ clientId }).where(eq(campaigns.id, campaignId));
+  return updateCampaign(campaignId, { clientId });
 }
 
 export async function listWorkforceAgentsByClient(clientId: number, includeFormer?: boolean) {
@@ -1742,6 +1771,7 @@ export async function listWorkforceAgentsByClient(clientId: number, includeForme
     traineeCode: workforceAgents.traineeCode,
     candidateId: workforceAgents.candidateId,
     campaignId: workforceAgents.campaignId,
+    teamId: workforceAgents.teamId,
     campaignName: campaigns.name,
     fullName: workforceAgents.fullName,
     alias: workforceAgents.alias,
@@ -1816,6 +1846,7 @@ export async function listWorkforceAgents(campaignId?: number, teamLeader?: stri
     traineeCode: workforceAgents.traineeCode,
     candidateId: workforceAgents.candidateId,
     campaignId: workforceAgents.campaignId,
+    teamId: workforceAgents.teamId,
     campaignName: campaigns.name,
     fullName: workforceAgents.fullName,
     alias: workforceAgents.alias,
@@ -2074,14 +2105,28 @@ export async function getWorkforceAgentByCode(traineeCode: string) {
   return { ...rest, email: rest.email ?? candEmail ?? null, phone: rest.phone ?? candPhone ?? null };
 }
 
+export type TeamTransaction = Parameters<Parameters<NonNullable<Awaited<ReturnType<typeof getDb>>>["transaction"]>[0]>[0];
+
+/** Hold parent and team locks through the assignment write; team mutations use the same locks. */
+export async function validateWorkforceTeam(tx: TeamTransaction, teamId: number | null | undefined, campaignId?: number | null) {
+  if (teamId == null) return;
+  const { teams, campaigns, clients } = await import("../drizzle/schema");
+  const [campaign] = campaignId ? await tx.select({ clientId: campaigns.clientId }).from(campaigns)
+    .where(eq(campaigns.id, campaignId)).for("update").limit(1) : [];
+  const [client] = campaign?.clientId ? await tx.select({ id: clients.id }).from(clients)
+    .where(eq(clients.id, campaign.clientId)).for("update").limit(1) : [];
+  const [team] = await tx.select().from(teams).where(eq(teams.id, teamId)).for("update").limit(1);
+  assertTeamAssignment(team, campaignId, client?.id);
+}
+
 export async function createWorkforceAgent(data: {
   traineeCode: string; candidateId: number; fullName: string;
-  alias?: string; email?: string; phone?: string; campaignId?: number;
+  alias?: string; email?: string; phone?: string; campaignId?: number; teamId?: number | null;
   shiftHours?: string; teamLeader?: string; offDay1?: number; offDay2?: number; joinDate?: number;
   dialerCredentials?: string; crdts?: string; jobTitle?: string;
 }) {
   const db = await getDb();
-  if (!db) return;
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
   const { workforceAgents, batchCandidates } = await import("../drizzle/schema");
   // Carry the candidate's contact details onto the workforce row when the
   // promotion form left them blank — HR used to retype (or lose) them.
@@ -2092,7 +2137,10 @@ export async function createWorkforceAgent(data: {
     phone: data.phone ?? cand?.phone ?? undefined,
     email: data.email ?? cand?.email ?? undefined,
   };
-  await db.insert(workforceAgents).values(values);
+  await db.transaction(async tx => {
+    await validateWorkforceTeam(tx, data.teamId, data.campaignId);
+    await tx.insert(workforceAgents).values(values);
+  });
   // Promotion = hired: label the pipeline row and close out training.
   try {
     await db.update(candidates).set({ status: "hired", updatedAt: new Date() }).where(eq(candidates.id, data.candidateId));
@@ -2102,7 +2150,7 @@ export async function createWorkforceAgent(data: {
 }
 
 export async function updateWorkforceAgent(traineeCode: string, data: Partial<{
-  fullName: string; alias: string; email: string; phone: string; campaignId: number;
+  fullName: string; alias: string; email: string; phone: string; campaignId: number; teamId: number | null;
   shiftHours: string; teamLeader: string; offDay1: number; offDay2: number | null; joinDate: number; isActive: boolean;
   dialerCredentials: string; crdts: string; agentStatus: "active" | "inactive" | "frozen" | "resigned" | "terminated" | "blacklisted";
   workLocation: "office" | "wfh"; avatarUrl: string;
@@ -2112,9 +2160,20 @@ export async function updateWorkforceAgent(traineeCode: string, data: Partial<{
   profileLocked: boolean;
 }>) {
   const db = await getDb();
-  if (!db) return;
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
   const { workforceAgents } = await import("../drizzle/schema");
-  await db.update(workforceAgents).set(data).where(eq(workforceAgents.traineeCode, traineeCode));
+  if (data.teamId === undefined && data.campaignId === undefined) {
+    await db.update(workforceAgents).set(data).where(eq(workforceAgents.traineeCode, traineeCode));
+    return;
+  }
+  await db.transaction(async tx => {
+    const [previous] = await tx.select({ campaignId: workforceAgents.campaignId, teamId: workforceAgents.teamId })
+      .from(workforceAgents).where(eq(workforceAgents.traineeCode, traineeCode)).for("update").limit(1);
+    if (!previous) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+    const teamId = nextTeamId(previous, data);
+    await validateWorkforceTeam(tx, teamId, data.campaignId ?? previous.campaignId);
+    await tx.update(workforceAgents).set({ ...data, teamId }).where(eq(workforceAgents.traineeCode, traineeCode));
+  });
 }
 
 // ─── Agent Separations ────────────────────────────────────────────

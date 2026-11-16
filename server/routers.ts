@@ -1,3 +1,5 @@
+import { calcNet } from "../shared/pay";
+import { assertTeamCanBeDeleted } from "./teamAssignments";
 import { COOKIE_NAME, AUX_TYPES } from "@shared/const";
 import { finalPay as calcFinalPay, remainingOwed, validatePayrollRow } from "@shared/pay";
 import { and, isNull, sql as drizzleSql } from "drizzle-orm";
@@ -34,6 +36,8 @@ function redactAgentRows<T extends Record<string, unknown>>(rows: T[], role?: st
 }
 import { requireAgent, invalidateAgentSessionCache } from "./_core/agentAuth";
 import {
+  getDb,
+  type TeamTransaction,
   addStageNote,
   assignCandidateToBatch,
   bulkInsertCandidates,
@@ -412,11 +416,23 @@ const authRouter = router({
       return { ok: true } as const;
     }),
 
+  listManualPayrollAgents: staffProcedure.query(async ({ ctx }) => {
+    if (!["owner", "admin", "hr", "finance"].includes(ctx.user.role)) {
+      throw new TRPCError({ code: "FORBIDDEN", message: "Not authorised for manual payroll" });
+    }
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    const { workforceAgents, campaigns } = await import("../drizzle/schema");
+    const { eq } = await import("drizzle-orm");
+    return db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, campaignName: campaigns.name })
+      .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
+      .where(eq(campaigns.manualPayroll, true)).orderBy(workforceAgents.fullName);
+  }),
   /** Batch 24: manual payroll entry for campaigns with manualPayroll flag. */
   createManualPayrollRecord: staffProcedure
     .input(z.object({
       agentCode: z.string().min(1),
-      month: z.string().regex(/^\d{4}-\d{2}$/),
+      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
       baseSalary: z.string().regex(/^\d+(\.\d{1,2})?$/),
       commissionEgp: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
       coachingBonus: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
@@ -429,24 +445,24 @@ const authRouter = router({
       if (role !== "owner" && role !== "admin" && role !== "hr" && role !== "finance") {
         throw new TRPCError({ code: "FORBIDDEN", message: "Not authorised for manual payroll" });
       }
-      const { payrollRecords } = await import("../drizzle/schema");
+      const { payrollRecords, workforceAgents, campaigns } = await import("../drizzle/schema");
       const { getDb } = await import("./db");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      // Verify the agent belongs to a manual-payroll campaign (manualPayroll added via migration, not in Drizzle schema)
-      const { sql: _mpSql } = await import("drizzle-orm");
-      const _mpCheck = await db.execute(_mpSql`
-        SELECT c.manualPayroll, wa.candidateId AS waCandidateId, wa.crdts AS waCrdts
-        FROM workforce_agents wa
-        INNER JOIN campaigns c ON c.id = wa.campaignId
-        WHERE wa.traineeCode = ${input.agentCode}
-        LIMIT 1
-      `);
-      const _mpRows = Array.isArray(_mpCheck) ? _mpCheck : (_mpCheck as { rows?: unknown[] }).rows ?? [];
-      const _mpRow = (Array.isArray(_mpRows[0]) ? _mpRows[0][0] : _mpRows[0]) as { manualPayroll?: boolean | number; waCandidateId?: number; waCrdts?: string } | undefined;
-      if (_mpRow && !_mpRow.manualPayroll) {
+      // Use the same typed eligibility condition as the picker; unknown agents fail closed.
+      const { eq, and } = await import("drizzle-orm");
+      const [_mpRow] = await db.select({ waCandidateId: workforceAgents.candidateId, waCrdts: workforceAgents.crdts })
+        .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
+        .where(and(eq(workforceAgents.traineeCode, input.agentCode), eq(campaigns.manualPayroll, true))).limit(1);
+      if (!_mpRow) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign does not allow manual payroll entry" });
       }
+      const maxAmount = 10 ** 8 - 0.01; // payroll_records DECIMAL(10,2)
+      if (![input.baseSalary, input.coachingBonus, input.commissionEgp, input.totalDeductions].every(value => Number.isFinite(Number(value)) && Number(value) <= maxAmount)) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Payroll amounts exceed the supported range" });
+      }
+      const computedNet = calcNet(input);
+      if (!Number.isFinite(computedNet) || computedNet < 0 || computedNet > maxAmount) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid payroll amounts: net pay must be within the supported nonnegative range" });
       const now = Date.now();
       await db.insert(payrollRecords).values({
         agentCode: input.agentCode,
@@ -457,7 +473,7 @@ const authRouter = router({
         commissionEgp: input.commissionEgp,
         coachingBonus: input.coachingBonus,
         totalDeductions: input.totalDeductions,
-        netPay: input.netPay,
+        netPay: computedNet.toFixed(2),
         notes: input.notes ?? null,
         uploadedBy: (ctx.user as { name?: string }).name ?? "Admin (manual)",
         uploadedAt: now,
@@ -465,7 +481,7 @@ const authRouter = router({
         paymentStatus: "pending",
         status: "pending",
       });
-      await auditEntry(ctx.user, "manual_payroll_entry", "payroll", input.agentCode + "/" + input.month, JSON.stringify(input));
+      await auditEntry(ctx.user, "manual_payroll_entry", "payroll", input.agentCode + "/" + input.month, JSON.stringify({ ...input, netPay: computedNet.toFixed(2) }));
       return { ok: true } as const;
     }),
 });
@@ -2130,7 +2146,12 @@ const campaignsRouter = router({
       workDays: z.enum(["all", "weekdays"]).optional(),
       notes: z.string().optional(),
     }))
-    .mutation(({ input }) => { const { id, ...rest } = input; return updateCampaign(id, rest); }),
+    .mutation(({ input, ctx }) => {
+      const { id, ...rest } = input;
+      // Only ownership changes need team-write roles; ordinary campaign edits stay staff-accessible.
+      const canChangeOwner = ["owner", "admin", "hr", "manager", "ops_manager"].includes(ctx.user.role);
+      return updateCampaign(id, rest, canChangeOwner);
+    }),
 
   delete: adminProcedure
     .input(z.object({ id: z.number() }))
@@ -2488,6 +2509,7 @@ const workforceRouter = router({
       email: z.string().email().optional(),
       phone: z.string().optional(),
       campaignId: z.number().optional(),
+      teamId: z.number().int().positive().nullable().optional(),
       shiftHours: z.string().optional(),
       teamLeader: z.string().optional(),
       jobTitle: z.string().max(150).optional(),
@@ -2553,14 +2575,14 @@ const workforceRouter = router({
                 : `"${input.traineeCode}" belongs to a ${ex.agentStatus} agent (${ex.fullName}). Use Rehire on the Former Agents page instead.`,
             });
           }
-          const { eq: eqUpd } = await import("drizzle-orm");
-          await dbGuard.update(waTable).set({
+          await updateWorkforceAgent(input.traineeCode, {
             fullName: input.fullName ?? ex.fullName,
-            alias: input.alias ?? ex.alias,
+            alias: input.alias ?? ex.alias ?? undefined,
             agentStatus: "active",
             isActive: true,
             campaignId: input.campaignId ?? ex.campaignId,
-          }).where(eqUpd(waTable.traineeCode, input.traineeCode));
+            teamId: input.teamId,
+          });
           // Skip the createWorkforceAgent call below — record already updated
           return { restored: true, traineeCode: input.traineeCode };
         }
@@ -2654,6 +2676,7 @@ const workforceRouter = router({
       email: z.string().email().optional(),
       phone: z.string().optional(),
       campaignId: z.number().optional(),
+      teamId: z.number().int().positive().nullable().optional(),
       shiftHours: z.string().optional(),
       teamLeader: z.string().optional(),
       offDay1: z.number().int().min(0).max(6).optional(),
@@ -8892,12 +8915,20 @@ const clientsRouter = router({
       const { getDb } = await import("./db");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { clients: clT, campaigns: caT, clientPositions: cpT, workforceAgents: waT } = await import("../drizzle/schema");
-      const { eq, and, inArray, sql: rawSql } = await import("drizzle-orm");
+      const { clients: clT, campaigns: caT, clientPositions: cpT, workforceAgents: waT, teams: teamsT } = await import("../drizzle/schema");
+      const { eq, and, or, asc, inArray, sql: rawSql } = await import("drizzle-orm");
       const result = await db.transaction(async (tx) => {
         const [client] = await tx.select().from(clT).where(eq(clT.id, input.id)).for("update").limit(1);
         if (!client) throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
-        const camps = await tx.select({ id: caT.id, name: caT.name }).from(caT).where(eq(caT.clientId, input.id));
+        const camps = await tx.select({ id: caT.id, name: caT.name }).from(caT)
+          .where(eq(caT.clientId, input.id)).orderBy(asc(caT.id)).for("update");
+        // Current read after parent locks: all teams count, including inactive/empty ones and stale client links.
+        const [team] = await tx.select({ id: teamsT.id }).from(teamsT)
+          .where(camps.length
+            ? or(eq(teamsT.clientId, input.id), inArray(teamsT.campaignId, camps.map(c => c.id)))
+            : eq(teamsT.clientId, input.id))
+          .for("update").limit(1);
+        if (team) throw new TRPCError({ code: "PRECONDITION_FAILED", message: `${client.name} still has teams linked to it or its campaigns. Move or delete all teams before deleting the client.` });
         if (camps.length) {
           const [{ n }] = await tx.select({ n: rawSql<number>`count(*)` }).from(waT)
             .where(and(inArray(waT.campaignId, camps.map(c => c.id)), eq(waT.agentStatus, "active")));
@@ -8913,6 +8944,7 @@ const clientsRouter = router({
       return { ok: true, campaignsUnassigned: result.campaigns.length };
     }),
 
+  // The existing role guard matches team-write roles (owner/admin are included by roleProcedure).
   assignCampaign: roleProcedure("manager", "ops_manager", "hr")
     .input(z.object({
       campaignId: z.number().int().positive(),
@@ -10959,6 +10991,110 @@ const timeTrackingRouter = router({
     }),
 });
 
+
+// ─── Teams ────────────────────────────────────────────────────────────────────
+async function teamCampaignOwner(tx: TeamTransaction, campaignId: number, suppliedClientId?: number | null) {
+  const { campaigns, clients } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  const [campaign] = await tx.select({ id: campaigns.id, clientId: campaigns.clientId })
+    .from(campaigns).where(eq(campaigns.id, campaignId)).for("update").limit(1);
+  if (!campaign || !campaign.clientId) throw new TRPCError({ code: "BAD_REQUEST", message: "Select a campaign linked to a client" });
+  const [client] = await tx.select({ id: clients.id }).from(clients).where(eq(clients.id, campaign.clientId)).for("update").limit(1);
+  if (!client || (suppliedClientId !== undefined && suppliedClientId !== campaign.clientId)) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign does not belong to the selected client" });
+  }
+  return campaign.clientId;
+}
+
+const teamsRouter = router({
+  list: staffProcedure
+    .input(z.object({ clientId: z.number().optional(), campaignId: z.number().optional() }).optional())
+    .query(async ({ input }) => {
+      const { eq, and } = await import("drizzle-orm");
+      const { teams } = await import("../drizzle/schema");
+      const db = await getDb();
+      if (!db) return [];
+      const conditions = [];
+      if (input?.clientId) conditions.push(eq(teams.clientId, input.clientId));
+      if (input?.campaignId) conditions.push(eq(teams.campaignId, input.campaignId));
+      return db.select().from(teams).where(conditions.length ? and(...conditions) : undefined);
+    }),
+  create: opsWriteProcedure
+    .input(z.object({
+      name: z.string().trim().min(1).max(255), clientId: z.number().int().positive().optional(),
+      campaignId: z.number().int().positive(), minHeadcount: z.number().int().min(1).default(1),
+      notes: z.string().max(5000).optional(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { teams } = await import("../drizzle/schema");
+      const created = await db.transaction(async tx => {
+        const clientId = await teamCampaignOwner(tx, input.campaignId, input.clientId);
+        const [result] = await tx.insert(teams).values({ ...input, clientId });
+        return { id: result.insertId, clientId };
+      });
+      await auditEntry(ctx.user, "create_team", "team", String(created.id), JSON.stringify({ ...input, clientId: created.clientId }));
+      return { id: created.id };
+    }),
+  update: opsWriteProcedure
+    .input(z.object({
+      id: z.number().int().positive(), name: z.string().trim().min(1).max(255).optional(),
+      clientId: z.number().int().positive().optional(), campaignId: z.number().int().positive().optional(),
+      minHeadcount: z.number().int().min(1).optional(), notes: z.string().max(5000).optional(), isActive: z.boolean().optional(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { eq } = await import("drizzle-orm");
+      const { teams, workforceAgents } = await import("../drizzle/schema");
+      const values = await db.transaction(async tx => {
+        const [team] = await tx.select().from(teams).where(eq(teams.id, input.id)).for("update").limit(1);
+        if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Team not found" });
+        const campaignId = input.campaignId ?? team.campaignId;
+        if (!campaignId) throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign is required for a team" });
+        const clientId = await teamCampaignOwner(tx, campaignId, input.clientId);
+        const [linked] = await tx.select({ id: workforceAgents.id }).from(workforceAgents)
+          .where(eq(workforceAgents.teamId, input.id)).for("update").limit(1);
+        if (linked && (campaignId !== team.campaignId || clientId !== team.clientId || input.isActive === false)) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Unassign all agents before moving or deactivating this team" });
+        }
+        const { id, ...rest } = input;
+        const update = { ...rest, campaignId, clientId };
+        await tx.update(teams).set(update).where(eq(teams.id, id));
+        return update;
+      });
+      await auditEntry(ctx.user, "update_team", "team", String(input.id), JSON.stringify(values));
+      return { ok: true };
+    }),
+  delete: adminProcedure
+    .input(z.object({ id: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { eq } = await import("drizzle-orm");
+      const { teams, workforceAgents } = await import("../drizzle/schema");
+      await db.transaction(async tx => {
+        const [team] = await tx.select({ id: teams.id }).from(teams).where(eq(teams.id, input.id)).for("update").limit(1);
+        if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Team not found" });
+        // Current read includes inactive, former and demo rows; the team lock serializes assignments.
+        const linked = await tx.select({ id: workforceAgents.id }).from(workforceAgents)
+          .where(eq(workforceAgents.teamId, input.id)).for("update");
+        assertTeamCanBeDeleted(linked.length);
+        await tx.delete(teams).where(eq(teams.id, input.id));
+      });
+      await auditEntry(ctx.user, "delete_team", "team", String(input.id));
+      return { ok: true };
+    }),
+  assignAgent: opsWriteProcedure
+    .input(z.object({ traineeCode: z.string().min(1), teamId: z.number().int().positive().nullable() }))
+    .mutation(async ({ ctx, input }) => {
+      await updateWorkforceAgent(input.traineeCode, { teamId: input.teamId });
+      await auditEntry(ctx.user, "assign_agent_team", "team", String(input.teamId), input.traineeCode);
+      return { ok: true };
+    }),
+});
+
 export const appRouter = router({
   auth: authRouter,
   candidates: candidatesRouter,
@@ -10974,6 +11110,7 @@ export const appRouter = router({
   referrals: referralsRouter,
   notifications: notificationsRouter,
   campaigns: campaignsRouter,
+  teams: teamsRouter,
   workforce: workforceRouter,
   paymentMethods: paymentMethodsRouter,
   agentComments: agentCommentsRouter,
