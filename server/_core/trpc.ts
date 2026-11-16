@@ -96,7 +96,13 @@ const requireAgentSession = t.middleware(async ({ ctx, next, path }) => {
 
 /** Agent-portal session OR a staff login — for shared read-only data (presence, leaderboard). */
 const requireAgentOrStaff = t.middleware(async ({ ctx, next, path }) => {
-  const staffOk = !!(ctx.user && isStaff(ctx.user.role));
+  const staffRole = !!(ctx.user && isStaff(ctx.user.role));
+  const revokedStaff = staffRole && ctx.user?.role !== "owner" && ctx.user?.permissions === null;
+  const staffOk = staffRole && !revokedStaff;
+  // A revoked Hub cookie cannot grant access or bypass an agent's forced-password change.
+  if (!ctx.agent && revokedStaff) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
+  }
   if (!ctx.agent && !staffOk) {
     throw new TRPCError({ code: "UNAUTHORIZED", message: "Login required" });
   }

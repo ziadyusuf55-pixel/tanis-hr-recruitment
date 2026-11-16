@@ -933,7 +933,13 @@ export default function Settings() {
                               } else {
                                 next = perms.filter((p: string) => !(g.paths as readonly string[]).includes(p));
                               }
-                              updatePermsMutation.mutate({ openId: u.openId, permissions: next.length > 0 ? next : null });
+                              {
+                                if (next.length > 0) {
+                                  updatePermsMutation.mutate({ openId: u.openId, permissions: next });
+                                } else if (confirm("This will lock out " + (u.name || u.email) + ". Continue?")) {
+                                  updatePermsMutation.mutate({ openId: u.openId, permissions: null });
+                                }
+                              }
                             }} />
                             {g.label}
                           </label>

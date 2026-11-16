@@ -270,7 +270,7 @@ const authRouter = router({
   }),
 
   /** Batch 26: list all role permission defaults. */
-  getRoleDefaults: staffProcedure.query(async ({ ctx }) => {
+  getRoleDefaults: adminProcedure.query(async ({ ctx }) => {
     if (ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner can view role defaults" });
     const { rolePermissionDefaults } = await import("../drizzle/schema");
     const { getDb } = await import("./db");
@@ -304,7 +304,7 @@ const authRouter = router({
     }),
 
   /** Batch 24: owner sets per-user module access. */
-  updateUserPermissions: staffProcedure
+  updateUserPermissions: adminProcedure
     .input(z.object({
       openId: z.string().min(1),
       permissions: z.array(z.string()).nullable(),
@@ -429,7 +429,7 @@ const authRouter = router({
       .where(eq(campaigns.manualPayroll, true)).orderBy(workforceAgents.fullName);
   }),
   /** Batch 24: manual payroll entry for campaigns with manualPayroll flag. */
-  createManualPayrollRecord: staffProcedure
+  createManualPayrollRecord: roleProcedure("hr", "finance")
     .input(z.object({
       agentCode: z.string().min(1),
       month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
@@ -441,10 +441,7 @@ const authRouter = router({
       notes: z.string().max(1000).optional(),
     }))
     .mutation(async ({ ctx, input }) => {
-      const role = (ctx.user as { role?: string })?.role;
-      if (role !== "owner" && role !== "admin" && role !== "hr" && role !== "finance") {
-        throw new TRPCError({ code: "FORBIDDEN", message: "Not authorised for manual payroll" });
-      }
+      // Role check handled by roleProcedure("hr", "finance") — owner/admin pass automatically
       const { payrollRecords, workforceAgents, campaigns } = await import("../drizzle/schema");
       const { getDb } = await import("./db");
       const db = await getDb();
@@ -463,6 +460,11 @@ const authRouter = router({
       }
       const computedNet = calcNet(input);
       if (!Number.isFinite(computedNet) || computedNet < 0 || computedNet > maxAmount) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid payroll amounts: net pay must be within the supported nonnegative range" });
+      // Batch 28: keep the existing unique index and return an actionable duplicate error.
+      const [existing] = await db.select({ id: payrollRecords.id }).from(payrollRecords)
+        .where(and(eq(payrollRecords.agentCode, input.agentCode), eq(payrollRecords.month, input.month)))
+        .limit(1);
+      if (existing) throw new TRPCError({ code: "CONFLICT", message: "Payroll record already exists for " + input.agentCode + " in " + input.month + ". Edit the existing record instead." });
       const now = Date.now();
       await db.insert(payrollRecords).values({
         agentCode: input.agentCode,

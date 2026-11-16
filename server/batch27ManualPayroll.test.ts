@@ -29,8 +29,9 @@ const stored = vi.fn().mockResolvedValue([{ insertId: 1 }]);
 const limit = vi.fn();
 
 beforeEach(() => {
-  vi.clearAllMocks();
-  limit.mockResolvedValue([{ waCandidateId: 7, waCrdts: "114000" }]);
+  vi.resetAllMocks();
+  stored.mockResolvedValue([{ insertId: 1 }]);
+  limit.mockResolvedValue([]).mockResolvedValueOnce([{ waCandidateId: 7, waCrdts: "114000" }]);
   const chain = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
   vi.mocked(getDb).mockResolvedValue({ select: vi.fn(() => chain), insert: vi.fn(() => ({ values: stored })) } as never);
 });
@@ -53,9 +54,22 @@ describe("Batch 27 manual payroll server safeguards", () => {
     });
   }
   it("rejects unknown agents, missing campaigns and campaigns not flagged for manual payroll", async () => {
-    limit.mockResolvedValue([]);
+    limit.mockReset().mockResolvedValue([]);
     await expect(caller().auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(stored).not.toHaveBeenCalled();
+  });
+  it("rejects a duplicate agent/month with CONFLICT before insert", async () => {
+    limit.mockResolvedValueOnce([{ id: 42 }]);
+    await expect(caller().auth.createManualPayrollRecord(entry)).rejects.toMatchObject({
+      code: "CONFLICT", message: "Payroll record already exists for T-TEST in 2026-11. Edit the existing record instead.",
+    });
+    expect(limit).toHaveBeenCalledTimes(2);
+    expect(stored).not.toHaveBeenCalled();
+  });
+  it("checks duplicates after eligibility and stores an eligible new entry", async () => {
+    await expect(caller().auth.createManualPayrollRecord(entry)).resolves.toEqual({ ok: true });
+    expect(limit).toHaveBeenCalledTimes(2);
+    expect(stored).toHaveBeenCalledTimes(1);
   });
   it("rejects negative recomputed net instead of clamping or trusting supplied net", async () => {
     await expect(caller().auth.createManualPayrollRecord({ ...entry, totalDeductions: "20000.00" })).rejects.toMatchObject({ code: "BAD_REQUEST" });

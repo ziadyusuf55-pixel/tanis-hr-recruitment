@@ -156,8 +156,9 @@ function useBdRole() {
 }
 function BellBadge() {
   const { user } = useAuth();
-  const role = (user as { role?: string } | null)?.role;
-  const { data: due = [] } = trpc.bd.dueReminders.useQuery(undefined, { refetchInterval: 120000, enabled: hasAnyAccess(role) });
+  const role = (user as { role?: string; permissions?: string[] } | null)?.role;
+  const _bellPerms = (user as { permissions?: string[] | null } | null)?.permissions;
+  const { data: due = [] } = trpc.bd.dueReminders.useQuery(undefined, { refetchInterval: 120000, enabled: hasAnyAccess(role, _bellPerms) });
   const list = due as { id: number; title: string; reminderDate: string | null; reminderNote: string | null }[];
   const [open, setOpen] = useState(false);
   const count = list.length;
