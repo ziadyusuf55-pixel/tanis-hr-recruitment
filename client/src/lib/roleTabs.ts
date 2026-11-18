@@ -17,7 +17,7 @@ export type AppRole =
 // ── Path groups ──────────────────────────────────────────────────
 const OPERATIONS = ["/operations", "/former-agents", "/adherence", "/quality", "/coaching-admin", "/client-logouts", "/cycle-tracker", "/ot", "/performance"];
 const MONEY      = ["/payroll", "/commission", "/payment-preferences", "/advances"];
-const HR_NO_MONEY = ["/candidates", "/performance-reports", "/agent-profiles", "/leave-management", "/academy", "/contracts", "/former-agents"];
+const HR_NO_MONEY = ["/candidates", "/performance-reports", "/agent-profiles", "/leave-management", "/academy", "/contracts", "/former-agents", "/warnings"];
 const HR_TABS    = [...HR_NO_MONEY, ...MONEY, "/all-documents", "/coaching-admin"];
 const EXTRAS     = ["/requests", "/training"];
 const EVERYTHING_BUT_SETTINGS = [
@@ -30,7 +30,7 @@ export const ROLE_PATHS: Record<string, string[]> = {
   admin: [...EVERYTHING_BUT_SETTINGS, "/settings"],
   manager: EVERYTHING_BUT_SETTINGS,
   hr: ["/", ...HR_TABS, "/requests", "/training", "/business-development", "/my-profile", "/time-tracking", "/management-aux"],
-  ops_manager: ["/", ...OPERATIONS, "/performance-reports", "/clients", "/training", "/requests", "/business-development", "/my-profile", "/time-tracking", "/management-aux", "/leave-management", "/agent-profiles"],
+  ops_manager: ["/", ...OPERATIONS, "/performance-reports", "/clients", "/training", "/requests", "/business-development", "/my-profile", "/time-tracking", "/management-aux", "/leave-management", "/agent-profiles", "/warnings"],
   team_lead: ["/", ...OPERATIONS, ...HR_NO_MONEY, ...EXTRAS, "/business-development", "/my-profile", "/time-tracking"],
   finance: ["/", ...OPERATIONS, ...MONEY, "/coaching-admin", "/my-profile", "/time-tracking"],
   bd: ["/business-development", ...OPERATIONS, "/my-profile"],
@@ -40,7 +40,7 @@ export const ROLE_PATHS: Record<string, string[]> = {
 export const MODULE_GROUPS = [
   { key: "dashboard",   label: "Dashboard",            paths: ["/"] },
   { key: "operations",  label: "Operations",           paths: [...OPERATIONS, "/management-aux"] },
-  { key: "hr",          label: "HR & Recruitment",     paths: ["/candidates", "/performance-reports", "/agent-profiles", "/leave-management", "/academy", "/contracts", "/all-documents"] },
+  { key: "hr",          label: "HR & Recruitment",     paths: ["/candidates", "/performance-reports", "/agent-profiles", "/leave-management", "/academy", "/contracts", "/all-documents", "/warnings"] },
   { key: "payroll",     label: "Payroll & Finance",    paths: MONEY },
   { key: "time",        label: "Time Tracking",        paths: ["/time-tracking"] },
   { key: "requests",    label: "Requests & Training",  paths: ["/requests", "/training"] },

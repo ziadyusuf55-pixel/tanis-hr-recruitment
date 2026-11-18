@@ -1,4 +1,6 @@
 import { calcNet } from "../shared/pay";
+import { createManagementPayrollEntry, getPayrollMonthsByWorkforceCode, getPayrollRecordByWorkforceCode } from "./batch29Payroll";
+import { withdrawPendingResignation } from "./withdrawResignation";
 import { assertTeamCanBeDeleted } from "./teamAssignments";
 import { COOKIE_NAME, AUX_TYPES } from "@shared/const";
 import { finalPay as calcFinalPay, remainingOwed, validatePayrollRow } from "@shared/pay";
@@ -485,6 +487,25 @@ const authRouter = router({
       });
       await auditEntry(ctx.user, "manual_payroll_entry", "payroll", input.agentCode + "/" + input.month, JSON.stringify({ ...input, netPay: computedNet.toFixed(2) }));
       return { ok: true } as const;
+    }),
+
+  /** Management payroll uses an existing stable staff code; HR/owner only. */
+  createManagementPayroll: roleProcedure("hr")
+    .input(z.object({
+      staffCode: z.string().trim().min(1).max(100),
+      month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/),
+      baseSalary: z.number().finite().nonnegative(),
+      bonuses: z.number().finite().nonnegative().default(0),
+      deductions: z.number().finite().nonnegative().default(0),
+      netPay: z.number().finite().nonnegative().optional(),
+      notes: z.string().max(1000).optional(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      // Standard role middleware admits admins, but this feature is explicitly HR/owner only.
+      if (ctx.user.role !== "hr" && ctx.user.role !== "owner") {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only HR and Owner can add management payroll" });
+      }
+      return createManagementPayrollEntry(input, ctx.user);
     }),
 });
 
@@ -3815,6 +3836,15 @@ const separationRouter = router({
       await scheduleResignation(input.agentCode, input.effectiveDate, input.reason, adminName);
       return { success: true };
     }),
+  /** Withdraw only an identified, unapplied resignation; applied exits require rehire. */
+  withdrawResignation: roleProcedure("hr", "manager", "ops_manager")
+    .input(z.object({
+      traineeCode: z.string().trim().min(1).max(100),
+      separationId: z.number().int().positive(),
+      reason: z.string().trim().max(1000).optional(),
+    }))
+    .mutation(({ ctx, input }) => withdrawPendingResignation(input, ctx.user)),
+
   // Cancel a pending scheduled separation
   cancelScheduled: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ agentCode: z.string() }))
@@ -4066,15 +4096,17 @@ const payrollV2Router = router({
   // Agent portal: derive CRDTS from cookie automatically
   getMyMonthsFromCookie: agentProcedure.query(async ({ ctx }) => {
     const agent = await getWorkforceAgentByCode(ctx.agent.traineeCode);
-    if (!agent?.crdts) return [];
-    return getMyPayrollMonthsByCrdts(agent.crdts, agent.id);
+    if (!agent) return [];
+    if (agent.crdts?.trim()) return getMyPayrollMonthsByCrdts(agent.crdts, agent.id);
+    return getPayrollMonthsByWorkforceCode(agent);
   }),
   getMyRecordFromCookie: agentProcedure
     .input(z.object({ month: z.string() }))
     .query(async ({ ctx, input }) => {
       const agent = await getWorkforceAgentByCode(ctx.agent.traineeCode);
-      if (!agent?.crdts) return null;
-      return getMyPayrollRecordByCrdts(agent.crdts, input.month, agent.id);
+      if (!agent) return null;
+      if (agent.crdts?.trim()) return getMyPayrollRecordByCrdts(agent.crdts, input.month, agent.id);
+      return getPayrollRecordByWorkforceCode(agent, input.month);
     }),
   // Admin: get all payroll records for a specific agent by CRDTS
   getAgentPayrollHistory: roleProcedure("finance", "hr", "manager")
@@ -8296,11 +8328,35 @@ const warningsRouter = router({
       return db.select().from(agentWarnings).where(eq(agentWarnings.traineeCode, input.traineeCode)).orderBy(desc(agentWarnings.issuedAt));
     }),
 
+  /** List ALL warnings using the existing warning-read role policy. */
+  listAll: roleProcedure("hr", "manager", "ops_manager", "team_lead").query(async () => {
+    const { getDb } = await import("./db");
+    const { agentWarnings, workforceAgents } = await import("../drizzle/schema");
+    const { desc, eq } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) return [];
+    const rows = await db.select({
+      id: agentWarnings.id,
+      traineeCode: agentWarnings.traineeCode,
+      warningType: agentWarnings.warningType,
+      reason: agentWarnings.reason,
+      issuedBy: agentWarnings.issuedBy,
+      issuedAt: agentWarnings.issuedAt,
+      acknowledged: agentWarnings.acknowledged,
+      note: agentWarnings.note,
+      agentName: workforceAgents.fullName,
+      agentAlias: workforceAgents.alias,
+    }).from(agentWarnings)
+      .leftJoin(workforceAgents, eq(agentWarnings.traineeCode, workforceAgents.traineeCode))
+      .orderBy(desc(agentWarnings.issuedAt));
+    return rows;
+  }),
+
   /** Issue a warning — HR/manager only */
   issue: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({
       traineeCode: z.string(),
-      warningType: z.enum(["verbal", "written", "final"]),
+      warningType: z.enum(["verbal", "written", "final", "investigation", "deduction"]),
       reason: z.string().min(10),
       note: z.string().optional(),
     }))

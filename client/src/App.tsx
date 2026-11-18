@@ -66,6 +66,7 @@ const TimeTrackerPage = lazyPage(() => import("./pages/TimeTrackerPage"));
 const ManagementAux = lazyPage(() => import("./pages/ManagementAux"));
 const ClientLogoutsAdmin = lazyPage(() => import("./pages/ClientLogoutsAdmin"));
 const ChangePasswordPage = lazyPage(() => import("./pages/ChangePasswordPage"));
+const WarningsAdmin = lazyPage(() => import("./pages/WarningsAdmin"));
 
 const PageFallback = () => (
   <div className="min-h-[50vh] flex items-center justify-center">
@@ -188,6 +189,7 @@ function Router() {
       <Route path="/time-tracking" component={() => <ProtectedRoute component={TimeTrackingAdmin} />} />
       <Route path="/management-aux" component={() => <ProtectedRoute component={ManagementAux} />} />
       <Route path="/agent/tracker" component={agentPage(TimeTrackerPage)} />
+      <Route path="/warnings" component={() => <ProtectedRoute component={WarningsAdmin} />} />
       <Route path="/requests" component={() => <ProtectedRoute component={Requests} />} />
       <Route path="/settings" component={() => <ProtectedRoute component={Settings} />} />
       <Route path="/admin-invite" component={AdminInviteAccept} />

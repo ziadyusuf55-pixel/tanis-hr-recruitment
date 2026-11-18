@@ -1581,7 +1581,7 @@ export const slackPingLog = mysqlTable("slack_ping_log", {
 export const agentWarnings = mysqlTable("agent_warnings", {
   id:           int("id").autoincrement().primaryKey(),
   traineeCode:  varchar("traineeCode", { length: 100 }).notNull(),
-  warningType:  mysqlEnum("warningType", ["verbal", "written", "final"]).notNull(),
+  warningType:  mysqlEnum("warningType", ["verbal", "written", "final", "investigation", "deduction"]).notNull(),
   reason:       text("reason").notNull(),
   issuedBy:     varchar("issuedBy", { length: 255 }),
   issuedAt:     bigint("issuedAt", { mode: "number" }).notNull(),

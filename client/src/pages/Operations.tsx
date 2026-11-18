@@ -481,6 +481,7 @@ type WorkforceAgent = {
   traineeCode: string;
   candidateId: number;
   campaignId?: number | null;
+  teamId?: number | null;
   campaignName?: string | null;
   fullName: string;
   alias?: string | null;
@@ -830,6 +831,7 @@ export default function Operations() {
   const [selectedPosition, setSelectedPosition] = useState<string | "all">("all");
   const [search, setSearch] = useState("");
   const [tlFilter, setTlFilter] = useState<string>("all");
+  const [teamFilter, setTeamFilter] = useState<string>("all");
   const [agentStatusFilter, setAgentStatusFilter] = useState<"active" | "all">("active");
   const searchStr = useSearch();
   // Read highlight from URL param — if present, save to sessionStorage so it persists after back navigation
@@ -843,9 +845,16 @@ export default function Operations() {
   // Data
   const { data: campaigns = [], isLoading: loadingCampaigns } = trpc.campaigns.list.useQuery();
 
-  const { data: teamsList = [], error: teamsError, refetch: refetchTeams } = trpc.teams.list.useQuery(
+  const { data: teamsList = [], error: teamsError, isSuccess: teamsLoaded, isFetching: teamsFetching, refetch: refetchTeams } = trpc.teams.list.useQuery(
     typeof clientFilter === "number" ? { clientId: clientFilter } : undefined
   );
+  // A team selection belongs to its client/campaign context, not to a TL name.
+  useEffect(() => { setTeamFilter("all"); }, [clientFilter, selectedCampaignId]);
+  useEffect(() => {
+    // The query's default empty array is not evidence that a selected team vanished.
+    if (!teamsLoaded || teamsFetching || teamsError || teamFilter === "all") return;
+    if (!teamsList.some(team => String(team.id) === teamFilter)) setTeamFilter("all");
+  }, [teamsList, teamsLoaded, teamsFetching, teamsError, teamFilter]);
   const { data: teamRoster = [], error: teamRosterError, isLoading: teamRosterLoading } = trpc.workforce.list.useQuery({ includeFormer: true }, { enabled: activeTab === "campaigns" });
   const createTeamMut = trpc.teams.create.useMutation({ onSuccess: () => { refetchTeams(); setTeamDialog(false); toast.success("Team created"); }, onError: (e) => toast.error(getErrorMessage(e)) });
   const updateTeamMut = trpc.teams.update.useMutation({ onSuccess: () => { refetchTeams(); setTeamDialog(false); toast.success("Team updated"); }, onError: (e) => toast.error(getErrorMessage(e)) });
@@ -1134,6 +1143,7 @@ export default function Operations() {
       (a.alias ?? "").toLowerCase().includes(q) ||
       (a.crdts ?? "").toLowerCase().includes(q);
     const matchesTL = tlFilter === "all" || a.teamLeader === tlFilter;
+    const matchesTeam = teamFilter === "all" || String(a.teamId ?? "") === teamFilter;
     const status = a.agentStatus ?? "active";
     // Operations only shows active, frozen, or inactive agents — resigned/terminated go to Former Agents
     if (status === "resigned" || status === "terminated" || status === "blacklisted") return false;
@@ -1143,7 +1153,7 @@ export default function Operations() {
       ? true
       : (a.campaignId != null && visibleCampaignIds.has(a.campaignId));
     const matchesPosition = !positionMode || selectedPosition === "all" || ((a.jobTitle ?? "").trim() || "No position set") === selectedPosition;
-    return matchesSearch && matchesTL && matchesStatus && matchesClient && matchesPosition;
+    return matchesSearch && matchesTL && matchesTeam && matchesStatus && matchesClient && matchesPosition;
   });
 
   // Former agents (resigned/terminated/blacklisted) still visible ONLY because salary isn't settled
@@ -1540,6 +1550,18 @@ export default function Operations() {
                 {uniqueTLs.map(tl => <option key={tl} value={tl}>{tl}</option>)}
               </select>
             )}
+            <select
+              aria-label="Filter by team"
+              className="h-9 rounded-md border bg-background px-3 text-sm focus:outline-none focus:ring-2 focus:ring-primary/30"
+              value={teamFilter}
+              onChange={e => setTeamFilter(e.target.value)}
+              disabled={!teamsLoaded || teamsFetching || !!teamsError}
+            >
+              <option value="all">All Teams</option>
+              {teamsList.filter(team => selectedCampaignId === "all" || team.campaignId === selectedCampaignId).map(team => (
+                <option key={team.id} value={String(team.id)}>{team.name}</option>
+              ))}
+            </select>
             <span className="text-sm text-muted-foreground">{filteredAgents.length} agent{filteredAgents.length !== 1 ? "s" : ""}</span>
             <div className="ml-auto flex items-center gap-2">
               <Button size="sm" variant="outline" className="gap-1.5" onClick={() => setShowExportModal(true)}>
