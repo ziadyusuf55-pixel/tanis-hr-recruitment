@@ -505,6 +505,12 @@ export async function agentHasPayrollHistory(traineeCode: string): Promise<boole
   const [byCode] = await db.select({ id: payrollRecords.id }).from(payrollRecords)
     .where(eq(payrollRecords.agentCode, traineeCode)).limit(1);
   if (byCode) return true;
+  // Batch 31: people with no dialer number (management, manual payroll) have their older adjustments and
+  // commission filed under the STAFF CODE in the crdts column, with no owner id. That is money history too.
+  const [adjByCode] = await db.select({ id: payrollAdjustments.id }).from(payrollAdjustments).where(eq(payrollAdjustments.crdts, traineeCode)).limit(1);
+  if (adjByCode) return true;
+  const [commByCode] = await db.select({ id: commissions.id }).from(commissions).where(eq(commissions.crdts, traineeCode)).limit(1);
+  if (commByCode) return true;
   if (cands.length) {
     const [p] = await db.select({ id: payrollRecords.id }).from(payrollRecords).where(inArray(payrollRecords.crdts, cands)).limit(1);
     if (p) return true;
@@ -2828,7 +2834,7 @@ export type DbExec = Awaited<ReturnType<typeof getDb>> extends infer D ? NonNull
  * change mid-month must update the same row instead of colliding on insert.
  * Pass `exec` to run inside a transaction.
  */
-async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input) {
+async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input, opts?: { skipManagement?: ManagementPayrollIdentity }) {
   const { payrollRecords } = await import("../drizzle/schema");
   // Leaver-safe keying: a bare CRDTS whose history was archived resolves to its label.
   data = { ...data, crdts: await resolveCrdtsForWrite(data.crdts, data.agentCode, exec) };
@@ -2849,7 +2855,21 @@ async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input) {
         .where(and(eq(payrollRecords.agentCode, data.agentCode), eq(payrollRecords.month, data.month), mineOrUnowned)).limit(1)
     : [];
   const existingId = byOwner[0]?.id ?? byCrdts[0]?.id ?? byCode[0]?.id ?? null;
-  const toStr = (v?: number) => v != null ? String(v) : null;
+  // Batch 31: the uploader may not handle management pay. Checked HERE — after the dialer number was resolved to
+  // its archived label and its owner, and against the row that would actually be written — so a bare number that
+  // only turns out to be a (former) manager's after resolution is caught as well.
+  if (opts?.skipManagement) {
+    const m = opts.skipManagement;
+    let mgmt = isManagementPayrollRow({ workforceAgentId, agentCode: data.agentCode ?? null, crdts: data.crdts }, m);
+    if (!mgmt && existingId != null) {
+      const [target] = await exec.select({ workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode, crdts: payrollRecords.crdts })
+        .from(payrollRecords).where(eq(payrollRecords.id, existingId)).limit(1);
+      mgmt = !!target && isManagementPayrollRow(target, m);
+    }
+    if (mgmt) return { id: existingId, created: false, skippedManagement: true };
+  }
+  // Every amount column is DECIMAL(…,2). Round here, once, so what is checked below is exactly what is stored.
+  const toStr = (v?: number) => v != null ? (Math.round(v * 100) / 100).toFixed(2) : null;
   const vals = {
     workforceAgentId,
     crdts: data.crdts,
@@ -2878,8 +2898,9 @@ async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input) {
   if (existingId != null) {
     // Commission is entered manually in the Salary tab — a payroll re-upload must never wipe it.
     // An ABSENT commission column keeps the stored value; an explicit number (including 0) is a correction and wins.
-    const [existingFull] = await exec.select({ commissionEgp: payrollRecords.commissionEgp, coachingBonus: payrollRecords.coachingBonus, paymentStatus: payrollRecords.paymentStatus, workforceAgentId: payrollRecords.workforceAgentId })
-      .from(payrollRecords).where(eq(payrollRecords.id, existingId)).limit(1);
+    // Row lock: a payment landing at the same moment must be seen before the amounts are replaced.
+    const [existingFull] = await exec.select({ commissionEgp: payrollRecords.commissionEgp, coachingBonus: payrollRecords.coachingBonus, paymentStatus: payrollRecords.paymentStatus, workforceAgentId: payrollRecords.workforceAgentId, amountPaid: payrollRecords.amountPaid })
+      .from(payrollRecords).where(eq(payrollRecords.id, existingId)).for("update").limit(1);
     // A row already marked PAID is settled history — a re-upload must not rewrite
     // what the agent was paid against. Unmark it first if a correction is really needed.
     if (existingFull?.paymentStatus === "paid") {
@@ -2891,7 +2912,19 @@ async function upsertPayrollRecordV2With(exec: DbExec, data: PayrollV2Input) {
     // excludes it. Fold the preserved bonus into net so stored components and net agree.
     let netPay = vals.netPay;
     const preservedBonus = data.coachingBonus == null ? Number(existingFull?.coachingBonus ?? 0) || 0 : 0;
-    if (preservedBonus && data.netPay != null) netPay = String(Math.round((data.netPay + preservedBonus) * 100) / 100);
+    if (preservedBonus && data.netPay != null) netPay = (Math.round((data.netPay + preservedBonus) * 100) / 100).toFixed(2);
+    // Batch 31: money that has left is never edited underneath. A PART-paid row may be re-uploaded, but not
+    // to a total below what was already paid — same floor as the edit dialog. Such a row is left unchanged
+    // and reported, like an already-paid row.
+    const paidSoFar = Number(existingFull?.amountPaid ?? 0) || 0;
+    if (paidSoFar > 0) {
+      const full = await getPayrollRecordWithAdjustments(existingId, exec);
+      const { finalPay: owedTotal } = await import("@shared/pay");
+      const newOwed = owedTotal({ ...vals, netPay, commissionEgp, coachingBonus }, full?.adjustments ?? []);
+      if (Math.round(newOwed * 100) < Math.round(paidSoFar * 100)) {
+        return { id: existingId, created: false, skippedPartPaid: true };
+      }
+    }
     await exec.update(payrollRecords)
       .set({ ...vals, workforceAgentId: existingFull?.workforceAgentId ?? vals.workforceAgentId, netPay, commissionEgp, coachingBonus, recordUpdatedAt: sql`GREATEST(COALESCE(${payrollRecords.recordUpdatedAt}, 0) + 1, ${Date.now()})` } as never)
       .where(eq(payrollRecords.id, existingId));
@@ -2910,19 +2943,23 @@ export async function upsertPayrollRecordV2(data: PayrollV2Input) {
 }
 
 /** All-or-nothing upload of a month's rows in ONE transaction. */
-export async function upsertPayrollRecordsV2Batch(rows: PayrollV2Input[]) {
+export async function upsertPayrollRecordsV2Batch(rows: PayrollV2Input[], opts?: { skipManagement?: ManagementPayrollIdentity }) {
   const db = await getDb();
   if (!db) throw new Error("DB unavailable");
   let created = 0, updated = 0, skippedPaid = 0;
+  const skippedPartPaid: string[] = [];
+  const skippedManagement: string[] = [];
   await db.transaction(async (tx) => {
     for (const row of rows) {
-      const r = await upsertPayrollRecordV2With(tx as unknown as DbExec, row);
-      if ((r as { skippedPaid?: boolean }).skippedPaid) skippedPaid++;
+      const r = await upsertPayrollRecordV2With(tx as unknown as DbExec, row, opts);
+      if ((r as { skippedManagement?: boolean }).skippedManagement) skippedManagement.push(row.crdts);
+      else if ((r as { skippedPaid?: boolean }).skippedPaid) skippedPaid++;
+      else if ((r as { skippedPartPaid?: boolean }).skippedPartPaid) skippedPartPaid.push(row.crdts);
       else if (r.created) created++;
       else updated++;
     }
   });
-  return { created, updated, skippedPaid };
+  return { created, updated, skippedPaid, skippedPartPaid, skippedManagement };
 }
 
 /** Record + its manual adjustments, for final-pay math.
@@ -3167,7 +3204,10 @@ export async function getPayrollStatusPage(month: string) {
       commissionOnFile: commSeen.size > 0,
       /** No agent in the roster holds this row's number / staff code — shown as an alarm on the Payroll page. */
       unknownAgent: !agent,
-      isManagement: isManagementPayrollRow({ workforceAgentId: wid ?? agent?.id ?? null, agentCode: r0.agentCode }, mgmt),
+      // Classified on the row's STORED identity (owner id, staff code, dialer number) — never on an inferred
+      // current holder of the number, which would let an ordinary agent's id mask a management staff code.
+      // A legacy row that merely DISPLAYS as a management person is treated as management too.
+      isManagement: payrollListRowIsManagement({ workforceAgentId: wid, agentCode: r0.agentCode, crdts: r0.crdts }, agent?.id ?? null, mgmt),
       pendingLeave: r.traineeCode ? (pendMap.get(r.traineeCode) ?? null) : null,
       adjustments,
       advances: advances.map(a => ({ id: a.id, amountEgp: a.amountEgp, issuedDate: a.issuedDate, deductCycle: a.deductCycle, reason: a.reason })),
@@ -3177,21 +3217,53 @@ export async function getPayrollStatusPage(month: string) {
 }
 
 // ─── Management salaries (owner decision 18 Nov 2026): visible to HR and the owner only ───
-export type ManagementPayrollIdentity = { ids: Set<number>; codes: Set<string> };
+export type ManagementPayrollIdentity = { ids: Set<number>; codes: Set<string>; crdts: Set<string> };
 export const canSeeManagementPay = (role?: string | null) => role === "hr" || role === "owner";
-/** Workforce ids and staff codes of everyone who is NOT an ordinary agent (team leads, managers, HR, …). */
+export const MANAGEMENT_PAY_FORBIDDEN = "Management salaries are handled by HR and the owner only.";
+/** Workforce ids, staff codes and dialer numbers of everyone who is NOT an ordinary agent (team leads, managers, HR, …).
+ *  Batch 31: dialer numbers are included so legacy payroll rows that carry only a CRDTS are recognised too. */
 export async function managementPayrollIdentity(exec?: DbExec): Promise<ManagementPayrollIdentity> {
   const db = exec ?? await getDb();
-  const out: ManagementPayrollIdentity = { ids: new Set(), codes: new Set() };
+  const out: ManagementPayrollIdentity = { ids: new Set(), codes: new Set(), crdts: new Set() };
   if (!db) return out;
   const { workforceAgents } = await import("../drizzle/schema");
-  const rows = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode }).from(workforceAgents)
+  const rows = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, crdts: workforceAgents.crdts }).from(workforceAgents)
     .where(sql`${workforceAgents.employeeType} <> 'agent'`);
-  for (const r of rows) { out.ids.add(r.id); out.codes.add(r.traineeCode); }
+  for (const r of rows) {
+    out.ids.add(r.id); out.codes.add(r.traineeCode);
+    for (const c of crdtsCandidates(String(r.crdts ?? ""))) out.crdts.add(c);
+  }
   return out;
 }
-export function isManagementPayrollRow(rec: { workforceAgentId?: number | null; agentCode?: string | null }, m: ManagementPayrollIdentity): boolean {
-  return (rec.workforceAgentId != null && m.ids.has(rec.workforceAgentId)) || (!!rec.agentCode && m.codes.has(rec.agentCode));
+/** One rule for "is this money row a management salary": owner id, staff code, or (legacy rows) dialer number.
+ *  Adjustments for people with no dialer number store the staff code in `crdts`, so that column is checked against codes too. */
+export function isManagementPayrollRow(rec: { workforceAgentId?: number | null; agentCode?: string | null; crdts?: string | null }, m: ManagementPayrollIdentity): boolean {
+  // An owned row belongs to its owner, whoever holds the dialer number today.
+  if (rec.workforceAgentId != null) return m.ids.has(rec.workforceAgentId);
+  if (rec.agentCode && m.codes.has(rec.agentCode)) return true;
+  const c = String(rec.crdts ?? "").trim();
+  if (!c) return false;
+  if (m.codes.has(c)) return true;
+  return crdtsCandidates(c).some(x => m.crdts.has(x));
+}
+/** The Payroll list's rule. `displayedAgentId` is whoever the list shows the row under (for an unowned legacy row,
+ *  the current holder of the dialer number) — it can only ADD protection, never remove it. */
+export function payrollListRowIsManagement(stored: { workforceAgentId?: number | null; agentCode?: string | null; crdts?: string | null }, displayedAgentId: number | null, m: ManagementPayrollIdentity): boolean {
+  if (isManagementPayrollRow(stored, m)) return true;
+  return stored.workforceAgentId == null && displayedAgentId != null && m.ids.has(displayedAgentId);
+}
+/** Drops management salary rows for every role except HR and the owner. */
+export async function hideManagementPayRows<T extends { workforceAgentId?: number | null; agentCode?: string | null; crdts?: string | null }>(role: string | null | undefined, rows: T[], exec?: DbExec): Promise<T[]> {
+  if (canSeeManagementPay(role) || !rows.length) return rows;
+  const m = await managementPayrollIdentity(exec);
+  if (!m.ids.size) return rows;
+  return rows.filter(r => !isManagementPayrollRow(r, m));
+}
+/** Throws FORBIDDEN when this person (by owner id, staff code or dialer number) is management and the role may not handle their pay. */
+export async function assertManagementPayAllowed(role: string | null | undefined, who: { workforceAgentId?: number | null; agentCode?: string | null; crdts?: string | null }, exec?: DbExec): Promise<void> {
+  if (canSeeManagementPay(role)) return;
+  const m = await managementPayrollIdentity(exec);
+  if (isManagementPayrollRow(who, m)) throw new TRPCError({ code: "FORBIDDEN", message: MANAGEMENT_PAY_FORBIDDEN });
 }
 /** Throws FORBIDDEN when any of these payroll records is a management salary and the role may not see it. */
 export async function assertPayrollRecordsVisible(role: string | null | undefined, ids: number[], exec?: DbExec): Promise<void> {
@@ -3201,10 +3273,10 @@ export async function assertPayrollRecordsVisible(role: string | null | undefine
   const { payrollRecords } = await import("../drizzle/schema");
   const m = await managementPayrollIdentity(db);
   if (!m.ids.size) return;
-  const rows = await db.select({ id: payrollRecords.id, workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode })
+  const rows = await db.select({ id: payrollRecords.id, workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode, crdts: payrollRecords.crdts })
     .from(payrollRecords).where(inArray(payrollRecords.id, ids));
   if (rows.some(r => isManagementPayrollRow(r, m))) {
-    throw new TRPCError({ code: "FORBIDDEN", message: "Management salaries are handled by HR and the owner only." });
+    throw new TRPCError({ code: "FORBIDDEN", message: MANAGEMENT_PAY_FORBIDDEN });
   }
 }
 

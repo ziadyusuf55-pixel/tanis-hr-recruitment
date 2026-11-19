@@ -50,6 +50,16 @@ async function assertEmailNotStaffLogin(email: string | null | undefined) {
     throw new TRPCError({ code: "BAD_REQUEST", message: "That email belongs to a Hub staff login. Use the employee's own email." });
   }
 }
+/** Batch 31: whoever sets a portal password receives it and could sign in as that person and read their payslip.
+ *  For management staff (anyone who is not an ordinary agent) that is HR and the owner only. */
+async function assertPortalLoginAllowed(role: string | null | undefined, traineeCode: string) {
+  const { canSeeManagementPay, managementPayrollIdentity } = await import("./db");
+  if (canSeeManagementPay(role)) return;
+  const m = await managementPayrollIdentity();
+  if (m.codes.has(traineeCode)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Portal logins for management staff are set by HR or the owner." });
+  }
+}
 function redactAgentRows<T extends Record<string, unknown>>(rows: T[], role?: string | null): T[] {
   if (canSeeMoney(role)) return rows;
   return rows.map(r => redactAgentRow(r, role));
@@ -445,9 +455,13 @@ const authRouter = router({
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
     const { workforceAgents, campaigns } = await import("../drizzle/schema");
     const { eq } = await import("drizzle-orm");
-    return db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, campaignName: campaigns.name })
+    const rows = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, campaignName: campaigns.name })
       .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
       .where(eq(campaigns.manualPayroll, true)).orderBy(workforceAgents.fullName);
+    // Batch 31: management staff are offered to HR and the owner only.
+    const { hideManagementPayRows } = await import("./db");
+    const visible = await hideManagementPayRows(ctx.user.role, rows.map(r => ({ ...r, workforceAgentId: r.id })));
+    return visible.map(r => ({ traineeCode: r.traineeCode, fullName: r.fullName, campaignName: r.campaignName }));
   }),
   /** Batch 24: manual payroll entry for campaigns with manualPayroll flag. */
   createManualPayrollRecord: roleProcedure("hr", "finance")
@@ -475,6 +489,8 @@ const authRouter = router({
       if (!_mpRow) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign does not allow manual payroll entry" });
       }
+      // Batch 31: a management employee's pay is entered by HR or the owner only.
+      await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { workforceAgentId: _mpRow.waId });
       const maxAmount = 10 ** 8 - 0.01; // payroll_records DECIMAL(10,2)
       if (![input.baseSalary, input.coachingBonus, input.commissionEgp, input.totalDeductions].every(value => Number.isFinite(Number(value)) && Number(value) <= maxAmount)) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Payroll amounts exceed the supported range" });
@@ -1319,6 +1335,7 @@ const agentRouter = router({
   generateCredentials: roleProcedure("manager", "hr")
     .input(z.object({ candidateId: z.number(), traineeCode: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
+      await assertPortalLoginAllowed(ctx.user.role, input.traineeCode); // Batch 31
       const plainPassword = generatePassword(input.traineeCode);
       const passwordHash = await bcrypt.hash(plainPassword, 10);
       await upsertAgentCredential(input.candidateId, input.traineeCode, passwordHash);
@@ -1482,6 +1499,7 @@ const agentRouter = router({
       if (!resolvedTraineeCode) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "traineeCode is required" });
       }
+      await assertPortalLoginAllowed(ctx.user.role, resolvedTraineeCode); // Batch 31
 
       const newPassword = generatePassword(resolvedTraineeCode);
       const passwordHash = await bcrypt.hash(newPassword, 10);
@@ -1624,7 +1642,11 @@ const agentRouter = router({
       const staffMoney = canSeeMoney((ctx.user as { role?: string } | null)?.role) && !staffLockedOut(ctx.user); // A09
       if (!isOwnRecord && !staffMoney) throw new TRPCError({ code: "UNAUTHORIZED" });
       if (!staffMoney && ctx.agent?.mustChangePassword) throw new TRPCError({ code: "FORBIDDEN", message: "You must change your password before using the portal." });
-      return getPayrollByCandidateId(input.candidateId);
+      const rows = await getPayrollByCandidateId(input.candidateId);
+      if (isOwnRecord) return rows;
+      // Batch 31: a staff login reading by candidate number never receives management salaries unless HR / owner
+      // (all management records share one candidate number, so this read would otherwise return every one of them).
+      return (await import("./db")).hideManagementPayRows((ctx.user as { role?: string } | null)?.role, rows);
     }),
 
   // Batch 10 (FIN-13): the old payroll write endpoints (agent.upsertPayroll / deletePayroll / uploadPayroll /
@@ -1637,10 +1659,7 @@ const agentRouter = router({
     .input(z.object({ month: z.string() }))
     .query(async ({ input, ctx }) => {
       const rows = await getPayrollByMonth(input.month);
-      const { canSeeManagementPay, managementPayrollIdentity, isManagementPayrollRow } = await import("./db");
-      if (canSeeManagementPay(ctx.user.role)) return rows;
-      const m = await managementPayrollIdentity();
-      return rows.filter(r => !isManagementPayrollRow(r as { workforceAgentId?: number | null; agentCode?: string | null }, m));
+      return (await import("./db")).hideManagementPayRows(ctx.user.role, rows);
     }),
   // Agent-facing payroll procedures
   getMyPayrollMonths: agentProcedure
@@ -3034,6 +3053,11 @@ const workforceRouter = router({
           payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments,
         };
       }
+      // Batch 31: a management employee's pay leaves for HR and the owner only.
+      if ((agent as { employeeType?: string | null }).employeeType && (agent as { employeeType?: string | null }).employeeType !== "agent"
+        && !(await import("./db")).canSeeManagementPay(ctx.user?.role)) {
+        return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments };
+      }
       return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: payroll ?? [], adjustments };
     }),
 
@@ -3127,11 +3151,14 @@ const workforceRouter = router({
       // One UNIQUE random password per agent (never a shared default), must be changed on first login.
       // Agents who ALREADY have credentials are skipped — regenerating silently
       // locked out everyone mid-shift. force:true (behind a confirm) resets them too.
-      const { getAgentCredentialByCandidateId } = await import("./db");
+      const { getAgentCredentialByCandidateId, canSeeManagementPay, managementPayrollIdentity } = await import("./db");
+      // Batch 31: a management employee's portal login is issued by HR or the owner only (see assertPortalLoginAllowed).
+      const _mgmtCodes = canSeeManagementPay(ctx.user.role) ? null : (await managementPayrollIdentity()).codes;
       const results: Array<{ fullName: string; traineeCode: string; password: string }> = [];
       let skippedExisting = 0;
       for (const agent of agents) {
         if (!agent.traineeCode || !agent.candidateId) continue;
+        if (_mgmtCodes?.has(agent.traineeCode)) continue;
         const existing = await getAgentCredentialByCandidateId(agent.candidateId);
         if (existing && !input.force) { skippedExisting++; continue; }
         const pw = generatePassword(agent.traineeCode);
@@ -4026,8 +4053,27 @@ const payrollV2Router = router({
       // Commission is NEVER auto-attached during payroll upload — HR enters it in the Salary tab.
       // One transaction: either the whole month lands or none of it does.
       const { upsertPayrollRecordsV2Batch } = await import("./db");
-      const batch = await upsertPayrollRecordsV2Batch(input.rows.map(row => ({ ...row, month: input.month, uploadedBy, uploadedAt })));
-      await auditEntry(ctx.user, "upload_payroll", "payroll_month", input.month, JSON.stringify({ rows: input.rows.length, ...batch }));
+      // Batch 31: management salaries are entered by HR and the owner only. For any other role those rows are
+      // left out of the upload and listed back (the same "skip and list" rule as unmatched commission rows).
+      let uploadRows = input.rows;
+      const managementSkipped: string[] = [];
+      let skipManagement: Awaited<ReturnType<typeof import("./db")["managementPayrollIdentity"]>> | undefined;
+      {
+        const { canSeeManagementPay, managementPayrollIdentity, isManagementPayrollRow } = await import("./db");
+        if (!canSeeManagementPay(ctx.user.role)) {
+          const m = await managementPayrollIdentity();
+          skipManagement = m; // checked again per row inside the upload transaction, after owner resolution
+          uploadRows = input.rows.filter(r => {
+            const mgmt = isManagementPayrollRow({ agentCode: r.agentCode ?? null, crdts: r.crdts }, m);
+            if (mgmt) managementSkipped.push(r.crdts);
+            return !mgmt;
+          });
+          if (!uploadRows.length) throw new TRPCError({ code: "FORBIDDEN", message: "Every row in this file belongs to management staff. Management salaries are uploaded by HR or the owner — nothing was saved." });
+        }
+      }
+      const batch = await upsertPayrollRecordsV2Batch(uploadRows.map(row => ({ ...row, month: input.month, uploadedBy, uploadedAt })), { skipManagement });
+      managementSkipped.push(...batch.skippedManagement);
+      await auditEntry(ctx.user, "upload_payroll", "payroll_month", input.month, JSON.stringify({ rows: uploadRows.length, ...batch, skippedPartPaid: batch.skippedPartPaid.length, skippedManagement: undefined, managementSkipped: managementSkipped.length }));
 
       // Anomaly detection
       const { getDb } = await import("./db");
@@ -4040,7 +4086,7 @@ const payrollV2Router = router({
         const knownCrdts = new Set(agents.map(a => a.crdts).filter(Boolean) as string[]);
         const crdtsToAlias = new Map(agents.filter(a => a.crdts).map(a => [a.crdts!, a.alias ?? a.crdts!]));
 
-        for (const row of input.rows) {
+        for (const row of uploadRows) {
           const alias = crdtsToAlias.get(row.crdts) ?? row.crdts;
           if (!knownCrdts.has(row.crdts)) {
             warnings.push({ crdts: row.crdts, alias, type: "unknown_agent", message: `CRDTS "${row.crdts}" not found in workforce roster` });
@@ -4057,8 +4103,15 @@ const payrollV2Router = router({
       if ((batch as { skippedPaid?: number }).skippedPaid) {
         warnings.push({ crdts: "—", type: "skipped_paid", message: `${(batch as { skippedPaid?: number }).skippedPaid} row(s) skipped: already PAID and were left unchanged. To correct a paid month, edit the row or add an adjustment — what was already paid is kept, and only the difference becomes due.` });
       }
-      await auditEntry(ctx.user, "upload_payroll_v2", "payroll", input.month, JSON.stringify({ rows: input.rows.length, created: (batch as { created?: number }).created ?? null, updated: (batch as { updated?: number }).updated ?? null, skippedPaid: (batch as { skippedPaid?: number }).skippedPaid ?? 0 }));
-      return { success: true, count: input.rows.length, commissionCycle: "", commissionAttached: 0, warnings: [...dupWarnings, ...warnings] };
+      for (const c of batch.skippedPartPaid) {
+        warnings.push({ crdts: c, type: "skipped_part_paid", message: "Row left unchanged: part of this month is already paid, and the file would lower the total below the amount paid. Recover the difference as a deduction next month, or reverse the payment first." });
+      }
+      if (managementSkipped.length) {
+        warnings.push({ crdts: "—", type: "management_skipped", message: `${managementSkipped.length} row(s) for management staff were not saved (${managementSkipped.slice(0, 10).join(", ")}${managementSkipped.length > 10 ? ", …" : ""}). Management salaries are uploaded by HR or the owner.` });
+      }
+      const savedCount = uploadRows.length - batch.skippedPartPaid.length - batch.skippedManagement.length - ((batch as { skippedPaid?: number }).skippedPaid ?? 0);
+      await auditEntry(ctx.user, "upload_payroll_v2", "payroll", input.month, JSON.stringify({ rows: uploadRows.length, created: (batch as { created?: number }).created ?? null, updated: (batch as { updated?: number }).updated ?? null, skippedPaid: (batch as { skippedPaid?: number }).skippedPaid ?? 0, skippedPartPaid: batch.skippedPartPaid.length, managementSkipped: managementSkipped.length }));
+      return { success: true, count: savedCount, commissionCycle: "", commissionAttached: 0, warnings: [...dupWarnings, ...warnings] };
     }),
 
   getStatusPage: roleProcedure("finance", "hr", "manager")
@@ -4126,7 +4179,9 @@ const payrollV2Router = router({
           const num = strictNumber(val);
           if (num === null) throw new TRPCError({ code: "BAD_REQUEST", message: `${k} must be a plain number (got "${val}")` });
           if (num < 0) throw new TRPCError({ code: "BAD_REQUEST", message: `${k} cannot be negative` });
-          updates[k] = String(num);
+          // Batch 31: the columns are DECIMAL(…,2). Round here so the part-paid floor below is checked on
+          // exactly the amounts that get stored, not on a longer number the database would round afterwards.
+          updates[k] = (Math.round(num * 100) / 100).toFixed(2);
         } else {
           updates[k] = val;
         }
@@ -4164,7 +4219,7 @@ const payrollV2Router = router({
             const { getPayrollRecordWithAdjustments } = await import("./db");
             const full = await getPayrollRecordWithAdjustments(input.id, tx as never);
             const newOwed = calcFinalPay({ ...cur, ...updates }, full?.adjustments ?? []);
-            if (newOwed < paidSoFar - 0.005) {
+            if (Math.round(newOwed * 100) < Math.round(paidSoFar * 100)) {
               throw new TRPCError({ code: "CONFLICT", message: `EGP ${paidSoFar.toFixed(2)} was already paid on this row; this edit would lower the total to EGP ${newOwed.toFixed(2)}. Recover the difference as a deduction next month instead.` });
             }
           }
@@ -4382,17 +4437,23 @@ const payrollV2Router = router({
       // Batch 10 (FIN-12): a month that has money paid against it can't be deleted — that would erase paid
       // history and leave the payment ledger pointing at nothing. Unpaid rows (a bad import) still can.
       const { sql: sqlOp, inArray: inArr } = await import("drizzle-orm");
-      const monthRows = await db.select({ id: payrollRecords.id, paymentStatus: payrollRecords.paymentStatus, amountPaid: payrollRecords.amountPaid })
+      const allMonthRows = await db.select({ id: payrollRecords.id, paymentStatus: payrollRecords.paymentStatus, amountPaid: payrollRecords.amountPaid, workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode, crdts: payrollRecords.crdts })
         .from(payrollRecords).where(eqOp(payrollRecords.month, input.month));
+      // Batch 31: an admin clears only the rows an admin can see. Management salaries stay unless HR / the owner deletes.
+      const monthRows = await (await import("./db")).hideManagementPayRows(ctx.user.role, allMonthRows);
+      const keptManagement = allMonthRows.length - monthRows.length;
       const ids = monthRows.map(r => r.id);
       const withMoney = monthRows.filter(r => r.paymentStatus === "paid" || (parseFloat(String(r.amountPaid ?? "0")) || 0) > 0).length;
       const [ev] = ids.length ? await db.select({ c: sqlOp<number>`COUNT(*)` }).from(paymentEvents).where(inArr(paymentEvents.payrollRecordId, ids)) : [{ c: 0 }];
       if (withMoney > 0 || Number(ev?.c ?? 0) > 0) {
         throw new TRPCError({ code: "CONFLICT", message: `${input.month} has ${withMoney} row(s) with payments recorded. A month with payments can't be deleted — correct rows individually instead.` });
       }
-      const result = await db.delete(payrollRecords).where(eqOp(payrollRecords.month, input.month));
-      await auditEntry(ctx.user, "delete_payroll_month", "payroll", input.month, JSON.stringify({ deleted: affectedRows(result) }));
-      return { deleted: affectedRows(result) };
+      if (!ids.length) return { deleted: 0, keptManagement };
+      const result = keptManagement
+        ? await db.delete(payrollRecords).where(inArr(payrollRecords.id, ids))
+        : await db.delete(payrollRecords).where(eqOp(payrollRecords.month, input.month));
+      await auditEntry(ctx.user, "delete_payroll_month", "payroll", input.month, JSON.stringify({ deleted: affectedRows(result), keptManagement }));
+      return { deleted: affectedRows(result), keptManagement };
     }),
 });
 // ─── Orientation Router ────────────────────────────────────────────────────────
@@ -4993,6 +5054,21 @@ const employeesRouter = router({
           candidate: (candidate ? redactAgentRow(candidate as Record<string, unknown>, ctx.user?.role) : candidate) as typeof candidate,
           joinDate: wfRow?.joinDate ?? null,
         };
+      }
+      // Batch 31: management pay (salary rows and commission) leaves for HR and the owner only.
+      {
+        const { canSeeManagementPay, managementPayrollIdentity, isManagementPayrollRow } = await import("./db");
+        if (!canSeeManagementPay(ctx.user?.role)) {
+          const m = await managementPayrollIdentity();
+          const personIsManagement = (wfRow ? m.ids.has(wfRow.id) : false) || isManagementPayrollRow({ crdts }, m)
+            || (!!input.traineeCode && m.codes.has(input.traineeCode));
+          return {
+            payroll: personIsManagement ? ([] as typeof payroll) : payroll.filter(r => !isManagementPayrollRow(r, m)),
+            commissions: personIsManagement ? ([] as typeof commissionRows) : commissionRows,
+            leaderboard, performance: personIsManagement ? (perf.map(r => ({ ...r, commissionEgp: null })) as unknown as typeof perf) : perf,
+            candidate, joinDate: wfRow?.joinDate ?? null,
+          };
+        }
       }
       return {
         payroll, commissions: commissionRows, leaderboard, performance: perf,
@@ -6898,10 +6974,7 @@ const adjustmentsRouter = router({
       const all = await db.select().from(payrollAdjustments)
         .where(eq(payrollAdjustments.month, input.month))
         .orderBy(asc(payrollAdjustments.createdAt));
-      const { canSeeManagementPay, managementPayrollIdentity } = await import("./db");
-      if (canSeeManagementPay(ctx.user.role)) return all;
-      const m = await managementPayrollIdentity();
-      return all.filter(a => !(a.workforceAgentId != null && m.ids.has(a.workforceAgentId)) && !m.codes.has(String(a.crdts ?? "")));
+      return (await import("./db")).hideManagementPayRows(ctx.user.role, all);
     }),
 
   add: roleProcedure("finance", "hr", "manager")
@@ -6922,6 +6995,8 @@ const adjustmentsRouter = router({
       const { resolveWorkforceAgentIdForWrite } = await import("./db");
       // Batch 6 item 13. A04: agents with no dialer number are entered by staff code — resolve that to the owner too.
       const workforceAgentId = await resolveWorkforceAgentIdForWrite(crdts, crdts);
+      // Batch 31: bonuses and deductions on a management employee are entered by HR or the owner only.
+      await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { workforceAgentId, crdts });
       const result = await db.insert(payrollAdjustments).values({
         workforceAgentId,
         crdts,
@@ -6959,6 +7034,7 @@ const adjustmentsRouter = router({
       if (input.amount !== undefined) updates.amount = String(input.amount);
       const [row] = await db.select().from(payrollAdjustments).where(eq(payrollAdjustments.id, input.id)).limit(1);
       if (!row) throw new TRPCError({ code: "NOT_FOUND" });
+      await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { workforceAgentId: row.workforceAgentId, crdts: row.crdts }); // Batch 31
       await db.update(payrollAdjustments).set(updates).where(eq(payrollAdjustments.id, input.id));
       const { recomputePaymentStatusByCrdtsMonth } = await import("./db");
       await recomputePaymentStatusByCrdtsMonth(row.crdts, row.month);
@@ -6975,6 +7051,7 @@ const adjustmentsRouter = router({
       const { payrollAdjustments } = await import("../drizzle/schema");
       const { eq } = await import("drizzle-orm");
       const [row] = await db.select().from(payrollAdjustments).where(eq(payrollAdjustments.id, input.id)).limit(1);
+      if (row) await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { workforceAgentId: row.workforceAgentId, crdts: row.crdts }); // Batch 31
       await db.delete(payrollAdjustments).where(eq(payrollAdjustments.id, input.id));
       if (row) {
         const { recomputePaymentStatusByCrdtsMonth } = await import("./db");
@@ -9205,6 +9282,8 @@ const clientsRouter = router({
           : inArray(payrollRecords.crdts, payrollCrdts);
         payroll = await db.select().from(payrollRecords)
           .where(and(eq(payrollRecords.month, month), keyMatch));
+        // Batch 31: management salaries are in this client's numbers for HR and the owner only.
+        payroll = await (await import("./db")).hideManagementPayRows(ctx.user?.role, payroll);
       }
       // Per-row FINAL total (net + commission + adjustments) computed with the
       // shared formula — the client renders these instead of re-deriving money.
@@ -11242,14 +11321,18 @@ export const appRouter = router({
   auditLog: router({
     list: adminProcedure
       .input(z.object({ limit: z.number().int().min(1).max(200).default(100), action: z.string().optional() }))
-      .query(async ({ input }) => {
+      .query(async ({ input, ctx }) => {
         const { getDb } = await import("./db");
         const { auditLog } = await import("../drizzle/schema");
         const { desc, eq } = await import("drizzle-orm");
         const db = await getDb();
         if (!db) return [];
-        if (input.action) return db.select().from(auditLog).where(eq(auditLog.action, input.action)).orderBy(desc(auditLog.createdAt)).limit(input.limit);
-        return db.select().from(auditLog).orderBy(desc(auditLog.createdAt)).limit(input.limit);
+        const rows = input.action
+          ? await db.select().from(auditLog).where(eq(auditLog.action, input.action)).orderBy(desc(auditLog.createdAt)).limit(input.limit)
+          : await db.select().from(auditLog).orderBy(desc(auditLog.createdAt)).limit(input.limit);
+        // Batch 31: pay details of management staff are blanked for everyone except HR and the owner.
+        const { redactManagementPayAudit } = await import("./managementPayAudit");
+        return redactManagementPayAudit(ctx.user.role, rows);
       }),
   }),
   slack: router({
