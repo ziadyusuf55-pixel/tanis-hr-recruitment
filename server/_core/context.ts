@@ -45,7 +45,9 @@ export async function createContext(
   // stale/manual OAuth role assignment. A promoted agent is deliberately
   // changed to a management employeeType and gets promotedAt, so legitimate
   // managers continue to work while agent-only accounts remain portal-only.
-  if (user && user.role !== "user" && user.role !== "viewer" && user.email) {
+  // Audit 18 Nov 2026 (A03): the owner is never demoted by this safety net — an agent record carrying the
+  // owner's email (a typo, or a deliberate edit by anyone who can edit agents) used to lock the owner out.
+  if (user && user.role !== "user" && user.role !== "viewer" && user.role !== "owner" && user.email) {
     try {
       const { getDb } = await import("../db");
       const db = await getDb();

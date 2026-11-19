@@ -30,6 +30,7 @@ vi.mock("./db", async (original) => {
 import { appRouter } from "./routers";
 import { ENV } from "./_core/env";
 import { resolveAgentSession, invalidateAgentSessionCache } from "./_core/agentAuth";
+import { signAgentSessionToken } from "./_core/agentSessionToken";
 import { createContext } from "./_core/context";
 import { sdk } from "./_core/sdk";
 import { businessDayBounds, businessDayEndMs } from "./_core/time";
@@ -90,7 +91,7 @@ describe("F03 — HR info writes use the profile-write policy", () => {
 });
 
 describe("F04 — agent auth fails closed", () => {
-  const token = () => jwt.sign({ type: "agent", candidateId: 1, traineeCode: "T-x" }, ENV.cookieSecret, { expiresIn: "1h" });
+  const token = () => signAgentSessionToken({ candidateId: 1, traineeCode: "T-x" }, (Math.floor(Date.now() / 1000) + 3600) * 1000);
   it("rejects a valid token whose workforce row is gone", async () => {
     state.rows = [];
     expect(await resolveAgentSession({ headers: { cookie: `tanis_agent_session=${token()}` } } as never)).toBeNull();

@@ -20,6 +20,7 @@ async function candidate(name: string) {
   return c.insertId;
 }
 
+let campId = 0;
 describe.skipIf(!enabled)("Batch 7 integration (real MySQL)", () => {
   beforeAll(async () => {
     raw = await mysql.createConnection({ uri: URL_! });
@@ -52,8 +53,9 @@ describe.skipIf(!enabled)("Batch 7 integration (real MySQL)", () => {
     expect(b.code).toBe("T-501");                                   // clicking twice burns nothing
     expect(await q("SELECT code FROM trainee_code_ledger WHERE code='T-501'")).toHaveLength(0);
     const c1 = await candidate("First"), c2 = await candidate("Second");
-    await c.create({ traineeCode: "T-501", candidateId: c1, fullName: "First" } as never);
-    await c.create({ traineeCode: "T-501", candidateId: c2, fullName: "Second" } as never);        // same preview, saved second
+    campId = ((await raw.query("INSERT INTO campaigns (name) VALUES ('Batch7 camp')")) as unknown as [{ insertId: number }])[0].insertId;
+    await c.create({ traineeCode: "T-501", candidateId: c1, fullName: "First", campaignId: campId } as never);
+    await c.create({ traineeCode: "T-501", candidateId: c2, fullName: "Second", campaignId: campId } as never);        // same preview, saved second
     const codes = (await q<{ traineeCode: string }>("SELECT traineeCode FROM workforce_agents WHERE candidateId IN (?, ?) ORDER BY id", [c1, c2])).map(r => r.traineeCode);
     expect(codes).toEqual(["T-501", "T-502"]);
     expect((await c.generateUniqueId()).code).toBe("T-503");

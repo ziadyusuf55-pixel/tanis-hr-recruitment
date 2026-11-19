@@ -222,20 +222,23 @@ describe("item 7 — viewer is never promoted by migrations", () => {
 
 // ─── 8. agent identity + forced password change ──────────────────────────────
 describe("item 8 — agent identity and forced password change", () => {
-  const token = (candidateId: number) => jwt.sign({ type: "agent", candidateId, traineeCode: "T-7" }, ENV.cookieSecret, { expiresIn: "1h" });
+  const token = async (candidateId: number) => {
+    const { signAgentSessionToken } = await import("./_core/agentSessionToken");
+    return signAgentSessionToken({ candidateId, traineeCode: "T-7" }, (Math.floor(Date.now() / 1000) + 3600) * 1000);
+  };
   const req = (t: string) => ({ headers: { cookie: `tanis_agent_session=${t}` } }) as never;
   it("token candidateId must match the credential", async () => {
     // Mock returns the same row for the credential and workforce lookups.
     state.rows = [{ candidateId: 8, mustChangePassword: false, sessionRevokedAt: null, agentStatus: "active", isDemo: false }];
-    expect(await resolveAgentSession(req(token(7)))).toBeNull();
+    expect(await resolveAgentSession(req(await token(7)))).toBeNull();
   });
   it("matching identity is accepted and carries mustChangePassword", async () => {
     state.rows = [{ candidateId: 7, mustChangePassword: true, sessionRevokedAt: null, agentStatus: "active", isDemo: false }];
-    expect(await resolveAgentSession(req(token(7)))).toMatchObject({ traineeCode: "T-7", mustChangePassword: true });
+    expect(await resolveAgentSession(req(await token(7)))).toMatchObject({ traineeCode: "T-7", mustChangePassword: true });
   });
   it("no credential → no session", async () => {
     state.rows = [];
-    expect(await resolveAgentSession(req(token(7)))).toBeNull();
+    expect(await resolveAgentSession(req(await token(7)))).toBeNull();
   });
   it("allowlist is exactly session / logout / change-password", () => {
     expect(allowedDuringForcedPasswordChange("agent.me")).toBe(true);

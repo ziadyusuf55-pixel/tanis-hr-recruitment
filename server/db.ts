@@ -1,4 +1,5 @@
 import { assertTeamAssignment, nextTeamId } from "./teamAssignments";
+import { assertWorkforceEmailNotStaffLogin } from "./workforceEmail";
 import { and, asc, desc, eq, getTableColumns, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { drizzle } from "drizzle-orm/mysql2";
@@ -408,9 +409,14 @@ export async function updateCandidateStatus(id: number, status: PipelineStage) {
   await db.update(candidates).set(extra).where(eq(candidates.id, id));
 }
 
-export async function deleteCandidate(id: number) {
+export async function deleteCandidate(id: number, onlyTraineeCode?: string) {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
+  // Audit 18 Nov 2026 (A02): management records all carry candidateId 0. Deleting "candidate 0" used to
+  // erase EVERY management employee. A non-positive id is only accepted together with the one staff code to remove.
+  if ((!Number.isSafeInteger(id) || id <= 0) && !onlyTraineeCode) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "This record has no candidate behind it and can't be deleted from here." });
+  }
   const schema = await import("../drizzle/schema");
   const {
     stageNotes, interviews, activityLog, batchCandidates, agentNotifications, referrals,
@@ -426,7 +432,9 @@ export async function deleteCandidate(id: number) {
   await db.transaction(async (tx) => {
     // If this candidate was promoted to Operations, delete the workforce row and all linked data first
     const wfRows = await tx.select({ traineeCode: workforceAgents.traineeCode })
-      .from(workforceAgents).where(eq(workforceAgents.candidateId, id));
+      .from(workforceAgents).where(onlyTraineeCode
+        ? and(eq(workforceAgents.candidateId, id), eq(workforceAgents.traineeCode, onlyTraineeCode))
+        : eq(workforceAgents.candidateId, id));
     for (const wf of wfRows) {
       const code = wf.traineeCode;
       await tx.delete(agentCredentials).where(eq(agentCredentials.traineeCode, code));
@@ -453,6 +461,7 @@ export async function deleteCandidate(id: number) {
       await tx.delete(esT).where(eq(esT.traineeCode, code));
       await tx.delete(workforceAgents).where(eq(workforceAgents.traineeCode, code));
     }
+    if (id <= 0) return; // synthetic id (management): there is no candidate row or candidate-keyed data to remove
     // Credentials can also be keyed by candidateId (pre-promotion trainees).
     await tx.delete(agentCredentials).where(eq(agentCredentials.candidateId, id));
     // Delete all child records before the candidate row
@@ -2128,16 +2137,21 @@ export async function createWorkforceAgent(data: {
   const db = await getDb();
   if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
   const { workforceAgents, batchCandidates } = await import("../drizzle/schema");
-  // Carry the candidate's contact details onto the workforce row when the
-  // promotion form left them blank — HR used to retype (or lose) them.
-  const [cand] = await db.select({ phone: candidates.phone, email: candidates.email, status: candidates.status })
-    .from(candidates).where(eq(candidates.id, data.candidateId)).limit(1);
-  const values = {
-    ...data,
-    phone: data.phone ?? cand?.phone ?? undefined,
-    email: data.email ?? cand?.email ?? undefined,
-  };
   await db.transaction(async tx => {
+    // Resolve inheritance in the transaction: validate the email actually inserted,
+    // not just the optional email supplied by the promotion form.
+    const [cand] = await tx.select({ phone: candidates.phone, email: candidates.email, status: candidates.status })
+      .from(candidates).where(eq(candidates.id, data.candidateId)).for("update").limit(1);
+    const values = {
+      ...data,
+      phone: data.phone ?? cand?.phone ?? undefined,
+      email: data.email ?? cand?.email ?? undefined,
+    };
+    const identity = values as typeof workforceAgents.$inferInsert;
+    await assertWorkforceEmailNotStaffLogin(tx, {
+      employeeType: identity.employeeType ?? "agent",
+      promotedAt: identity.promotedAt ?? null,
+    }, values.email);
     await validateWorkforceTeam(tx, data.teamId, data.campaignId);
     await tx.insert(workforceAgents).values(values);
   });
@@ -2162,17 +2176,27 @@ export async function updateWorkforceAgent(traineeCode: string, data: Partial<{
   const db = await getDb();
   if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
   const { workforceAgents } = await import("../drizzle/schema");
-  if (data.teamId === undefined && data.campaignId === undefined) {
+  if (data.teamId === undefined && data.campaignId === undefined && data.email === undefined) {
     await db.update(workforceAgents).set(data).where(eq(workforceAgents.traineeCode, traineeCode));
     return;
   }
   await db.transaction(async tx => {
-    const [previous] = await tx.select({ campaignId: workforceAgents.campaignId, teamId: workforceAgents.teamId })
+    const [previous] = await tx.select({
+      campaignId: workforceAgents.campaignId, teamId: workforceAgents.teamId,
+      employeeType: workforceAgents.employeeType, promotedAt: workforceAgents.promotedAt,
+    })
       .from(workforceAgents).where(eq(workforceAgents.traineeCode, traineeCode)).for("update").limit(1);
     if (!previous) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
-    const teamId = nextTeamId(previous, data);
-    await validateWorkforceTeam(tx, teamId, data.campaignId ?? previous.campaignId);
-    await tx.update(workforceAgents).set({ ...data, teamId }).where(eq(workforceAgents.traineeCode, traineeCode));
+    // The displayed email may be coalesced from the candidate. Every supplied
+    // email is a write, even when it appears unchanged; omitted email stays untouched.
+    if (data.email !== undefined) await assertWorkforceEmailNotStaffLogin(tx, previous, data.email);
+    if (data.teamId !== undefined || data.campaignId !== undefined) {
+      const teamId = nextTeamId(previous, data);
+      await validateWorkforceTeam(tx, teamId, data.campaignId ?? previous.campaignId);
+      await tx.update(workforceAgents).set({ ...data, teamId }).where(eq(workforceAgents.traineeCode, traineeCode));
+    } else {
+      await tx.update(workforceAgents).set(data).where(eq(workforceAgents.traineeCode, traineeCode));
+    }
   });
 }
 
@@ -2913,10 +2937,18 @@ export async function getPayrollRecordWithAdjustments(id: number, exec?: DbExec)
   // ONE matching rule everywhere: widen through the workforce roster so a bonus
   // stored under a sibling dialer id of the same agent still counts here.
   const identity = new Set(await expandCrdtsIdentity(rec.crdts ?? "", db));
-  const monthAdj = identity.size
-    ? await db.select().from(payrollAdjustments).where(eq(payrollAdjustments.month, rec.month))
-    : [];
-  const adjustments = monthAdj.filter(a => adjOwnedBy(a, rec.workforceAgentId, identity)); // Batch 6 item 13
+  // Audit 18 Nov 2026 (A04): a row with NO CRDTS (manual / management payroll) used to get no adjustments
+  // at all here, so Mark paid ignored bonuses and deductions the payslip showed. Such a row is identified
+  // by its owner id, or — for unowned rows — by the exact staff code the adjustment was filed under.
+  const monthAdj = await db.select().from(payrollAdjustments).where(eq(payrollAdjustments.month, rec.month));
+  // Rows written before owner ids were stamped: a no-CRDTS row's owner is whoever holds its staff code.
+  let ownerId = rec.workforceAgentId ?? null;
+  if (ownerId == null && !identity.size && rec.agentCode) {
+    const { workforceAgents } = await import("../drizzle/schema");
+    const [w] = await db.select({ id: workforceAgents.id }).from(workforceAgents).where(eq(workforceAgents.traineeCode, rec.agentCode)).limit(1);
+    ownerId = w?.id ?? null;
+  }
+  const adjustments = monthAdj.filter(a => adjBelongsToRecord(a, { ...rec, workforceAgentId: ownerId }, identity));
   return { record: rec, adjustments };
 }
 
@@ -3007,10 +3039,11 @@ export async function recomputePaymentStatusByCrdtsMonth(crdts: string, month: s
   const { payrollRecords } = await import("../drizzle/schema");
   const identity = new Set(await expandCrdtsIdentity(crdts, db));
   if (!identity.size) return;
-  const monthRows = await db.select({ id: payrollRecords.id, crdts: payrollRecords.crdts }).from(payrollRecords)
+  const monthRows = await db.select({ id: payrollRecords.id, crdts: payrollRecords.crdts, agentCode: payrollRecords.agentCode }).from(payrollRecords)
     .where(eq(payrollRecords.month, month));
   for (const r of monthRows) {
-    if (adjMatchesIdentity(r.crdts, identity)) await recomputePaymentStatus(r.id, exec); // no exec → locks per row
+    const noCrdtsRow = !String(r.crdts ?? "").trim() && String(r.agentCode ?? "") === String(crdts).trim(); // A04
+    if (noCrdtsRow || adjMatchesIdentity(r.crdts, identity)) await recomputePaymentStatus(r.id, exec); // no exec → locks per row
   }
 }
 
@@ -3053,9 +3086,13 @@ export async function getPayrollStatusPage(month: string) {
   .where(eq(payrollRecords.month, month));
   // F10: match payroll rows to agents by ANY of their dialer ids (not exact string equality),
   // so "114070" finds the agent stored as "114063,114070". F19: roster fetched ONCE and indexed.
-  const roster = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts, traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus, fullName: workforceAgents.fullName })
-    .from(workforceAgents).where(isNotNull(workforceAgents.crdts));
-  const agentByWid = new Map(roster.map(a => [a.id, a]));
+  // Audit 18 Nov 2026 (A04): the WHOLE roster — rows with no CRDTS (manual / management payroll) are matched by
+  // owner id or staff code, and used to show with no name on this page.
+  const rosterAll = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts, traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus, fullName: workforceAgents.fullName })
+    .from(workforceAgents);
+  const roster = rosterAll.filter(a => !!String(a.crdts ?? "").trim());
+  const agentByWid = new Map(rosterAll.map(a => [a.id, a]));
+  const agentByCode = new Map(rosterAll.map(a => [a.traineeCode, a]));
   const agentById = new Map<string, typeof roster[number]>();
   for (const a of roster) for (const id of crdtsCandidates(String(a.crdts))) if (!agentById.has(id)) agentById.set(id, a);
   const rosterCrdtsList = roster.map(a => a.crdts);
@@ -3085,13 +3122,23 @@ export async function getPayrollStatusPage(month: string) {
     advRows = await db.select().from(advT)
       .where(and(eq(advT.status, "pending"), or(eq(advT.deductCycle, month), isNull(advT.deductCycle), sql`${advT.deductCycle} < ${month}`)));
   } catch { advRows = []; /* advances table absent on this env — payroll must still load */ }
+  // Owner decision 18 Nov 2026: commission is typed on the payroll row by hand. The uploaded commission is
+  // shown NEXT to it as an alarm (never copied). Records match by dialer number, or by staff code (older
+  // uploads were saved under the staff code).
+  const { commissions: commT } = await import("../drizzle/schema");
+  let commRows: Array<{ id: number; crdts: string; commissionEgp: string | null }> = [];
+  try { commRows = await db.select({ id: commT.id, crdts: commT.crdts, commissionEgp: commT.commissionEgp }).from(commT).where(eq(commT.paymentCycle, month)); } catch { commRows = []; }
+  const commByKey = new Map<string, typeof commRows>();
+  for (const c of commRows) for (const k of crdtsCandidates(String(c.crdts ?? ""))) { if (!commByKey.has(k)) commByKey.set(k, []); commByKey.get(k)!.push(c); }
+  const mgmt = await managementPayrollIdentity(db);
   const advByCode = new Map<string, Array<typeof advRows[number]>>();
   for (const a of advRows) { if (!advByCode.has(a.traineeCode)) advByCode.set(a.traineeCode, []); advByCode.get(a.traineeCode)!.push(a); }
   return rows.map(r0 => {
     const own = crdtsCandidates(String(r0.crdts ?? ""));
     // Batch 6 item 13: an owned row maps to its owner — never to whoever holds the number now.
     const wid = (r0 as { workforceAgentId?: number | null }).workforceAgentId ?? null;
-    const agent = (wid != null ? agentByWid.get(wid) : own.map(id => agentById.get(id)).find(Boolean)) ?? null;
+    const agent = (wid != null ? agentByWid.get(wid) : own.map(id => agentById.get(id)).find(Boolean))
+      ?? (!own.length && r0.agentCode ? agentByCode.get(r0.agentCode) : undefined) ?? null;
     const r = { ...r0, traineeCode: agent?.traineeCode ?? null, agentStatus: agent?.agentStatus ?? null, fullName: agent?.fullName ?? null };
     // ONE widening rule — identical to getPayrollRecordWithAdjustments / mark-paid math.
     const identity = widenCrdtsAgainst(String(r0.crdts ?? ""), rosterCrdtsList);
@@ -3105,15 +3152,60 @@ export async function getPayrollStatusPage(month: string) {
     for (const a of allAdj) { // owned adjustments whose CRDTS no longer matches (e.g. stored under a later label)
       if (a.workforceAgentId != null && a.workforceAgentId === (wid ?? agent?.id) && !seen.has(a.id)) { seen.add(a.id); adjustments.push(a); }
     }
+    if (!identity.size) for (const a of allAdj) { // A04: row with no CRDTS — unowned adjustments filed under its staff code
+      if (!seen.has(a.id) && adjBelongsToRecord(a, { ...r0, workforceAgentId: wid ?? agent?.id ?? null }, identity)) { seen.add(a.id); adjustments.push(a); }
+    }
     const advances = (r.traineeCode ? advByCode.get(r.traineeCode) : undefined) ?? [];
+    const commSeen = new Set<number>();
+    let commissionOnFileEgp = 0;
+    for (const k of [...own, ...(r.traineeCode ? [r.traineeCode] : []), ...(r0.agentCode ? [r0.agentCode] : [])]) {
+      for (const c of commByKey.get(k) ?? []) { if (!commSeen.has(c.id)) { commSeen.add(c.id); commissionOnFileEgp += Number(c.commissionEgp ?? 0) || 0; } }
+    }
     return {
       ...r,
+      commissionOnFileEgp: Math.round(commissionOnFileEgp * 100) / 100,
+      commissionOnFile: commSeen.size > 0,
+      /** No agent in the roster holds this row's number / staff code — shown as an alarm on the Payroll page. */
+      unknownAgent: !agent,
+      isManagement: isManagementPayrollRow({ workforceAgentId: wid ?? agent?.id ?? null, agentCode: r0.agentCode }, mgmt),
       pendingLeave: r.traineeCode ? (pendMap.get(r.traineeCode) ?? null) : null,
       adjustments,
       advances: advances.map(a => ({ id: a.id, amountEgp: a.amountEgp, issuedDate: a.issuedDate, deductCycle: a.deductCycle, reason: a.reason })),
       advanceTotalEgp: advances.reduce((s, a) => s + Number(a.amountEgp || 0), 0),
     };
   });
+}
+
+// ─── Management salaries (owner decision 18 Nov 2026): visible to HR and the owner only ───
+export type ManagementPayrollIdentity = { ids: Set<number>; codes: Set<string> };
+export const canSeeManagementPay = (role?: string | null) => role === "hr" || role === "owner";
+/** Workforce ids and staff codes of everyone who is NOT an ordinary agent (team leads, managers, HR, …). */
+export async function managementPayrollIdentity(exec?: DbExec): Promise<ManagementPayrollIdentity> {
+  const db = exec ?? await getDb();
+  const out: ManagementPayrollIdentity = { ids: new Set(), codes: new Set() };
+  if (!db) return out;
+  const { workforceAgents } = await import("../drizzle/schema");
+  const rows = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode }).from(workforceAgents)
+    .where(sql`${workforceAgents.employeeType} <> 'agent'`);
+  for (const r of rows) { out.ids.add(r.id); out.codes.add(r.traineeCode); }
+  return out;
+}
+export function isManagementPayrollRow(rec: { workforceAgentId?: number | null; agentCode?: string | null }, m: ManagementPayrollIdentity): boolean {
+  return (rec.workforceAgentId != null && m.ids.has(rec.workforceAgentId)) || (!!rec.agentCode && m.codes.has(rec.agentCode));
+}
+/** Throws FORBIDDEN when any of these payroll records is a management salary and the role may not see it. */
+export async function assertPayrollRecordsVisible(role: string | null | undefined, ids: number[], exec?: DbExec): Promise<void> {
+  if (canSeeManagementPay(role) || !ids.length) return;
+  const db = exec ?? await getDb();
+  if (!db) return;
+  const { payrollRecords } = await import("../drizzle/schema");
+  const m = await managementPayrollIdentity(db);
+  if (!m.ids.size) return;
+  const rows = await db.select({ id: payrollRecords.id, workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode })
+    .from(payrollRecords).where(inArray(payrollRecords.id, ids));
+  if (rows.some(r => isManagementPayrollRow(r, m))) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Management salaries are handled by HR and the owner only." });
+  }
 }
 
 export async function setPayrollStatus(id: number, status: "pending" | "paid") {
@@ -3133,6 +3225,20 @@ export function ownedBy(table: { workforceAgentId: any; crdts: any }, workforceA
   const legacy = ids.length ? and(isNull(table.workforceAgentId), inArray(table.crdts, ids)) : undefined;
   if (workforceAgentId == null) return legacy ?? sql`1=0`;
   return legacy ? or(eq(table.workforceAgentId, workforceAgentId), legacy) : eq(table.workforceAgentId, workforceAgentId);
+}
+/** Audit 18 Nov 2026 (A04): THE rule for "does this adjustment belong to this payroll row?" — used by the
+ *  mark-paid math, the status page and the payslip fallback so all three agree.
+ *   - owned adjustment → same owner as the row (a row with no owner never takes someone else's);
+ *   - unowned adjustment → the widened CRDTS identity, or, when the row has no CRDTS, the row's exact staff code. */
+export function adjBelongsToRecord(
+  a: { workforceAgentId?: number | null; crdts: string | null },
+  rec: { workforceAgentId?: number | null; crdts?: string | null; agentCode?: string | null },
+  identity: Set<string>,
+): boolean {
+  if (a.workforceAgentId != null) return rec.workforceAgentId != null && a.workforceAgentId === rec.workforceAgentId;
+  if (identity.size) return adjMatchesIdentity(a.crdts, identity);
+  const code = String(rec.agentCode ?? "").trim();
+  return !String(rec.crdts ?? "").trim() && !!code && String(a.crdts ?? "") === code;
 }
 /** Adjustment ownership with the widened identity rule for legacy (unowned) rows. */
 export function adjOwnedBy(a: { workforceAgentId?: number | null; crdts: string | null }, workforceAgentId: number | null | undefined, identity: Set<string>): boolean {
@@ -4888,24 +4994,13 @@ export async function createLeaveRequestRow(input: {
  * Used by the commission upload to avoid N+1 per-row resolution.
  */
 export async function batchResolveCrdtsForWrite(codes: string[]): Promise<Map<string, string>> {
-  if (!codes.length) return new Map();
-  const db = await getDb();
-  if (!db) return new Map(codes.map(c => [c, c]));
-  const { workforceAgents } = await import("../drizzle/schema");
-  const rows = await db.select({
-    traineeCode: workforceAgents.traineeCode,
-    alias: workforceAgents.alias,
-    crdts: workforceAgents.crdts,
-  }).from(workforceAgents).where(
-    or(
-      inArray(workforceAgents.crdts, codes),
-      inArray(workforceAgents.alias, codes)
-    )
-  );
+  // Audit 18 Nov 2026 (A01): this used to return the agent's TRAINEE CODE, so every uploaded commission
+  // was stored under "T-123" and could never be matched to its payroll row (keyed by the dialer CRDTS).
+  // It now returns exactly what resolveCrdtsForWrite returns: the bare number, or a leaver's archived label.
   const map = new Map<string, string>();
-  for (const code of codes) {
-    const match = rows.find(r => r.crdts === code || r.alias === code);
-    map.set(code, match?.traineeCode ?? code);
+  for (const code of Array.from(new Set(codes))) {
+    const key = String(code ?? "").trim();
+    map.set(code, key ? await resolveCrdtsForWrite(key) : key);
   }
   return map;
 }

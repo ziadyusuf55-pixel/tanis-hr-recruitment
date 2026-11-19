@@ -3,6 +3,7 @@ import { useAuth } from "@/_core/hooks/useAuth";
 import { ManualPayrollEntry } from "@/components/ManualPayrollEntry";
 import { useIdempotencyKeys } from "@/lib/idempotency";
 import { missingPayrollColumns, findDuplicatePayrollRows } from "@shared/payrollImport";
+import { shouldShowCommissionAlarm } from "@shared/commissionAlarm";
 import { QueryError } from "@/components/QueryError";
 import { currentCycleMonth, payrollWorkingMonth } from "@/lib/cycle";
 import { trpc } from "@/lib/trpc";
@@ -70,6 +71,12 @@ type StatusRecord = {
   pendingLeave?: { effectiveAt: number | null; lastWorkingDay: string | null } | null;
   advances?: Array<{ id: number; amountEgp: string; issuedDate: string; deductCycle: string | null; reason: string | null }>;
   advanceTotalEgp?: number;
+  /** Uploaded commission for this agent and month — an alarm only, never copied into the row. */
+  commissionOnFileEgp?: number;
+  /** A matching uploaded commission record exists, even when its amount is zero. */
+  commissionOnFile?: boolean;
+  /** No agent in the roster holds this row's number. */
+  unknownAgent?: boolean;
   adjustments?: Array<{ type: string; label: string; amount: string | number }>;
 };
 
@@ -774,6 +781,22 @@ export default function PayrollPage() {
                                     title={(r.advances ?? []).map(a => `EGP ${Number(a.amountEgp).toLocaleString()} on ${a.issuedDate}${a.deductCycle ? ` → ${a.deductCycle}` : ""}${a.reason ? ` — ${a.reason}` : ""}`).join("\n") + "\nNot deducted automatically — handle in the Advances page."}
                                   >
                                     Took salary advance · EGP {Number(r.advanceTotalEgp ?? 0).toLocaleString()}
+                                  </span>
+                                )}
+                                {shouldShowCommissionAlarm(r.commissionOnFile, Number(r.commissionOnFileEgp ?? 0), n(r.commissionEgp)) && (
+                                  <span
+                                    className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium bg-blue-100 text-blue-700 border border-blue-200"
+                                    title={"The commission file has a different amount than this row.\nNothing is added automatically — type the commission on the row (Edit)."}
+                                  >
+                                    Commission on file · EGP {Number(r.commissionOnFileEgp ?? 0).toLocaleString()}{n(r.commissionEgp) > 0 ? ` (row has ${n(r.commissionEgp).toLocaleString()})` : " — not on this row"}
+                                  </span>
+                                )}
+                                {r.unknownAgent && (
+                                  <span
+                                    className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium bg-red-100 text-red-700 border border-red-200"
+                                    title="No agent in the Hub holds this number. Check the number in the payroll file or on the agent's profile before paying."
+                                  >
+                                    Unknown agent
                                   </span>
                                 )}
                               </div>

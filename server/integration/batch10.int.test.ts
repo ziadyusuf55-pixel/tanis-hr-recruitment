@@ -18,6 +18,7 @@ const asAgent = (candidateId: number, traineeCode: string) => ({ user: null, age
 const q = async <T = Record<string, unknown>>(sql: string, a: unknown[] = []) => (await raw.query(sql, a))[0] as T[];
 const one = async <T = Record<string, unknown>>(sql: string, a: unknown[] = []) => (await q<T>(sql, a))[0];
 const ins = async (sql: string, a: unknown[] = []) => ((await raw.query(sql, a)) as unknown as [{ insertId: number }])[0].insertId;
+const camp = () => ins("INSERT INTO campaigns (name) VALUES (?)", [`Camp ${Math.random().toString(36).slice(2, 8)}`]);
 const key = (p: string) => `${p}-${Math.random().toString(36).slice(2, 12)}`;
 const TABLES = ["payment_events", "payroll_adjustments", "payroll_records", "commissions", "commission_leaderboard", "agent_advances",
   "trainee_code_ledger", "agent_credentials", "workforce_agents", "candidates", "campaigns", "clients", "client_positions", "leave_balances", "leave_requests",
@@ -118,52 +119,38 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
       return { pid, cid };
     };
 
-    it("FIN-04: editing commission on a PAID month is refused and changes nothing", async () => {
-      const { pid, cid } = await setup(true);
-      const c = appRouter.createCaller(staff("finance")).commission;
-      await expect(c.updateCommission({ id: cid, commissionEgp: 1200 })).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(c.deleteCommissionRecord({ id: cid })).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(c.changeCycle({ id: cid, newPaymentCycle: "2026-10" })).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(c.reassignCycle({ fromCycle: "2026-09", toCycle: "2026-10" })).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(c.clearCommissionCycle({ cycleKey: "2026-09" })).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM payroll_records WHERE id=?", [pid]))!.commissionEgp)).toBe(800);
-      expect(Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM commissions WHERE id=?", [cid]))!.commissionEgp)).toBe(800);
+    // Owner decision 18 Nov 2026: commission is reference data — it is typed on the payroll row by hand and
+    // NOTHING on the commission screen ever writes to payroll (this replaces the Batch 10 FIN-04 sync rules).
+    it("editing, moving, deleting or clearing commission never changes the payroll row — paid or not", async () => {
+      for (const paid of [true, false]) {
+        for (const t of ["payment_events", "payroll_records", "commissions"]) await raw.query(`DELETE FROM \`${t}\``);
+        const { pid, cid } = await setup(paid);
+        const c = appRouter.createCaller(staff("finance")).commission;
+        const payrollCommission = async () => Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM payroll_records WHERE id=?", [pid]))!.commissionEgp);
+        const r = await c.updateCommission({ id: cid, commissionEgp: 1200 });
+        expect(r.payrollSynced).toBe(false);
+        expect(Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM commissions WHERE id=?", [cid]))!.commissionEgp)).toBe(1200);
+        expect(await payrollCommission()).toBe(800);
+        await c.changeCycle({ id: cid, newPaymentCycle: "2026-10" });
+        expect(await payrollCommission()).toBe(800);
+        await c.reassignCycle({ fromCycle: "2026-10", toCycle: "2026-09" });
+        expect(await payrollCommission()).toBe(800);
+        await c.clearCommissionCycle({ cycleKey: "2026-09" });
+        expect(await q("SELECT id FROM commissions")).toHaveLength(0);
+        expect(await payrollCommission()).toBe(800);
+        expect((await one<{ paymentStatus: string }>("SELECT paymentStatus FROM payroll_records WHERE id=?", [pid]))!.paymentStatus).toBe(paid ? "paid" : "pending");
+      }
     });
 
-    it("FIN-04 (review): a PART-paid month can gain commission but never lose it (no hidden overpayment)", async () => {
-      const { pid, cid } = await setup(false);
-      const fin = appRouter.createCaller(staff("finance"));
-      await fin.payrollV2.partialPay({ id: pid, amountPaid: 5500, idempotencyKey: key("pp") }); // owed 5,800
-      const c = fin.commission;
-      await expect(c.deleteCommissionRecord({ id: cid })).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(c.updateCommission({ id: cid, commissionEgp: 100 })).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(c.changeCycle({ id: cid, newPaymentCycle: "2026-10" })).rejects.toMatchObject({ code: "CONFLICT" });
-      await expect(c.clearCommissionCycle({ cycleKey: "2026-09" })).rejects.toMatchObject({ code: "CONFLICT" });
-      expect(await one("SELECT paymentStatus, commissionEgp FROM payroll_records WHERE id=?", [pid])).toMatchObject({ paymentStatus: "pending" });
-      expect(Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM payroll_records WHERE id=?", [pid]))!.commissionEgp)).toBe(800);
-      await c.updateCommission({ id: cid, commissionEgp: 900 }); // going up is fine
-      expect(Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM payroll_records WHERE id=?", [pid]))!.commissionEgp)).toBe(900);
-    });
-
-    it("…on an unpaid month it syncs, keeps status right and is audited with before/after", async () => {
-      const { pid, cid } = await setup(false);
-      await appRouter.createCaller(staff("finance")).payrollV2.partialPay({ id: pid, amountPaid: 5800, idempotencyKey: key("pp") }); // fully paid at 5,800…
-      // …then it's PAID, so re-open with a fresh unpaid scenario: lower commission on a pending row
-      const pid2 = await ins("INSERT INTO payroll_records (crdts, month, baseSalary, netPay, commissionEgp) VALUES ('710002','2026-09',5000,5000,300)");
-      const cid2 = await ins("INSERT INTO commissions (crdts, commissionEgp, paymentCycle, paymentStatus, uploadedAt) VALUES ('710002', 300, '2026-09', 'pending', ?)", [Date.now()]);
-      const r = await appRouter.createCaller(staff("finance")).commission.updateCommission({ id: cid2, commissionEgp: 450 });
-      expect(r.payrollSynced).toBe(true);
-      expect(Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM payroll_records WHERE id=?", [pid2]))!.commissionEgp)).toBe(450);
-      const a = await one<{ beforeJson: string; afterJson: string }>("SELECT beforeJson, afterJson FROM audit_log WHERE action='commission_update'");
-      expect(JSON.parse(a!.beforeJson).commissionEgp).toMatch(/^300/);
-      expect(JSON.parse(a!.afterJson).commissionEgp).toBe("450");
-      expect(cid).toBeGreaterThan(0);
-    });
-
-    it("upload never rewrites a paid month and says so; a month without payroll is reported", async () => {
-      await setup(true);
+    it("upload saves matched rows only, lists the rest, and never writes to payroll", async () => {
+      await setup(false);
+      const cand = await ins("INSERT INTO candidates (name, status) VALUES ('Comm Agent','hired')");
+      await raw.query("INSERT INTO workforce_agents (traineeCode, candidateId, fullName, crdts, agentStatus) VALUES ('T-CM1', ?, 'Comm Agent', '710001', 'active')", [cand]);
       const res = await appRouter.createCaller(staff("finance")).commission.upload({ paymentCycle: "2026-09", rows: [{ crdts: "710001", commissionEgp: 999 }, { crdts: "710099", commissionEgp: 100 }] } as never);
-      expect(res.warnings.map((w: { type: string }) => w.type)).toEqual(expect.arrayContaining(["payroll_already_paid", "no_payroll_row"]));
+      expect(res.count).toBe(1);
+      expect(res.skipped).toBe(1);
+      expect(res.warnings.filter((w: { type: string }) => w.type === "unmatched_agent").map((w: { crdts: string }) => w.crdts)).toEqual(["710099"]);
+      expect((await q<{ crdts: string; commissionEgp: string }>("SELECT crdts, commissionEgp FROM commissions ORDER BY crdts")).map(r => [r.crdts, Number(r.commissionEgp)])).toEqual([["710001", 999]]);
       expect(Number((await one<{ commissionEgp: string }>("SELECT commissionEgp FROM payroll_records WHERE crdts='710001'"))!.commissionEgp)).toBe(800);
     });
 
@@ -199,7 +186,7 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
       await hr.candidates.blacklist({ id: cid, reason: "theft" });
       expect(await one("SELECT agentStatus, rehireEligible, rehireNote FROM workforce_agents WHERE traineeCode='T-BL'")).toMatchObject({ agentStatus: "blacklisted", rehireEligible: 0, rehireNote: "theft" });
       await expect(hr.workforce.rehire({ traineeCode: "T-BL" })).rejects.toThrow(/[Bb]lacklisted/);
-      await expect(hr.workforce.create({ traineeCode: "T-BL2", candidateId: cid, fullName: "again" } as never)).rejects.toThrow(/blacklisted/);
+      await expect(hr.workforce.create({ traineeCode: "T-BL2", candidateId: cid, fullName: "again", campaignId: await camp() } as never)).rejects.toThrow(/blacklisted/);
       // The edit form's rehire flag now saves.
       await seed("T-RF", "active");
       await hr.workforce.update({ traineeCode: "T-RF", rehireEligible: false, rehireNote: "no-show", isOnProbation: true, probationEndDate: "2026-12-01" } as never);
@@ -209,10 +196,10 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
     it("DATA-07 / DATA-08: one person, one record; an ID can't be moved to someone else", async () => {
       const cid = await seed("T-ONE", "active");
       const hr = appRouter.createCaller(staff("hr"));
-      await expect(hr.workforce.create({ traineeCode: "T-TWO", candidateId: cid, fullName: "dup" } as never)).rejects.toThrow(/already has an agent record \(T-ONE/);
+      await expect(hr.workforce.create({ traineeCode: "T-TWO", candidateId: cid, fullName: "dup", campaignId: await camp() } as never)).rejects.toThrow(/already has an agent record \(T-ONE/);
       await seed("MGMT-77", "inactive");
       const other = await ins("INSERT INTO candidates (name, status) VALUES ('Someone Else','accepted')");
-      await expect(hr.workforce.create({ traineeCode: "MGMT-77", candidateId: other, fullName: "Someone Else" } as never)).rejects.toThrow(/can't be moved to a different person/);
+      await expect(hr.workforce.create({ traineeCode: "MGMT-77", candidateId: other, fullName: "Someone Else", campaignId: await camp() } as never)).rejects.toThrow(/can't be moved to a different person/);
       expect((await one<{ fullName: string }>("SELECT fullName FROM workforce_agents WHERE traineeCode='MGMT-77'"))!.fullName).toBe("P MGMT-77");
     });
 

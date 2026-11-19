@@ -5,8 +5,8 @@
  *   1. reads the `tanis_agent_session` cookie,
  *   2. verifies the JWT signature and `type === "agent"`,
  *   3. enforces `workforce_agents.sessionRevokedAt` (terminate / resign / reset),
- *   4. blocks TERMINAL statuses only (resigned/terminated/blacklisted) — frozen
- *      and inactive agents KEEP portal access (owner decision),
+ *   4. blocks terminal statuses (resigned/terminated/blacklisted) AND frozen agents
+ *      (owner decision 18 Nov 2026); inactive and on-notice agents keep portal access,
  *   5. blocks demo/test accounts (`isDemo`) from the live portal,
  *   6. honours the global portal lock.
  *
@@ -23,14 +23,20 @@ import jwt from "jsonwebtoken";
 import { parse as parseCookieHeader } from "cookie";
 import { TRPCError } from "@trpc/server";
 import { ENV } from "./env";
+import { agentSessionRemainingMs, getAgentSessionDeadline } from "./agentSessionToken";
 
 export const AGENT_COOKIE = "tanis_agent_session";
+export { AGENT_SESSION_MS, AGENT_SESSION_SECONDS } from "./agentSessionToken";
+/** Statuses with NO portal access: the three terminal ones, plus frozen (owner decision 18 Nov 2026). */
+export const NO_PORTAL_STATUSES: readonly string[] = ["resigned", "terminated", "blacklisted", "frozen"];
 
 export type AgentSession = {
   candidateId: number;
   traineeCode: string;
   /** JWT issued-at in epoch ms */
   issuedAt: number;
+  /** Signed original sign-in deadline in epoch ms; optional only for older hand-built test contexts. */
+  sessionDeadline?: number;
   /** Batch 6 item 8: true until the agent sets their own password — enforced in the tRPC middleware. */
   mustChangePassword?: boolean;
 };
@@ -136,7 +142,7 @@ export async function resolveAgentSession(req: Request): Promise<AgentSession | 
     if (locked) return null;
   }
 
-  let payload: { candidateId?: number; traineeCode?: string; type?: string; iat?: number };
+  let payload: jwt.JwtPayload & { candidateId?: number; traineeCode?: string; type?: string };
   try {
     payload = jwt.verify(token, ENV.cookieSecret) as typeof payload;
   } catch {
@@ -148,7 +154,13 @@ export async function resolveAgentSession(req: Request): Promise<AgentSession | 
     return null;
   }
 
-  const issuedAt = (payload.iat ?? 0) * 1000;
+  const sessionDeadline = getAgentSessionDeadline(payload);
+  // Unversioned tokens are legacy, even if issued only moments ago. Never infer a new deadline.
+  if (sessionDeadline === null) {
+    stripAgentCookie(req);
+    return null;
+  }
+  const issuedAt = payload.iat! * 1000;
   const lookup = await loadAgentRow(payload.traineeCode);
   // F04: fail closed. A deleted workforce row revokes the session for good (cookie stripped);
   // a DB outage denies this request but KEEPS the cookie so the agent resumes once the DB is back.
@@ -176,9 +188,9 @@ export async function resolveAgentSession(req: Request): Promise<AgentSession | 
       stripAgentCookie(req);
       return null;
     }
-    // Only terminal statuses lose portal access. Frozen / on-notice / inactive agents
-    // keep their login (owner decision): they still need payslips, requests and documents.
-    if (row.agentStatus && ["resigned", "terminated", "blacklisted"].includes(row.agentStatus)) {
+    // Terminal statuses and FROZEN agents lose portal access (owner decision 18 Nov 2026).
+    // On-notice and inactive agents keep their login until the last working day.
+    if (row.agentStatus && NO_PORTAL_STATUSES.includes(row.agentStatus)) {
       stripAgentCookie(req);
       return null;
     }
@@ -190,7 +202,11 @@ export async function resolveAgentSession(req: Request): Promise<AgentSession | 
     }
   }
 
-  return { candidateId: payload.candidateId, traineeCode: payload.traineeCode, issuedAt, mustChangePassword: lookup.row.mustChangePassword };
+  if (!agentSessionRemainingMs(sessionDeadline)) {
+    stripAgentCookie(req);
+    return null;
+  }
+  return { candidateId: payload.candidateId, traineeCode: payload.traineeCode, issuedAt, sessionDeadline, mustChangePassword: lookup.row.mustChangePassword };
 }
 
 /** Throw UNAUTHORIZED unless the request carries a valid, non-revoked agent session. */

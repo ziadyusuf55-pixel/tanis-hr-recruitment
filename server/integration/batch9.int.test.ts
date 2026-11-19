@@ -76,7 +76,7 @@ describe.skipIf(!enabled)("Batch 9 integration (real MySQL)", () => {
     // Tue 6 Oct: approved annual leave.
     await raw.query("INSERT INTO leave_requests (traineeCode, leaveType, startDate, endDate, days, status, createdAt) VALUES ('T-AUX','annual','2026-10-06','2026-10-06',1,'approved',?)", [now]);
 
-    const r = await appRouter.createCaller(staff("team_lead")).timeTracking.auxByDay({ traineeCode: "T-AUX", from: "2026-10-03", to: "2026-10-06" });
+    const r = await appRouter.createCaller(staff("hr")).timeTracking.auxByDay({ traineeCode: "T-AUX", from: "2026-10-03", to: "2026-10-06" });
     expect(r.agent?.name).toBe("Day Agent");
     expect(r.days.map(d => d.date)).toEqual(["2026-10-03", "2026-10-04", "2026-10-05", "2026-10-06"]);
     const [sat, sun, mon, tue] = r.days;
@@ -88,7 +88,7 @@ describe.skipIf(!enabled)("Batch 9 integration (real MySQL)", () => {
   });
 
   it("AUX day by day is limited to staff who can read time tracking, and to 62 days", async () => {
-    await expect(appRouter.createCaller(staff("finance")).timeTracking.auxByDay({ traineeCode: "T-AUX", from: "2026-10-01", to: "2026-10-31" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(appRouter.createCaller(staff("bd")).timeTracking.auxByDay({ traineeCode: "T-AUX", from: "2026-10-01", to: "2026-10-31" })).rejects.toMatchObject({ code: "FORBIDDEN" });
     await expect(appRouter.createCaller(staff("hr")).timeTracking.auxByDay({ traineeCode: "T-AUX", from: "2026-01-01", to: "2026-06-30" })).rejects.toThrow(/62 days/);
     await expect(appRouter.createCaller(staff("hr")).timeTracking.auxByDay({ traineeCode: "T-NOPE", from: "2026-10-01", to: "2026-10-02" })).rejects.toMatchObject({ code: "NOT_FOUND" });
   });

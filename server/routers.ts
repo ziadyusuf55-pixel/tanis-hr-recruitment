@@ -32,11 +32,30 @@ function redactAgentRow<T extends Record<string, unknown>>(row: T, role?: string
   for (const k of SENSITIVE_AGENT_FIELDS) if (k in copy) copy[k] = null;
   return copy as T;
 }
+/** Audit 18 Nov 2026 (A09): the same lock-out rule the staff middleware applies (permissions = null, owner exempt). */
+function staffLockedOut(user: { role?: string | null; permissions?: unknown } | null | undefined): boolean {
+  return !!user && user.role !== "owner" && user.permissions === null;
+}
+/** Audit 18 Nov 2026 (A03): an agent record must never carry the email of someone who holds a Hub staff role —
+ *  the login check treats that match as "this login is an ordinary agent" and removes their access. */
+async function assertEmailNotStaffLogin(email: string | null | undefined) {
+  const e = String(email ?? "").trim();
+  if (!e) return;
+  const db = await getDb();
+  if (!db) return;
+  const { users } = await import("../drizzle/schema");
+  const { sql: sqlOp } = await import("drizzle-orm");
+  const hits = await db.select({ openId: users.openId, role: users.role }).from(users).where(sqlOp`LOWER(${users.email}) = LOWER(${e})`);
+  if (hits.some(u => isStaff(u.role))) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: "That email belongs to a Hub staff login. Use the employee's own email." });
+  }
+}
 function redactAgentRows<T extends Record<string, unknown>>(rows: T[], role?: string | null): T[] {
   if (canSeeMoney(role)) return rows;
   return rows.map(r => redactAgentRow(r, role));
 }
 import { requireAgent, invalidateAgentSessionCache } from "./_core/agentAuth";
+import { AGENT_SESSION_SECONDS, agentSessionRemainingMs, signAgentSessionToken } from "./_core/agentSessionToken";
 import {
   getDb,
   type TeamTransaction,
@@ -450,7 +469,7 @@ const authRouter = router({
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       // Use the same typed eligibility condition as the picker; unknown agents fail closed.
       const { eq, and } = await import("drizzle-orm");
-      const [_mpRow] = await db.select({ waCandidateId: workforceAgents.candidateId, waCrdts: workforceAgents.crdts })
+      const [_mpRow] = await db.select({ waId: workforceAgents.id, waCandidateId: workforceAgents.candidateId, waCrdts: workforceAgents.crdts })
         .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
         .where(and(eq(workforceAgents.traineeCode, input.agentCode), eq(campaigns.manualPayroll, true))).limit(1);
       if (!_mpRow) {
@@ -470,6 +489,7 @@ const authRouter = router({
       const now = Date.now();
       await db.insert(payrollRecords).values({
         agentCode: input.agentCode,
+        workforceAgentId: _mpRow.waId, // A04: owner id, so adjustments and payments follow the person
         candidateId: _mpRow?.waCandidateId ?? null,
         crdts: _mpRow?.waCrdts ?? null,
         month: input.month,
@@ -744,6 +764,10 @@ const candidatesRouter = router({
       .mutation(async ({ input, ctx }) => {
         // The REAL previous stage comes from the row — the client's fromStage is
         // display-only (a stale tab used to skip or mis-log the batch cascade).
+        // Audit 18 Nov 2026 (A08): blacklisting is HR / manager only everywhere — not through a stage change.
+        if (input.status === "blacklisted" && !["owner", "admin", "hr", "manager"].includes(ctx.user.role)) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Only HR and managers can blacklist a candidate." });
+        }
         const current = await getCandidateById(input.id);
         const fromStage = (current?.status as string | undefined) ?? input.fromStage;
         // A candidate who became a LIVE agent is managed from Operations, not the
@@ -831,7 +855,7 @@ const candidatesRouter = router({
       }),
 
     delete: roleProcedure("hr", "manager")
-      .input(z.object({ id: z.number() }))
+      .input(z.object({ id: z.number().int().positive() })) // A02: never the synthetic id 0 that management records share
       .mutation(async ({ ctx, input }) => {
         // A candidate promoted to Operations is deleted through the workforce
         // force-delete flow (payroll guard + full cascade), never from the pipeline.
@@ -1380,6 +1404,10 @@ const agentRouter = router({
           if (_lgAgent?.agentStatus && ["resigned", "terminated", "blacklisted"].includes(_lgAgent.agentStatus)) {
             throw new TRPCError({ code: "FORBIDDEN", message: "This account is no longer active. Please contact HR." });
           }
+          // Owner decision 18 Nov 2026: frozen agents have no portal access (agents working a notice keep it).
+          if (_lgAgent?.agentStatus === "frozen") {
+            throw new TRPCError({ code: "FORBIDDEN", message: "Your account is frozen. Please contact HR." });
+          }
         }
       }
       // Successful login — clear failed attempts
@@ -1400,16 +1428,15 @@ const agentRouter = router({
             .where(eqOp(agentCredentials.candidateId, cred.candidateId));
         }
       }
-      // Create a signed JWT for the agent session
-      const token = jwt.sign(
-        { candidateId: cred.candidateId, traineeCode: cred.traineeCode, type: "agent" },
-        ENV.cookieSecret,
-        { expiresIn: "30d" }
+      // Only a successful NEW login starts a versioned, absolute 24-hour session.
+      const sessionDeadline = (Math.floor(Date.now() / 1000) + AGENT_SESSION_SECONDS) * 1000;
+      const token = signAgentSessionToken(
+        { candidateId: cred.candidateId, traineeCode: cred.traineeCode }, sessionDeadline,
       );
       const agentCookieOpts = getSessionCookieOptions(ctx.req);
       ctx.res.cookie(AGENT_COOKIE, token, {
         ...agentCookieOpts,
-        maxAge: 30 * 24 * 60 * 60 * 1000,
+        maxAge: agentSessionRemainingMs(sessionDeadline),
       });
       return { success: true, traineeCode: cred.traineeCode, candidateId: cred.candidateId, mustChangePassword: cred.mustChangePassword };
     }),
@@ -1490,26 +1517,36 @@ const agentRouter = router({
   changePassword: agentProcedure
     .input(z.object({ currentPassword: z.string().optional(), newPassword: z.string().min(8, "At least 8 characters") }))
     .mutation(async ({ input, ctx }) => {
+      const requireRemainingLifetime = () => {
+        const remaining = agentSessionRemainingMs(ctx.agent.sessionDeadline);
+        if (!remaining) {
+          ctx.res.clearCookie(AGENT_COOKIE, { path: "/" });
+          throw new TRPCError({ code: "UNAUTHORIZED", message: "Agent session expired. Please sign in again." });
+        }
+        return remaining;
+      };
+      requireRemainingLifetime(); // Never infer a new deadline from iat or a legacy context.
       const cred = await getAgentCredentialByTraineeCode(ctx.agent.traineeCode);
       if (!cred) throw new TRPCError({ code: "UNAUTHORIZED" });
       if (!cred.mustChangePassword) {
         if (!input.currentPassword) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter your current password" });
         const ok = await bcrypt.compare(input.currentPassword, cred.passwordHash);
+        requireRemainingLifetime();
         if (!ok) throw new TRPCError({ code: "UNAUTHORIZED", message: "Current password is incorrect" });
       }
       const newHash = await bcrypt.hash(input.newPassword, 10);
+      requireRemainingLifetime(); // bcrypt may finish after the original session has expired.
       await changeAgentPassword(ctx.agent.candidateId, newHash);
       // Revoke every session, then re-issue THIS one so the agent is not logged out mid-flow.
       await revokeAgentSessions(ctx.agent.traineeCode);
       // The forced-change flag is cached with the session lookup — drop it so the portal unlocks now.
       const { invalidateAgentSessionCache } = await import("./_core/agentAuth");
       invalidateAgentSessionCache(ctx.agent.traineeCode);
-      const freshToken = jwt.sign(
-        { candidateId: ctx.agent.candidateId, traineeCode: ctx.agent.traineeCode, type: "agent" },
-        ENV.cookieSecret,
-        { expiresIn: "30d" }
+      requireRemainingLifetime();
+      const freshToken = signAgentSessionToken(
+        { candidateId: ctx.agent.candidateId, traineeCode: ctx.agent.traineeCode }, ctx.agent.sessionDeadline!,
       );
-      ctx.res.cookie(AGENT_COOKIE, freshToken, { ...getSessionCookieOptions(ctx.req), maxAge: 30 * 24 * 60 * 60 * 1000 });
+      ctx.res.cookie(AGENT_COOKIE, freshToken, { ...getSessionCookieOptions(ctx.req), maxAge: requireRemainingLifetime() });
       return { success: true };
     }),
   // Get current agent session info (from cookie))
@@ -1533,12 +1570,7 @@ const agentRouter = router({
       iat: ctx.agent.issuedAt ? Math.floor(ctx.agent.issuedAt / 1000) : undefined,
     };
     {
-      // Sliding session: agents are never logged out for inactivity. If the token is older than a day,
-      // re-issue a fresh 30-day cookie so a session that is used at least monthly lives forever.
-      if (payload.iat && Date.now() - payload.iat * 1000 > 24 * 60 * 60 * 1000) {
-        const fresh = jwt.sign({ candidateId: payload.candidateId, traineeCode: payload.traineeCode, type: "agent" }, ENV.cookieSecret, { expiresIn: "30d" });
-        ctx.res.cookie(AGENT_COOKIE, fresh, { ...getSessionCookieOptions(ctx.req), maxAge: 30 * 24 * 60 * 60 * 1000 });
-      }
+      // Owner decision 18 Nov 2026: a portal login lasts 24 hours from sign-in and is NOT renewed by use.
       const candidate = await getCandidateById(payload.candidateId);
       if (!candidate) {
         const { getDb: _cGdb } = await import("./db");
@@ -1589,7 +1621,7 @@ const agentRouter = router({
       // owner/admin). "Any staff" was too broad: team leads and BD must not be
       // able to pull another employee's pay through the API (owner decision).
       const isOwnRecord = ctx.agent?.candidateId === input.candidateId;
-      const staffMoney = canSeeMoney((ctx.user as { role?: string } | null)?.role);
+      const staffMoney = canSeeMoney((ctx.user as { role?: string } | null)?.role) && !staffLockedOut(ctx.user); // A09
       if (!isOwnRecord && !staffMoney) throw new TRPCError({ code: "UNAUTHORIZED" });
       if (!staffMoney && ctx.agent?.mustChangePassword) throw new TRPCError({ code: "FORBIDDEN", message: "You must change your password before using the portal." });
       return getPayrollByCandidateId(input.candidateId);
@@ -1603,8 +1635,12 @@ const agentRouter = router({
     }),
   getPayrollByMonth: roleProcedure("finance", "hr", "manager")
     .input(z.object({ month: z.string() }))
-    .query(async ({ input }) => {
-      return getPayrollByMonth(input.month);
+    .query(async ({ input, ctx }) => {
+      const rows = await getPayrollByMonth(input.month);
+      const { canSeeManagementPay, managementPayrollIdentity, isManagementPayrollRow } = await import("./db");
+      if (canSeeManagementPay(ctx.user.role)) return rows;
+      const m = await managementPayrollIdentity();
+      return rows.filter(r => !isManagementPayrollRow(r as { workforceAgentId?: number | null; agentCode?: string | null }, m));
     }),
   // Agent-facing payroll procedures
   getMyPayrollMonths: agentProcedure
@@ -1626,7 +1662,7 @@ const agentRouter = router({
       // Staff with an assigned role, or the agent reading THEIR OWN record. A bare Google login
       // (role user/viewer) is NOT staff — it must not read other people's pay.
       const isOwnRecord = ctx.agent?.candidateId === input.candidateId;
-      const staffOk = isStaff((ctx.user as { role?: string } | null)?.role);
+      const staffOk = isStaff((ctx.user as { role?: string } | null)?.role) && !staffLockedOut(ctx.user); // A09
       if (!isOwnRecord && !staffOk) throw new TRPCError({ code: "UNAUTHORIZED" });
       if (!staffOk && ctx.agent?.mustChangePassword) throw new TRPCError({ code: "FORBIDDEN", message: "You must change your password before using the portal." });
       return getPerformanceByCandidateId(input.candidateId);
@@ -2308,7 +2344,10 @@ const workforceRouter = router({
       const { toSubunit, fromSubunit } = await import("../shared/money");
       const agentByCrdts = new Map(agents.map(a => [a.crdts ?? "", a]));
       const agentByCode = new Map(agents.map(a => [a.traineeCode ?? "", a]));
-      return records.map(r => {
+      // Management salaries: HR and the owner only (admins are excluded by the owner's decision, 18 Nov 2026).
+      const { canSeeManagementPay: _rcCan, managementPayrollIdentity: _rcId, isManagementPayrollRow: _rcIs } = await import("./db");
+      const _rcM = _rcCan(ctx.user?.role) ? null : await _rcId();
+      return records.filter(r => !_rcM || !_rcIs(r, _rcM)).map(r => {
         const agent = agentByCrdts.get(r.crdts ?? "") ?? agentByCode.get(r.agentCode ?? "");
         // Use integer-subunit arithmetic (piasters) to avoid floating-point drift
         const netSub = toSubunit(r.netPay ?? 0);
@@ -2544,6 +2583,7 @@ const workforceRouter = router({
     .mutation(async ({ input }) => {
             // ── Campaign Required Guard ──────────────────────────────────────────
       if (!input.campaignId) throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign is required when adding an agent" });
+      await assertEmailNotStaffLogin(input.email); // A03
 
       // ── Trainee Code Reuse Guard ──────────────────────────────────────────
       // Block reuse of any traineeCode that was ever assigned — regardless of
@@ -2742,6 +2782,16 @@ const workforceRouter = router({
       const _before = await getWorkforceAgentByCode(input.traineeCode);
       if (!_before) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
       const { profileStatusChangeError } = await import("./_core/policy");
+      if (input.email !== undefined && input.email !== _before.email) { // A03 — ordinary agent records only; a manager's own record keeps their login email
+        const { getDb: _a3Db } = await import("./db");
+        const _a3 = await _a3Db();
+        if (_a3) {
+          const { workforceAgents: _a3Wa } = await import("../drizzle/schema");
+          const { eq: _a3Eq } = await import("drizzle-orm");
+          const [_a3Row] = await _a3.select({ employeeType: _a3Wa.employeeType, promotedAt: _a3Wa.promotedAt }).from(_a3Wa).where(_a3Eq(_a3Wa.traineeCode, input.traineeCode)).limit(1);
+          if (_a3Row?.employeeType === "agent" && _a3Row.promotedAt == null) await assertEmailNotStaffLogin(input.email);
+        }
+      }
       const statusErr = profileStatusChangeError(_before.agentStatus, { agentStatus: input.agentStatus, isActive: input.isActive });
       if (statusErr) throw new TRPCError({ code: isTerminalStatusValue(_before.agentStatus) ? "FORBIDDEN" : "BAD_REQUEST", message: statusErr });
       const { traineeCode, ...rest } = input;
@@ -3115,7 +3165,9 @@ const workforceRouter = router({
       if (await agentHasPayrollHistory(input.traineeCode)) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "This agent has payroll/commission history and cannot be force-deleted. Use the separation flow (resign/terminate + settle) instead." });
       }
-      await deleteCandidate(agent[0].candidateId);
+      // Audit 18 Nov 2026 (A02): management records share candidateId 0 — remove ONLY this staff code.
+      const _cid = agent[0].candidateId;
+      await deleteCandidate(_cid, _cid > 0 ? undefined : input.traineeCode);
       await releaseTraineeCode(input.traineeCode);
       await auditEntry(ctx.user, "force_delete_agent", "agent", input.traineeCode, undefined, { before: _snapshot });
       return { success: true };
@@ -3695,6 +3747,7 @@ const separationRouter = router({
       if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
       const adminName = ctx.user.name ?? ctx.user.email ?? "Unknown Admin";
       await markAgentResignedOnSpot(input.agentCode, input.reason, adminName);
+      await auditEntry(ctx.user, "resign_on_spot", "agent", input.agentCode, JSON.stringify({ reason: input.reason })); // A06
       // markAgentResignedOnSpot already handles: status update, credential deletion,
       // session revocation, candidate status, exit process row, CRDTS archiving.
       // Just invalidate the in-memory session cache here.
@@ -3709,6 +3762,7 @@ const separationRouter = router({
       if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
       const adminName = ctx.user.name ?? ctx.user.email ?? "Unknown Admin";
       await terminateAgent(input.agentCode, input.reason, adminName);
+      await auditEntry(ctx.user, "terminate_agent", "agent", input.agentCode, JSON.stringify({ reason: input.reason })); // A06
       // terminateAgent already handles: status update, credential deletion,
       // session revocation, candidate status, exit process row, CRDTS archiving.
       // Just invalidate the in-memory session cache here.
@@ -3732,6 +3786,10 @@ const separationRouter = router({
       // Look up the request to get the reason
       const req = await getAgentRequestById(input.requestId);
       if (!req) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+      // Audit 18 Nov 2026 (A06): the request must be THIS agent's, a resignation, and still open.
+      if (req.traineeCode !== input.agentCode) throw new TRPCError({ code: "BAD_REQUEST", message: "This request belongs to a different agent." });
+      if (req.type !== "resignation") throw new TRPCError({ code: "BAD_REQUEST", message: "This is not a resignation request." });
+      if (req.status === "resolved" || req.status === "rejected") throw new TRPCError({ code: "CONFLICT", message: `This request was already ${req.status}.` });
       // Admin-set last working day takes priority; fallback to agent's requested date
       const lastWorkingDay = input.adminLastWorkingDay
         ?? (req.requestedDate ? new Date(req.requestedDate).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10));
@@ -3747,6 +3805,7 @@ const separationRouter = router({
       await approveResignationRequest(input.agentCode, lastWorkingDay, reason, adminName, req.requestedDate ?? Date.now());
       // Also update the request status to resolved
       await updateAgentRequestStatus(input.requestId, "resolved", input.adminReply ?? "Your resignation has been approved.");
+      await auditEntry(ctx.user, "approve_resignation", "agent", input.agentCode, JSON.stringify({ requestId: input.requestId, lastWorkingDay }));
       return { success: true };
     }),
 
@@ -3758,7 +3817,7 @@ const separationRouter = router({
   listFormerAgents: staffProcedure
     .query(async ({ ctx }) => {
       const money = canSeeMoney(ctx.user?.role);
-      const { getDb } = await import("./db");
+      const { getDb, canSeeManagementPay: _faCan } = await import("./db");
       const { eq, or, inArray, desc } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) return [];
@@ -3790,7 +3849,8 @@ const separationRouter = router({
       // Money + PII redaction for non-money roles (team leads/ops see the roster
       // and history, never salaries or ID fields) — same rule as the live roster.
       return agents.map(a => {
-        const pay = payByCode[a.traineeCode] ?? [];
+        // A former manager's pay history is for HR and the owner only.
+        const pay = (a.employeeType !== "agent" && !_faCan(ctx.user?.role)) ? [] : (payByCode[a.traineeCode] ?? []);
         return {
           agent: money ? a : redactAgentRow(a as unknown as Record<string, unknown>, ctx.user?.role) as typeof a,
           requests: reqByCode[a.traineeCode] ?? [],
@@ -3834,6 +3894,7 @@ const separationRouter = router({
     .mutation(async ({ input, ctx }) => {
       const adminName = ctx.user?.name ?? ctx.user?.email ?? "Unknown Admin";
       await scheduleResignation(input.agentCode, input.effectiveDate, input.reason, adminName);
+      await auditEntry(ctx.user, "schedule_resignation", "agent", input.agentCode, JSON.stringify({ effectiveDate: input.effectiveDate, reason: input.reason })); // A06
       return { success: true };
     }),
   /** Withdraw only an identified, unapplied resignation; applied exits require rehire. */
@@ -3848,8 +3909,10 @@ const separationRouter = router({
   // Cancel a pending scheduled separation
   cancelScheduled: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ agentCode: z.string() }))
-    .mutation(async ({ input }) => {
+    .mutation(async ({ input, ctx }) => {
+      const _pending = await getPendingSeparationForAgent(input.agentCode);
       await cancelScheduledSeparation(input.agentCode);
+      await auditEntry(ctx.user, "cancel_scheduled_separation", "agent", input.agentCode, undefined, { before: _pending }); // A06
       return { success: true };
     }),
 });
@@ -4000,7 +4063,12 @@ const payrollV2Router = router({
 
   getStatusPage: roleProcedure("finance", "hr", "manager")
     .input(z.object({ month: z.string() }))
-    .query(({ input }) => getPayrollStatusPage(input.month)),
+    .query(async ({ input, ctx }) => {
+      const rows = await getPayrollStatusPage(input.month);
+      // Owner decision 18 Nov 2026: management salaries are visible to HR and the owner only.
+      const { canSeeManagementPay } = await import("./db");
+      return canSeeManagementPay(ctx.user.role) ? rows : rows.filter(r => !r.isManagement);
+    }),
 
   setStatus: roleProcedure("finance", "hr", "manager")
     .input(z.object({
@@ -4012,6 +4080,7 @@ const payrollV2Router = router({
       if (input.status === "pending" && (input.reason ?? "").length < 5) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Reversing a payment needs a reason (at least 5 characters). To correct an amount, edit the row or add an adjustment instead — that keeps what was already paid." });
       }
+      await (await import("./db")).assertPayrollRecordsVisible(ctx.user.role, [input.id]);
       const out = await runPaymentTx(async (tx) => {
         const { applyPayment } = await import("./payments");
         return applyPayment(tx, input.id, { kind: input.status === "paid" ? "mark_paid" : "unmark_paid" }, input.idempotencyKey, ctx.user);
@@ -4046,6 +4115,7 @@ const payrollV2Router = router({
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      await (await import("./db")).assertPayrollRecordsVisible(ctx.user.role, [input.id]);
       // F08: validate every number BEFORE touching the database.
       const updates: Record<string, string | null> = {};
       const NUMERIC_FIELDS = ["baseSalary","ot1x5Hours","ot1x5Pay","ot2xHours","ot2xPay","ot3xHours","ot3xPay","coachingBonus","commissionEgp","totalDeductions","netPay","workingHours"];
@@ -4082,6 +4152,23 @@ const payrollV2Router = router({
           const calcNet = n(r.baseSalary) + n(r.ot1x5Pay) + n(r.ot2xPay) + n(r.ot3xPay) + n(r.coachingBonus) - n(r.totalDeductions);
           updates.netPay = calcNet.toFixed(2);
         }
+        // Audit 18 Nov 2026 (A05): same rule the commission screen already enforces. Money that has left is
+        // never edited underneath: a PAID row is not editable, and a PART-paid row can't be lowered below
+        // what was already paid. Corrections go in as an adjustment (or reverse the payment first).
+        {
+          const paidSoFar = parseFloat(String(cur.amountPaid ?? "0")) || 0;
+          if (cur.paymentStatus === "paid") {
+            throw new TRPCError({ code: "CONFLICT", message: "This month is already paid for this employee. Add an adjustment in the next open month, or reverse the payment first." });
+          }
+          if (paidSoFar > 0) {
+            const { getPayrollRecordWithAdjustments } = await import("./db");
+            const full = await getPayrollRecordWithAdjustments(input.id, tx as never);
+            const newOwed = calcFinalPay({ ...cur, ...updates }, full?.adjustments ?? []);
+            if (newOwed < paidSoFar - 0.005) {
+              throw new TRPCError({ code: "CONFLICT", message: `EGP ${paidSoFar.toFixed(2)} was already paid on this row; this edit would lower the total to EGP ${newOwed.toFixed(2)}. Recover the difference as a deduction next month instead.` });
+            }
+          }
+        }
         const nextVer = Math.max((curVer ?? 0) + 1, Date.now());
         (updates as Record<string, unknown>).recordUpdatedAt = nextVer;
         await tx.update(payrollRecords).set(updates).where(eq(payrollRecords.id, input.id));
@@ -4111,7 +4198,7 @@ const payrollV2Router = router({
   // Admin: get all payroll records for a specific agent by CRDTS
   getAgentPayrollHistory: roleProcedure("finance", "hr", "manager")
     .input(z.object({ crdts: z.string() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const { getDb } = await import("./db");
       const { payrollRecords } = await import("../drizzle/schema");
       const { eq, asc } = await import("drizzle-orm");
@@ -4124,6 +4211,8 @@ const payrollV2Router = router({
         .where(ownedBy(payrollRecords, ownerId, crdtsCandidates(input.crdts).filter(x => !x.includes(","))))
         .orderBy(asc(payrollRecords.month));
       void eq;
+      const { canSeeManagementPay, managementPayrollIdentity, isManagementPayrollRow } = await import("./db");
+      if (!canSeeManagementPay(ctx.user.role)) { const m = await managementPayrollIdentity(); return rows.filter(r => !isManagementPayrollRow(r, m)).reverse(); }
       return rows.reverse(); // newest first
     }),
 
@@ -4132,6 +4221,7 @@ const payrollV2Router = router({
     .input(z.object({ ids: z.array(z.number().int().positive()).min(1).max(1000), month: z.string(), idempotencyKey: idempotencyKeySchema }))
     .mutation(async ({ ctx, input }) => {
       const ids = Array.from(new Set(input.ids)).sort((a, b) => a - b); // fixed lock order avoids deadlocks
+      await (await import("./db")).assertPayrollRecordsVisible(ctx.user.role, ids);
       const outs = await runPaymentTx(async (tx) => {
         const { applyPayment } = await import("./payments");
         const res = [];
@@ -4152,6 +4242,7 @@ const payrollV2Router = router({
     .input(z.object({ ids: z.array(z.number().int().positive()).min(1).max(1000), amountEach: z.number().positive().finite(), month: z.string(), idempotencyKey: idempotencyKeySchema }))
     .mutation(async ({ ctx, input }) => {
       const ids = Array.from(new Set(input.ids)).sort((a, b) => a - b); // de-dupe + fixed lock order
+      await (await import("./db")).assertPayrollRecordsVisible(ctx.user.role, ids);
       const outs = await runPaymentTx(async (tx) => {
         const { applyPayment } = await import("./payments");
         const res = [];
@@ -4170,6 +4261,7 @@ const payrollV2Router = router({
   partialPay: roleProcedure("finance", "hr", "manager")
     .input(z.object({ id: z.number().int().positive(), amountPaid: z.number().positive().finite(), idempotencyKey: idempotencyKeySchema }))
     .mutation(async ({ ctx, input }) => {
+      await (await import("./db")).assertPayrollRecordsVisible(ctx.user.role, [input.id]);
       const out = await runPaymentTx(async (tx) => {
         const { applyPayment } = await import("./payments");
         return applyPayment(tx, input.id, { kind: "partial", amount: input.amountPaid }, input.idempotencyKey, ctx.user);
@@ -4183,6 +4275,7 @@ const payrollV2Router = router({
   payRemaining: roleProcedure("finance", "hr", "manager")
     .input(z.object({ id: z.number().int().positive(), idempotencyKey: idempotencyKeySchema }))
     .mutation(async ({ ctx, input }) => {
+      await (await import("./db")).assertPayrollRecordsVisible(ctx.user.role, [input.id]);
       const out = await runPaymentTx(async (tx) => {
         const { applyPayment } = await import("./payments");
         return applyPayment(tx, input.id, { kind: "pay_remaining" }, input.idempotencyKey, ctx.user);
@@ -4195,10 +4288,11 @@ const payrollV2Router = router({
   /** The immutable payment history of one payroll record. */
   paymentHistory: roleProcedure("finance", "hr", "manager")
     .input(z.object({ id: z.number().int().positive() }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const { getDb } = await import("./db");
       const db = await getDb();
       if (!db) return [];
+      await (await import("./db")).assertPayrollRecordsVisible(ctx.user.role, [input.id]);
       const { listPaymentEvents } = await import("./paymentEvents");
       return listPaymentEvents(db as never, input.id);
     }),
@@ -4206,13 +4300,18 @@ const payrollV2Router = router({
   /** Monthly payroll stats and insights. */
   statsForMonth: roleProcedure("finance", "hr", "manager")
     .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const { getDb } = await import("./db");
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) return null;
       const { payrollRecords } = await import("../drizzle/schema");
-      const rows = await db.select().from(payrollRecords).where(eq(payrollRecords.month, input.month));
+      let rows = await db.select().from(payrollRecords).where(eq(payrollRecords.month, input.month));
+      {
+        // Management salaries count in the totals for HR and the owner only.
+        const { canSeeManagementPay, managementPayrollIdentity, isManagementPayrollRow } = await import("./db");
+        if (!canSeeManagementPay(ctx.user.role)) { const m = await managementPayrollIdentity(); rows = rows.filter(r => !isManagementPayrollRow(r, m)); }
+      }
       if (rows.length === 0) return null;
       const n = (v: unknown) => parseFloat(String(v ?? "0")) || 0;
       const paid = rows.filter(r => r.paymentStatus === "paid");
@@ -6790,15 +6889,19 @@ const adjustmentsRouter = router({
   // F02: salary adjustments are money data — MONEY_ROLES only (owner/admin/manager/hr/finance).
   getForMonth: roleProcedure("finance", "hr", "manager")
     .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
-    .query(async ({ input }) => {
+    .query(async ({ input, ctx }) => {
       const { getDb } = await import("./db");
       const db = await getDb();
       if (!db) return [];
       const { payrollAdjustments } = await import("../drizzle/schema");
       const { eq, asc } = await import("drizzle-orm");
-      return db.select().from(payrollAdjustments)
+      const all = await db.select().from(payrollAdjustments)
         .where(eq(payrollAdjustments.month, input.month))
         .orderBy(asc(payrollAdjustments.createdAt));
+      const { canSeeManagementPay, managementPayrollIdentity } = await import("./db");
+      if (canSeeManagementPay(ctx.user.role)) return all;
+      const m = await managementPayrollIdentity();
+      return all.filter(a => !(a.workforceAgentId != null && m.ids.has(a.workforceAgentId)) && !m.codes.has(String(a.crdts ?? "")));
     }),
 
   add: roleProcedure("finance", "hr", "manager")
@@ -6817,7 +6920,8 @@ const adjustmentsRouter = router({
       const { resolveCrdtsForWrite } = await import("./db");
       const crdts = await resolveCrdtsForWrite(input.crdts);
       const { resolveWorkforceAgentIdForWrite } = await import("./db");
-      const workforceAgentId = await resolveWorkforceAgentIdForWrite(crdts); // Batch 6 item 13
+      // Batch 6 item 13. A04: agents with no dialer number are entered by staff code — resolve that to the owner too.
+      const workforceAgentId = await resolveWorkforceAgentIdForWrite(crdts, crdts);
       const result = await db.insert(payrollAdjustments).values({
         workforceAgentId,
         crdts,
@@ -6922,11 +7026,23 @@ const commissionRouter = router({
       const now = Date.now();
       const uploader = input.uploadedBy || (ctx as { user?: { name?: string } }).user?.name || "admin";
 
-      // Batch-resolve all CRDTS codes upfront (1 query instead of N)
-      const validRows = input.rows.filter(r => r.crdts && r.commissionEgp > 0);
-      const crdtsMap = await batchResolveCrdtsForWrite(validRows.map(r => r.crdts));
+      // Owner decision 18 Nov 2026: commission is REFERENCE DATA. It is never copied into payroll — the
+      // amount is typed on the payroll row by hand, and the Payroll page shows an alarm when the two differ.
+      const candidateRows = input.rows.filter(r => r.crdts && r.commissionEgp > 0);
+      const crdtsMap = await batchResolveCrdtsForWrite(candidateRows.map(r => r.crdts));
+      // Rows that match no agent (current number or a leaver's archived label) are skipped and listed.
+      const { workforceAgents: _cuWa } = await import("../drizzle/schema");
+      const { crdtsCandidates: _cuCands } = await import("./db");
+      const _cuRoster = await db.select({ crdts: _cuWa.crdts }).from(_cuWa);
+      const knownIds = new Set<string>();
+      for (const a of _cuRoster) if (a.crdts) for (const id of _cuCands(String(a.crdts))) knownIds.add(id);
+      const isKnown = (raw: string) => knownIds.has(String(raw).trim()) || knownIds.has(crdtsMap.get(raw) ?? "");
+      const validRows = candidateRows.filter(r => isKnown(r.crdts));
+      const unmatched = candidateRows.filter(r => !isKnown(r.crdts));
+      for (const r of unmatched) {
+        warnings.push({ crdts: r.crdts, type: "unmatched_agent", message: `Skipped: no agent holds "${r.crdts}"${r.alias ? ` (${r.alias})` : ""} — EGP ${r.commissionEgp} was NOT saved. Fix the number on the agent's profile or in the file and upload again.` });
+      }
 
-      // Insert commissions in chunks of 100 (instead of one-by-one)
       let count = 0;
       const CHUNK = 100;
       for (let i = 0; i < validRows.length; i += CHUNK) {
@@ -6956,57 +7072,35 @@ const commissionRouter = router({
           warnings.push({ crdts: chunk.map(r => r.crdts).join(", "), type: "insert_error", message: String(err) });
         }
       }
-
-      // Sync each into the matching payroll row (same CRDTS + cycle). Batch 10 (FIN-04): never onto a PAID month.
-      for (const row of validRows) {
-        try {
-          const rowCrdts = crdtsMap.get(row.crdts) ?? row.crdts;
-          const synced = await db.transaction(tx => writeCommissionToPayroll(tx as never, rowCrdts, input.paymentCycle, String(row.commissionEgp)));
-          if (synced.status === "paid") {
-            const was = synced.before.map(b => b.commissionEgp ?? "0").join(", ");
-            if (synced.before.some(b => Math.abs(toSubunit(b.commissionEgp ?? "0") - toSubunit(row.commissionEgp)) >= 1)) {
-              warnings.push({ crdts: row.crdts, type: "payroll_already_paid", message: `Payroll ${input.paymentCycle} is already PAID (it carries ${was} EGP commission). Not changed — add the difference as an adjustment in the next open month.` });
-            }
-          } else if (synced.status === "no_row") {
-            warnings.push({ crdts: row.crdts, type: "no_payroll_row", message: `No payroll row yet for ${input.paymentCycle} — the commission is saved and must be on that month's payroll file (or re-uploaded after it).` });
-          }
-        } catch (err) {
-          warnings.push({ crdts: row.crdts, type: "sync_error", message: String(err) });
-        }
-      }
-      await auditEntry(ctx.user, "commission_upload", "commission", "commission", JSON.stringify({ count, warnings: warnings.length, uploadedBy: ctx.user?.name ?? ctx.user?.email }));
-      return { count, warnings };
+      void writeCommissionToPayroll; void toSubunit; // no longer used here (kept exported for the data-repair script)
+      await auditEntry(ctx.user, "commission_upload", "commission", input.paymentCycle, JSON.stringify({ count, skippedUnmatched: unmatched.map(r => r.crdts), warnings: warnings.length, uploadedBy: ctx.user?.name ?? ctx.user?.email }));
+      return { count, skipped: unmatched.length, warnings };
     }),
 
-  // Update a single commission record amount (manual adjustment)
+  // Update a single commission record amount. Reference data only — payroll is never touched (owner decision 18 Nov 2026).
   updateCommission: roleProcedure("finance", "hr", "manager")
     .input(z.object({
       id: z.number(),
       commissionEgp: z.number().min(0),
     }))
     .mutation(async ({ input, ctx }) => {
-      const { getDb, writeCommissionToPayroll } = await import("./db");
+      const { getDb } = await import("./db");
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { commissions } = await import("../drizzle/schema");
-      // Batch 10 (FIN-04): one transaction; refused when that payroll month is already paid; audited.
-      const res = await db.transaction(async (tx) => {
-        const [comm] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
-        if (!comm) throw new TRPCError({ code: "NOT_FOUND", message: "Commission record not found" });
-        const sync = comm.crdts && comm.paymentCycle
-          ? await writeCommissionToPayroll(tx as never, comm.crdts, comm.paymentCycle, String(input.commissionEgp))
-          : { status: "no_row" as const, ids: [], before: [] };
-        if (sync.status === "paid") throw new TRPCError({ code: "CONFLICT", message: `Payroll ${comm.paymentCycle} for ${comm.crdts} is already paid (or part-paid and this lowers it). Add the difference as an adjustment in the next open month instead.` });
+      const comm = await db.transaction(async (tx) => {
+        const [c] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
+        if (!c) throw new TRPCError({ code: "NOT_FOUND", message: "Commission record not found" });
         await tx.update(commissions).set({ commissionEgp: String(input.commissionEgp) }).where(eq(commissions.id, input.id));
-        return { comm, sync };
+        return c;
       });
-      await auditEntry(ctx.user, "commission_update", "commission", String(input.id), JSON.stringify({ crdts: res.comm.crdts, cycle: res.comm.paymentCycle, payrollRows: res.sync.ids }),
-        { before: { commissionEgp: res.comm.commissionEgp }, after: { commissionEgp: String(input.commissionEgp) } });
-      return { ok: true, payrollSynced: res.sync.status === "updated" };
+      await auditEntry(ctx.user, "commission_update", "commission", String(input.id), JSON.stringify({ crdts: comm.crdts, cycle: comm.paymentCycle }),
+        { before: { commissionEgp: comm.commissionEgp }, after: { commissionEgp: String(input.commissionEgp) } });
+      return { ok: true, payrollSynced: false };
     }),
 
-  // Change the payment cycle (and performance month) on an existing commission record
+  // Change the payment cycle (and performance month) on an existing commission record. Payroll is never touched.
   changeCycle: roleProcedure("finance", "hr", "manager")
     .input(z.object({
       id: z.number(),
@@ -7014,39 +7108,29 @@ const commissionRouter = router({
       newPerformanceMonth: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
-      const { getDb, writeCommissionToPayroll, payrollMonthIsPaid } = await import("./db");
-      const { eq } = await import("drizzle-orm");
+      const { getDb } = await import("./db");
+      const { eq, and } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { commissions } = await import("../drizzle/schema");
-      // Batch 10 (FIN-04): both payroll months must be unpaid; one transaction; audited.
-      const res = await db.transaction(async (tx) => {
-        const [old] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
-        if (!old) throw new TRPCError({ code: "NOT_FOUND", message: "Commission record not found" });
-        const { crdts, paymentCycle: oldCycle, commissionEgp } = old;
-        if (crdts && oldCycle && await payrollMonthIsPaid(tx as never, crdts, oldCycle)) {
-          throw new TRPCError({ code: "CONFLICT", message: `Payroll ${oldCycle} for ${crdts} is already paid — this commission was paid with it and can't be moved.` });
-        }
-        if (crdts && await payrollMonthIsPaid(tx as never, crdts, input.newPaymentCycle)) {
-          throw new TRPCError({ code: "CONFLICT", message: `Payroll ${input.newPaymentCycle} for ${crdts} is already paid — pick an open month.` });
-        }
-        if (crdts && oldCycle) mustSyncCommission(await writeCommissionToPayroll(tx as never, crdts, oldCycle, "0"), crdts, oldCycle);
+      const old = await db.transaction(async (tx) => {
+        const [o] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
+        if (!o) throw new TRPCError({ code: "NOT_FOUND", message: "Commission record not found" });
+        const [clash] = await tx.select({ id: commissions.id }).from(commissions)
+          .where(and(eq(commissions.crdts, o.crdts), eq(commissions.paymentCycle, input.newPaymentCycle))).limit(1);
+        if (clash && clash.id !== o.id) throw new TRPCError({ code: "CONFLICT", message: `${o.crdts} already has a commission record in ${input.newPaymentCycle}. Edit that one instead.` });
         await tx.update(commissions).set({
           paymentCycle: input.newPaymentCycle,
           ...(input.newPerformanceMonth ? { performanceMonth: input.newPerformanceMonth } : {}),
         }).where(eq(commissions.id, input.id));
-        const sync = crdts ? await writeCommissionToPayroll(tx as never, crdts, input.newPaymentCycle, commissionEgp ?? "0") : null;
-        if (crdts) mustSyncCommission(sync, crdts, input.newPaymentCycle);
-        return { old, sync };
+        return o;
       });
-      await auditEntry(ctx.user, "commission_change_cycle", "commission", String(input.id), JSON.stringify({ crdts: res.old.crdts }),
-        { before: { paymentCycle: res.old.paymentCycle, performanceMonth: res.old.performanceMonth }, after: { paymentCycle: input.newPaymentCycle, performanceMonth: input.newPerformanceMonth ?? res.old.performanceMonth } });
-      return { ok: true, payrollSynced: res.sync?.status === "updated" };
+      await auditEntry(ctx.user, "commission_change_cycle", "commission", String(input.id), JSON.stringify({ crdts: old.crdts }),
+        { before: { paymentCycle: old.paymentCycle, performanceMonth: old.performanceMonth }, after: { paymentCycle: input.newPaymentCycle, performanceMonth: input.newPerformanceMonth ?? old.performanceMonth } });
+      return { ok: true, payrollSynced: false };
     }),
 
-  // #8 — BULK move an ENTIRE commission cycle (all records + leaderboard rows) to a
-  // different pay cycle in one action. Also re-syncs payroll: clears commissionEgp on
-  // the old cycle's payroll records and applies it to the new cycle's records.
+  // BULK move an ENTIRE commission cycle (all records + leaderboard rows) to a different pay cycle. Payroll is never touched.
   reassignCycle: roleProcedure("finance", "hr", "manager")
     .input(z.object({
       fromCycle: z.string().regex(/^\d{4}-\d{2}$/),
@@ -7054,37 +7138,25 @@ const commissionRouter = router({
       newPerformanceMonth: z.string().regex(/^\d{4}-\d{2}$/).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
-      const { getDb, writeCommissionToPayroll, payrollMonthIsPaid } = await import("./db");
-      const { eq } = await import("drizzle-orm");
+      const { getDb } = await import("./db");
+      const { eq, and, inArray } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       if (input.fromCycle === input.toCycle) throw new TRPCError({ code: "BAD_REQUEST", message: "From and To cycles are the same." });
       const { commissions, commissionLeaderboard } = await import("../drizzle/schema");
-      // 1. Records being moved
       const recs = await db.select().from(commissions).where(eq(commissions.paymentCycle, input.fromCycle));
-      // Batch 10 (FIN-04): refuse the whole move if any affected payroll month is already paid.
-      const paidBlockers: string[] = [];
-      for (const rec of recs) {
-        if (await payrollMonthIsPaid(db as never, rec.crdts, input.fromCycle)) paidBlockers.push(`${rec.crdts} (${input.fromCycle})`);
-        else if (await payrollMonthIsPaid(db as never, rec.crdts, input.toCycle)) paidBlockers.push(`${rec.crdts} (${input.toCycle})`);
+      if (recs.length) {
+        const clash = await db.select({ crdts: commissions.crdts }).from(commissions)
+          .where(and(eq(commissions.paymentCycle, input.toCycle), inArray(commissions.crdts, recs.map(r => r.crdts))));
+        if (clash.length) throw new TRPCError({ code: "CONFLICT", message: `${clash.length} agent(s) already have commission in ${input.toCycle} (${clash.slice(0, 5).map(c => c.crdts).join(", ")}${clash.length > 5 ? "…" : ""}). Clear or edit those first.` });
       }
-      if (paidBlockers.length) {
-        throw new TRPCError({ code: "CONFLICT", message: `Can't move: payroll is already paid for ${paidBlockers.slice(0, 5).join(", ")}${paidBlockers.length > 5 ? ` and ${paidBlockers.length - 5} more` : ""}. Correct those with adjustments in the next open month.` });
-      }
-      // Wrap all writes in a transaction — if any step fails, all roll back atomically
       await db.transaction(async (tx) => {
-        // 2. Clear commission off the OLD cycle's payroll records
-        for (const rec of recs) mustSyncCommission(await writeCommissionToPayroll(tx as never, rec.crdts, input.fromCycle, "0"), rec.crdts, input.fromCycle);
-        // 3. Move the commission records to the new pay cycle
         await tx.update(commissions).set({
           paymentCycle: input.toCycle,
           ...(input.newPerformanceMonth ? { performanceMonth: input.newPerformanceMonth } : {}),
         }).where(eq(commissions.paymentCycle, input.fromCycle));
-        // 4. Move the leaderboard rows too
         await tx.update(commissionLeaderboard).set({ cycleKey: input.toCycle })
           .where(eq(commissionLeaderboard.cycleKey, input.fromCycle));
-        // 5. Apply commission onto the NEW cycle's payroll records (if that payroll exists yet)
-        for (const rec of recs) mustSyncCommission(await writeCommissionToPayroll(tx as never, rec.crdts, input.toCycle, rec.commissionEgp ?? "0"), rec.crdts, input.toCycle);
       });
       await auditEntry(ctx.user, "commission_reassign_cycle", "commission_cycle", input.fromCycle, JSON.stringify({ moved: recs.length }),
         { before: { cycle: input.fromCycle }, after: { cycle: input.toCycle, performanceMonth: input.newPerformanceMonth ?? null } });
@@ -7185,21 +7257,18 @@ const commissionRouter = router({
       return out;
     }),
 
-  // Delete a single commission record by id (also clears commissionEgp from matching payroll record)
+  // Delete a single commission record by id. Reference data only — payroll is never touched.
   deleteCommissionRecord: roleProcedure("finance", "hr", "manager")
     .input(z.object({ id: z.number() }))
     .mutation(async ({ input, ctx }) => {
-      const { getDb, writeCommissionToPayroll } = await import("./db");
+      const { getDb } = await import("./db");
       const db = await getDb();
-      if (!db) throw new Error("DB unavailable");
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { commissions } = await import("../drizzle/schema");
       const { eq } = await import("drizzle-orm");
-      // Batch 10 (FIN-04): refused once that payroll month is paid; payroll status recomputed; audited.
       const rec = await db.transaction(async (tx) => {
         const [r] = await tx.select().from(commissions).where(eq(commissions.id, input.id)).for("update").limit(1);
         if (!r) return null;
-        const sync = await writeCommissionToPayroll(tx as never, r.crdts, r.paymentCycle, "0");
-        if (sync.status === "paid") throw new TRPCError({ code: "CONFLICT", message: `Payroll ${r.paymentCycle} for ${r.crdts} is already paid (or part-paid) — this commission was paid with it and can't be deleted.` });
         await tx.delete(commissions).where(eq(commissions.id, input.id));
         return r;
       });
@@ -7207,28 +7276,21 @@ const commissionRouter = router({
       return { success: true };
     }),
 
-  // Clear all commission records AND leaderboard rows for a given pay cycle
+  // Clear all commission records AND leaderboard rows for a given pay cycle. Payroll is never touched.
   clearCommissionCycle: roleProcedure("finance", "hr", "manager")
     .input(z.object({ cycleKey: z.string().regex(/^\d{4}-\d{2}$/) }))
     .mutation(async ({ input, ctx }) => {
       const { getDb } = await import("./db");
       const db = await getDb();
-      if (!db) throw new Error("DB unavailable");
-      const { commissions, commissionLeaderboard, payrollRecords } = await import("../drizzle/schema");
-      const { eq, and } = await import("drizzle-orm");
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { commissions, commissionLeaderboard } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
       const recs = await db.select().from(commissions).where(eq(commissions.paymentCycle, input.cycleKey));
-      // Batch 10 (FIN-04): never wipe commission off a payroll month that has been paid.
-      const { writeCommissionToPayroll, payrollMonthIsPaid } = await import("./db");
-      const paid: string[] = [];
-      for (const rec of recs) if (await payrollMonthIsPaid(db as never, rec.crdts, input.cycleKey)) paid.push(rec.crdts);
-      if (paid.length) throw new TRPCError({ code: "CONFLICT", message: `Payroll ${input.cycleKey} is already paid for ${paid.length} agent(s) (${paid.slice(0, 5).join(", ")}${paid.length > 5 ? "…" : ""}). A paid cycle's commission can't be cleared.` });
       await db.transaction(async (tx) => {
-        // Clear commission ONLY on this cycle's payroll month — never across every month the agent has.
-        for (const rec of recs) mustSyncCommission(await writeCommissionToPayroll(tx as never, rec.crdts, input.cycleKey, "0"), rec.crdts, input.cycleKey);
         await tx.delete(commissions).where(eq(commissions.paymentCycle, input.cycleKey));
         await tx.delete(commissionLeaderboard).where(eq(commissionLeaderboard.cycleKey, input.cycleKey));
       });
-      await auditEntry(ctx.user, "clear_commission_cycle", "commission_cycle", input.cycleKey, JSON.stringify({ records: recs.length }));
+      await auditEntry(ctx.user, "clear_commission_cycle", "commission_cycle", input.cycleKey, JSON.stringify({ records: recs.length }), { before: recs.map(r => ({ crdts: r.crdts, commissionEgp: r.commissionEgp })) });
       return { ok: true, cleared: recs.length };
     }),
 });
