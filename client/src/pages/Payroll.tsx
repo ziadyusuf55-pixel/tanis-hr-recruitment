@@ -1,6 +1,7 @@
 import { useMemo, useState, useRef } from "react";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { ManualPayrollEntry } from "@/components/ManualPayrollEntry";
+import { ManagementPayrollEntry } from "@/components/ManagementPayrollEntry";
 import { useIdempotencyKeys } from "@/lib/idempotency";
 import { missingPayrollColumns, findDuplicatePayrollRows } from "@shared/payrollImport";
 import { shouldShowCommissionAlarm } from "@shared/commissionAlarm";
@@ -1575,6 +1576,8 @@ export default function PayrollPage() {
 
       {/* ── Manual Payroll Entry Tab ── */}
       {activeTab === "manual_entry" && canManageManualPayroll && <ManualPayrollEntry />}
+      {/* Batch 32: management payroll — HR and the owner only (the server enforces it too). */}
+      {activeTab === "manual_entry" && (user?.role === "hr" || user?.role === "owner") && <div className="mt-4"><ManagementPayrollEntry /></div>}
 
       {/* ── Edit Record Dialog ── */}
       <Dialog open={editingRow !== null} onOpenChange={(o) => { if (!o) { setEditingRow(null); setEditValues({}); } }}>

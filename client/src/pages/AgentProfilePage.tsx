@@ -78,6 +78,9 @@ export default function AgentProfilePage() {
 
   // ── Separation dialogs ────────────────────────────────────────────────────
   const [separationDialog, setSeparationDialog] = useState<"resign" | "terminate" | null>(null);
+  // Batch 32: withdraw a resignation that is scheduled but has not taken effect yet.
+  const [withdrawDialog, setWithdrawDialog] = useState(false);
+  const [withdrawReason, setWithdrawReason] = useState("");
   const [separationReason, setSeparationReason] = useState("");
   const [separationEffectiveDate, setSeparationEffectiveDate] = useState("");
   const [deleteDialog, setDeleteDialog] = useState(false);
@@ -177,6 +180,16 @@ export default function AgentProfilePage() {
   const cancelScheduledMut = trpc.separation.cancelScheduled.useMutation({
     onSuccess: () => {
       toast.success("Scheduled resignation cancelled");
+      utils.separation.getPendingForAgent.invalidate({ agentCode: traineeCode });
+      utils.workforce.list.invalidate();
+    },
+    onError: (e) => toast.error(e.message),
+  });
+
+  const withdrawResignationMut = trpc.separation.withdrawResignation.useMutation({
+    onSuccess: () => {
+      toast.success("Resignation withdrawn — the agent stays employed");
+      setWithdrawDialog(false); setWithdrawReason("");
       utils.separation.getPendingForAgent.invalidate({ agentCode: traineeCode });
       utils.workforce.list.invalidate();
     },
@@ -438,14 +451,21 @@ export default function AgentProfilePage() {
                       >
                         <XCircle className="h-4 w-4" /> Terminate Agent
                       </DropdownMenuItem>
-                      {pendingSep && (
+                      {pendingSep && (pendingSep.type === "resignation_request" ? (
+                        <DropdownMenuItem
+                          className="gap-2 text-emerald-700 focus:text-emerald-700 focus:bg-emerald-50"
+                          onClick={() => { setWithdrawReason(""); setWithdrawDialog(true); }}
+                        >
+                          <LogOut className="h-4 w-4" /> Withdraw resignation
+                        </DropdownMenuItem>
+                      ) : (
                         <DropdownMenuItem
                           className="gap-2 text-amber-700 focus:text-amber-700 focus:bg-amber-50"
                           onClick={() => cancelScheduledMut.mutate({ agentCode: traineeCode })}
                         >
-                          <LogOut className="h-4 w-4" /> Cancel scheduled resignation
+                          <LogOut className="h-4 w-4" /> Cancel scheduled separation
                         </DropdownMenuItem>
-                      )}
+                      ))}
                       <DropdownMenuSeparator />
                     </>
                   )}
@@ -1116,6 +1136,36 @@ export default function AgentProfilePage() {
       </Dialog>
 
       {/* ── Force Delete Confirmation Dialog ──────────────────────────────── */}
+      {/* Batch 32: withdraw a scheduled resignation */}
+      <Dialog open={withdrawDialog} onOpenChange={(open) => { if (!open) setWithdrawDialog(false); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2 text-emerald-700">
+              <LogOut className="h-5 w-5" /> Withdraw resignation
+            </DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3">
+            <div className="p-3 rounded-lg border text-sm bg-emerald-50 border-emerald-200 text-emerald-800">
+              {profile?.agent?.fullName ?? "This agent"} is scheduled to leave{pendingSep?.lastWorkingDay ? ` on ${pendingSep.lastWorkingDay}` : ""}. Withdrawing cancels that date and the agent stays employed. This is recorded in the audit log.
+            </div>
+            <div>
+              <Label className="text-xs">Reason (optional)</Label>
+              <Textarea value={withdrawReason} onChange={(e) => setWithdrawReason(e.target.value)} placeholder="e.g. Agent asked to stay" rows={3} maxLength={1000} />
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="outline" onClick={() => setWithdrawDialog(false)}>Keep resignation</Button>
+              <Button
+                className="bg-emerald-600 hover:bg-emerald-700 text-white"
+                disabled={!pendingSep || withdrawResignationMut.isPending}
+                onClick={() => { if (pendingSep) withdrawResignationMut.mutate({ traineeCode, separationId: pendingSep.id, reason: withdrawReason.trim() || undefined }); }}
+              >
+                {withdrawResignationMut.isPending ? "Withdrawing…" : "Withdraw resignation"}
+              </Button>
+            </div>
+          </div>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={deleteDialog} onOpenChange={setDeleteDialog}>
         <DialogContent className="max-w-md">
           <DialogHeader>

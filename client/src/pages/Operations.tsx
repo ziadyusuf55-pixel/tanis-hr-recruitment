@@ -817,10 +817,6 @@ export default function Operations() {
   const [, navigate] = useLocation();
   const [planCampaignId, setPlanCampaignId] = useState<number | null>(null);
   const [planWeekOffset, setPlanWeekOffset] = useState(0);
-  const { data: operationPlan, isLoading: loadingPlan } = trpc.campaigns.getOperationPlan.useQuery(
-    { campaignId: planCampaignId!, weekOffset: planWeekOffset },
-    { enabled: planCampaignId !== null }
-  );
   const [selectedCampaignId, setSelectedCampaignId] = useState<number | "all">("all");
   const [clientFilter, setClientFilter] = useState<number | "all">("all");
 
@@ -831,6 +827,8 @@ export default function Operations() {
   const [selectedPosition, setSelectedPosition] = useState<string | "all">("all");
   const [search, setSearch] = useState("");
   const [tlFilter, setTlFilter] = useState<string>("all");
+  // Batch 32: the selected team scopes EVERY tab (agents, forecast, operation plan, break schedule).
+  // "all" = no team selected, "none" = agents with no team, otherwise a team id.
   const [teamFilter, setTeamFilter] = useState<string>("all");
   const [agentStatusFilter, setAgentStatusFilter] = useState<"active" | "all">("active");
   const searchStr = useSearch();
@@ -852,9 +850,16 @@ export default function Operations() {
   useEffect(() => { setTeamFilter("all"); }, [clientFilter, selectedCampaignId]);
   useEffect(() => {
     // The query's default empty array is not evidence that a selected team vanished.
-    if (!teamsLoaded || teamsFetching || teamsError || teamFilter === "all") return;
+    if (!teamsLoaded || teamsFetching || teamsError || teamFilter === "all" || teamFilter === "none") return;
     if (!teamsList.some(team => String(team.id) === teamFilter)) setTeamFilter("all");
   }, [teamsList, teamsLoaded, teamsFetching, teamsError, teamFilter]);
+  const selectedTeam = teamFilter !== "all" && teamFilter !== "none" ? (teamsList.find(team => String(team.id) === teamFilter) ?? null) : null;
+  // A selected team fixes the campaign for the plan and the forecast; otherwise the tab's own picker decides.
+  const effPlanCampaignId = selectedTeam?.campaignId ?? planCampaignId;
+  const { data: operationPlan, isLoading: loadingPlan } = trpc.campaigns.getOperationPlan.useQuery(
+    { campaignId: effPlanCampaignId!, weekOffset: planWeekOffset, ...(selectedTeam ? { teamId: selectedTeam.id } : {}) },
+    { enabled: effPlanCampaignId != null }
+  );
   const { data: teamRoster = [], error: teamRosterError, isLoading: teamRosterLoading } = trpc.workforce.list.useQuery({ includeFormer: true }, { enabled: activeTab === "campaigns" });
   const createTeamMut = trpc.teams.create.useMutation({ onSuccess: () => { refetchTeams(); setTeamDialog(false); toast.success("Team created"); }, onError: (e) => toast.error(getErrorMessage(e)) });
   const updateTeamMut = trpc.teams.update.useMutation({ onSuccess: () => { refetchTeams(); setTeamDialog(false); toast.success("Team updated"); }, onError: (e) => toast.error(getErrorMessage(e)) });
@@ -881,9 +886,10 @@ export default function Operations() {
   // positions table (isActive && agentStatus === "active") on the same page.
   const headcountAgents = useMemo(() => (agents as WorkforceAgent[]).filter(a => !a.isDemo && a.agentStatus === "active"), [agents]);
   const [forecastCampaignId, setForecastCampaignId] = useState<number | null>(null);
+  const effForecastCampaignId = selectedTeam?.campaignId ?? forecastCampaignId;
   const { data: forecast = [], isLoading: loadingForecast } = trpc.campaigns.headcountForecast.useQuery(
-    { campaignId: forecastCampaignId! },
-    { enabled: forecastCampaignId !== null }
+    { campaignId: effForecastCampaignId!, ...(selectedTeam ? { teamId: selectedTeam.id } : {}) },
+    { enabled: effForecastCampaignId != null }
   );
 
   // Campaign CRUD
@@ -1107,6 +1113,13 @@ export default function Operations() {
   }, [positionMode, activeTab]);
   // Switching client: drop any plan / break selection that belonged to the other client's campaigns.
   useEffect(() => { setPlanCampaignId(null); setBreakCampaignId(null); setBreakAgentCode(null); }, [clientFilter]);
+  // Batch 32: picking a team points the break schedule at that team's campaign and clears the agent picked before.
+  const selectedTeamId = selectedTeam?.id ?? null;
+  const selectedTeamCampaignId = selectedTeam?.campaignId ?? null;
+  useEffect(() => {
+    if (selectedTeamId == null) return;
+    setBreakCampaignId(selectedTeamCampaignId); setBreakAgentCode(null); setBreakEntries({});
+  }, [selectedTeamId, selectedTeamCampaignId]);
   // Managed position list for the selected (position-based) client
   const { data: clientPositions = [], refetch: refetchPositions } = trpc.clients.positions.useQuery(
     { clientId: typeof clientFilter === "number" ? clientFilter : 0, includeInactive: true },
@@ -1143,7 +1156,7 @@ export default function Operations() {
       (a.alias ?? "").toLowerCase().includes(q) ||
       (a.crdts ?? "").toLowerCase().includes(q);
     const matchesTL = tlFilter === "all" || a.teamLeader === tlFilter;
-    const matchesTeam = teamFilter === "all" || String(a.teamId ?? "") === teamFilter;
+    const matchesTeam = teamFilter === "all" || (teamFilter === "none" ? a.teamId == null : String(a.teamId ?? "") === teamFilter);
     const status = a.agentStatus ?? "active";
     // Operations only shows active, frozen, or inactive agents — resigned/terminated go to Former Agents
     if (status === "resigned" || status === "terminated" || status === "blacklisted") return false;
@@ -1439,6 +1452,65 @@ export default function Operations() {
         })}
       </div>
 
+      {/* Batch 32: teams under the selected client — tap a team to see its agents, forecast, plan and breaks */}
+      {!positionMode && typeof clientFilter === "number" && (
+        <div className="mb-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-muted-foreground mr-1">Teams</span>
+            {(() => {
+              const inScope = headcountAgents.filter(a => a.isActive && a.campaignId != null && visibleCampaignIds.has(a.campaignId));
+              const chips = teamsList.filter(team => team.isActive && (selectedCampaignId === "all" || team.campaignId === selectedCampaignId));
+              const chipClass = (on: boolean) => `px-3 py-1.5 rounded-full text-xs font-medium border transition-all ${on ? "border-primary bg-primary/10 text-primary ring-1 ring-primary/30" : "border-border text-muted-foreground hover:text-foreground hover:border-primary/40"}`;
+              const unassigned = inScope.filter(a => a.teamId == null).length;
+              return (
+                <>
+                  <button type="button" className={chipClass(teamFilter === "all")} onClick={() => setTeamFilter("all")}>All <span className="opacity-70">· {inScope.length}</span></button>
+                  {chips.map(team => {
+                    const count = inScope.filter(a => a.teamId === team.id).length;
+                    return (
+                      <button type="button" key={team.id} className={chipClass(teamFilter === String(team.id))} onClick={() => setTeamFilter(String(team.id))} title={campaigns.find(c => c.id === team.campaignId)?.name ?? ""}>
+                        {team.name} <span className={count >= team.minHeadcount ? "opacity-70" : "text-amber-600"}>· {count}/{team.minHeadcount}</span>
+                      </button>
+                    );
+                  })}
+                  {(unassigned > 0 || teamFilter === "none") && chips.length > 0 && (
+                    <button type="button" className={chipClass(teamFilter === "none")} onClick={() => setTeamFilter("none")}>No team <span className="opacity-70">· {unassigned}</span></button>
+                  )}
+                  {teamsLoaded && chips.length === 0 && <span className="text-xs text-muted-foreground">No teams yet{selectedCampaignId === "all" ? "" : " in this campaign"}.</span>}
+                  {canWriteTeams && (
+                    <button type="button" className="px-3 py-1.5 rounded-full text-xs font-medium border border-dashed border-primary/50 text-primary hover:bg-primary/5 inline-flex items-center gap-1"
+                      onClick={() => {
+                        setEditingTeam(null);
+                        setTeamForm({ name: "", campaignId: selectedCampaignId === "all" ? "" : String(selectedCampaignId), minHeadcount: "1", notes: "" });
+                        setActiveTab("campaigns"); setTeamDialog(true);
+                      }}>
+                      <Plus className="h-3 w-3" /> Add team
+                    </button>
+                  )}
+                </>
+              );
+            })()}
+          </div>
+          {selectedTeam && (
+            <div className="mt-3 rounded-xl border border-primary/30 bg-primary/5 px-4 py-2.5 flex flex-wrap items-center gap-x-4 gap-y-1">
+              <div className="text-sm"><span className="font-semibold">{selectedTeam.name}</span> <span className="text-muted-foreground">· {campaigns.find(c => c.id === selectedTeam.campaignId)?.name ?? "No campaign"} · min {selectedTeam.minHeadcount}</span></div>
+              <span className="text-xs text-muted-foreground">Agents, Headcount Forecast, Operation Plan and Break Schedule below show this team only.</span>
+              <div className="ml-auto flex items-center gap-2">
+                {canWriteTeams && (
+                  <Button size="sm" variant="outline" className="h-7 text-xs gap-1" onClick={() => {
+                    setEditingTeam(selectedTeam);
+                    setTeamForm({ name: selectedTeam.name, campaignId: String(selectedTeam.campaignId ?? ""), minHeadcount: String(selectedTeam.minHeadcount), notes: selectedTeam.notes ?? "" });
+                    setActiveTab("campaigns"); setTeamDialog(true);
+                  }}><Pencil className="h-3 w-3" /> Edit team</Button>
+                )}
+                {canWriteTeams && <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setActiveTab("campaigns")}>Add / remove agents</Button>}
+                <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => setTeamFilter("all")}>Show all teams ✕</Button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
       {/* Tabs */}
       <div className="flex gap-1 mb-4 border-b">
         {[
@@ -1558,9 +1630,10 @@ export default function Operations() {
               disabled={!teamsLoaded || teamsFetching || !!teamsError}
             >
               <option value="all">All Teams</option>
-              {teamsList.filter(team => selectedCampaignId === "all" || team.campaignId === selectedCampaignId).map(team => (
+              {teamsList.filter(team => team.isActive && (selectedCampaignId === "all" || team.campaignId === selectedCampaignId)).map(team => (
                 <option key={team.id} value={String(team.id)}>{team.name}</option>
               ))}
+              <option value="none">No team</option>
             </select>
             <span className="text-sm text-muted-foreground">{filteredAgents.length} agent{filteredAgents.length !== 1 ? "s" : ""}</span>
             <div className="ml-auto flex items-center gap-2">
@@ -1731,7 +1804,7 @@ export default function Operations() {
             {(teamsError || teamRosterError) && <p className="text-sm text-destructive">{getErrorMessage(teamsError || teamRosterError)}</p>}
             {teamsList.length === 0 ? <p className="text-xs text-muted-foreground py-2">No teams yet. Create one under a campaign.</p> : (
               <div className="space-y-2">
-                {teamsList.filter(team => team.isActive).map(team => {
+                {teamsList.filter(team => team.isActive && (!selectedTeam || team.id === selectedTeam.id)).map(team => {
                   const teamAgents = teamRoster.filter(agent => agent.teamId === team.id);
                   const counted = teamAgents.filter(agent => agent.isActive && !agent.isDemo && agent.agentStatus === "active");
                   const eligible = teamRoster.filter(agent => agent.isActive && agent.campaignId === team.campaignId && agent.teamId !== team.id && agent.agentStatus === "active" && !agent.isDemo);
@@ -1860,22 +1933,26 @@ export default function Operations() {
       {activeTab === "forecast" && (
         <div>
           <div className="flex items-center gap-3 mb-4">
-            <select
-              className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
-              value={forecastCampaignId ?? ""}
-              onChange={e => setForecastCampaignId(e.target.value ? Number(e.target.value) : null)}
-            >
-              <option value="">Select a campaign...</option>
-              {(campaigns as Campaign[]).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-            </select>
-            {forecastCampaignId && (
-              <Button variant="outline" size="sm" className="gap-1.5" onClick={() => utils.campaigns.headcountForecast.invalidate({ campaignId: forecastCampaignId })}>
+            {selectedTeam ? (
+              <span className="text-sm font-medium">Team {selectedTeam.name} <span className="text-muted-foreground font-normal">· minimum {selectedTeam.minHeadcount} per day</span></span>
+            ) : (
+              <select
+                className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
+                value={forecastCampaignId ?? ""}
+                onChange={e => setForecastCampaignId(e.target.value ? Number(e.target.value) : null)}
+              >
+                <option value="">Select a campaign...</option>
+                {(campaigns as Campaign[]).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+              </select>
+            )}
+            {effForecastCampaignId != null && (
+              <Button variant="outline" size="sm" className="gap-1.5" onClick={() => utils.campaigns.headcountForecast.invalidate()}>
                 <RefreshCw className="h-3.5 w-3.5" /> Refresh
               </Button>
             )}
           </div>
 
-          {!forecastCampaignId ? (
+          {effForecastCampaignId == null ? (
             <div className="text-center py-16 text-muted-foreground">
               <BarChart3 className="h-10 w-10 mx-auto mb-3 opacity-25" />
               <p>Select a campaign to see the 30-day headcount forecast</p>
@@ -1897,8 +1974,8 @@ export default function Operations() {
                 </thead>
                 <tbody className="divide-y">
                   {(forecast as ForecastDay[]).map(day => {
-                    const campaign = (campaigns as Campaign[]).find(c => c.id === forecastCampaignId);
-                    const min = campaign?.minHeadcount ?? 0;
+                    const campaign = (campaigns as Campaign[]).find(c => c.id === effForecastCampaignId);
+                    const min = selectedTeam ? selectedTeam.minHeadcount : (campaign?.minHeadcount ?? 0);
                     const isUnder = day.projected < min;
                     return (
                       <tr key={day.date} className={`hover:bg-muted/20 transition-colors ${isUnder ? "bg-red-50/50" : ""}`}>
@@ -1934,15 +2011,19 @@ export default function Operations() {
       {activeTab === "plan" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
-            <select
-              className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm min-w-[180px]"
-              value={planCampaignId ?? ""}
-              onChange={e => { setPlanCampaignId(e.target.value ? Number(e.target.value) : null); setPlanWeekOffset(0); }}
-            >
-              <option value="">{positionMode ? `Select ${selectedClient?.name ?? "client"} group...` : "Select campaign..."}</option>
-              {visibleCampaigns.map(c => <option key={c.id} value={c.id}>{positionMode ? (selectedClient?.name ?? c.name) : c.name}</option>)}
-            </select>
-            {planCampaignId !== null && (
+            {selectedTeam ? (
+              <span className="text-sm font-medium">Team {selectedTeam.name} <span className="text-muted-foreground font-normal">· minimum {selectedTeam.minHeadcount} per day</span></span>
+            ) : (
+              <select
+                className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm min-w-[180px]"
+                value={planCampaignId ?? ""}
+                onChange={e => { setPlanCampaignId(e.target.value ? Number(e.target.value) : null); setPlanWeekOffset(0); }}
+              >
+                <option value="">{positionMode ? `Select ${selectedClient?.name ?? "client"} group...` : "Select campaign..."}</option>
+                {visibleCampaigns.map(c => <option key={c.id} value={c.id}>{positionMode ? (selectedClient?.name ?? c.name) : c.name}</option>)}
+              </select>
+            )}
+            {effPlanCampaignId != null && (
               <div className="flex items-center gap-1">
                 <Button variant="outline" size="sm" className="h-8 w-8 p-0" onClick={() => setPlanWeekOffset(o => o - 1)}>
                   <ChevronLeft className="h-4 w-4" />
@@ -1958,17 +2039,17 @@ export default function Operations() {
             )}
           </div>
 
-          {planCampaignId === null ? (
+          {effPlanCampaignId == null ? (
             <div className="text-center py-16 text-muted-foreground">
               <Grid3X3 className="h-10 w-10 mx-auto mb-3 opacity-25" />
-              <p className="font-medium">Select a campaign to view the operation plan</p>
+              <p className="font-medium">{selectedTeam ? "This team has no campaign yet — edit the team to set one" : "Select a campaign to view the operation plan"}</p>
             </div>
           ) : loadingPlan ? (
             <div className="space-y-2">{[1,2,3,4,5].map(i => <div key={i} className="h-10 rounded-lg bg-muted/40 animate-pulse" />)}</div>
           ) : !operationPlan || operationPlan.grid.length === 0 ? (
             <div className="text-center py-16 text-muted-foreground">
               <Users className="h-10 w-10 mx-auto mb-3 opacity-25" />
-              <p className="font-medium">No agents in this campaign</p>
+              <p className="font-medium">{selectedTeam ? "No agents in this team yet" : "No agents in this campaign"}</p>
             </div>
           ) : (
             <div className="rounded-xl border overflow-hidden">
@@ -2013,7 +2094,7 @@ export default function Operations() {
                       <td className="px-4 py-2.5 font-semibold text-sm sticky left-0 bg-muted/40">Daily Count</td>
                       {operationPlan.weekDays.map(day => {
                         const working = operationPlan.grid.filter(a => a.days.find(d => d.date === day.date)?.status === "work").length;
-                        const min = (operationPlan.campaign as Campaign | null)?.minHeadcount ?? 0;
+                        const min = selectedTeam ? selectedTeam.minHeadcount : ((operationPlan.campaign as Campaign | null)?.minHeadcount ?? 0);
                         return (
                           <td key={day.date} className="px-3 py-2.5 text-center">
                             <span className={`font-bold text-sm ${working < min ? "text-red-600" : "text-emerald-600"}`}>{working}</span>
@@ -2031,10 +2112,10 @@ export default function Operations() {
       {/* Break Schedule Tab */}
       {activeTab === "breaks" && (
         <BreakScheduleTab
-          campaigns={visibleCampaigns}
+          campaigns={selectedTeam ? visibleCampaigns.filter(c => c.id === selectedTeam.campaignId) : visibleCampaigns}
           positionMode={positionMode}
           clientName={selectedClient?.name ?? null}
-          agents={agents as WorkforceAgent[]}
+          agents={selectedTeam ? (agents as WorkforceAgent[]).filter(a => a.teamId === selectedTeam.id) : (agents as WorkforceAgent[])}
           breakCampaignId={breakCampaignId}
           setBreakCampaignId={setBreakCampaignId}
           breakAgentCode={breakAgentCode}

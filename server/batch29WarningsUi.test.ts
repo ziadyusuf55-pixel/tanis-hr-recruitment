@@ -210,7 +210,8 @@ describe("Batch 29 Operations team filtering", () => {
   it("uses a typed nullable team ID instead of a Record cast", () => {
     const agentType = between(operations, "type WorkforceAgent =", "type ForecastDay =");
     expect(agentType).toContain("teamId?: number | null;");
-    expect(operations).toContain('const matchesTeam = teamFilter === "all" || String(a.teamId ?? "") === teamFilter;');
+    // Batch 32: "none" selects agents with no team.
+    expect(operations).toContain('const matchesTeam = teamFilter === "all" || (teamFilter === "none" ? a.teamId == null : String(a.teamId ?? "") === teamFilter);');
     expect(operations).not.toContain('String((a as Record<string, unknown>).teamId');
   });
 
@@ -228,7 +229,8 @@ describe("Batch 29 Operations team filtering", () => {
   it("reuses the client-scoped teams query and restricts team choices to the selected campaign", () => {
     expect(operations).toContain('typeof clientFilter === "number" ? { clientId: clientFilter } : undefined');
     expect(operations.match(/trpc\.teams\.list\.useQuery/g)).toHaveLength(1);
-    expect(operations).toContain('teamsList.filter(team => selectedCampaignId === "all" || team.campaignId === selectedCampaignId).map(team => (');
+    // Batch 32: inactive teams are no longer offered.
+    expect(operations).toContain('teamsList.filter(team => team.isActive && (selectedCampaignId === "all" || team.campaignId === selectedCampaignId)).map(team => (');
   });
 
   it("resets team selection when the client or campaign context changes", () => {
@@ -238,7 +240,7 @@ describe("Batch 29 Operations team filtering", () => {
 
   it("only clears a vanished team after a successful non-fetching teams query", () => {
     const reset = between(operations, "// The query's default empty array", "const { data: teamRoster");
-    expect(reset).toContain('if (!teamsLoaded || teamsFetching || teamsError || teamFilter === "all") return;');
+    expect(reset).toContain('if (!teamsLoaded || teamsFetching || teamsError || teamFilter === "all" || teamFilter === "none") return;'); // Batch 32: "none" is not a team id
     expect(reset).toContain('if (!teamsList.some(team => String(team.id) === teamFilter)) setTeamFilter("all");');
     expect(reset).toContain("[teamsList, teamsLoaded, teamsFetching, teamsError, teamFilter]");
     expect(operations).toContain("isSuccess: teamsLoaded, isFetching: teamsFetching");

@@ -525,6 +525,20 @@ const authRouter = router({
       return { ok: true } as const;
     }),
 
+  /** Batch 32: the people the management payroll form may be filled in for — HR and the owner only. */
+  listManagementPayrollStaff: roleProcedure("hr").query(async ({ ctx }) => {
+    if (ctx.user.role !== "hr" && ctx.user.role !== "owner") {
+      throw new TRPCError({ code: "FORBIDDEN", message: "Only HR and Owner can add management payroll" });
+    }
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    const { workforceAgents } = await import("../drizzle/schema");
+    const { sql: sqlOp } = await import("drizzle-orm");
+    const rows = await db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, employeeType: workforceAgents.employeeType, jobTitle: workforceAgents.jobTitle, agentStatus: workforceAgents.agentStatus, isDemo: workforceAgents.isDemo })
+      .from(workforceAgents).where(sqlOp`${workforceAgents.employeeType} <> 'agent'`).orderBy(workforceAgents.fullName);
+    return rows.filter(r => !r.isDemo && !["resigned", "terminated", "blacklisted"].includes(String(r.agentStatus ?? "")))
+      .map(r => ({ traineeCode: r.traineeCode, fullName: r.fullName, employeeType: r.employeeType, jobTitle: r.jobTitle ?? null }));
+  }),
   /** Management payroll uses an existing stable staff code; HR/owner only. */
   createManagementPayroll: roleProcedure("hr")
     .input(z.object({
@@ -1729,6 +1743,10 @@ export async function applyAgentRequestDecision(opts: {
 }) {
   const req = await getAgentRequestById(opts.id);
   if (!req) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+  if (req.type === "resignation") {
+    const { applyResignationRequestDecision } = await import("./resignationDecision");
+    return applyResignationRequestDecision(opts);
+  }
   const final = opts.status === "resolved" || opts.status === "rejected";
   const alreadyFinal = req.status === "resolved" || req.status === "rejected";
   // A decided request with SIDE EFFECTS (leave balance burned, separation
@@ -1787,22 +1805,6 @@ export async function applyAgentRequestDecision(opts: {
         status: "reviewed", reviewedBy: opts.decidedBy, createdAt: Date.now(),
       });
     }
-  }
-
-  // Resignation approved via the Request Center → actually schedule the separation.
-  // (The Approve button used to hide after resolve with nothing ever happening.)
-  if (db && opts.status === "resolved" && !alreadyFinal && req.type === "resignation") {
-    const { scheduleResignation } = await import("./db");
-    const effDate = (() => {
-      try {
-        const dates: string[] = req.requestedDates ? JSON.parse(req.requestedDates) : [];
-        if (dates.length) return String(dates[dates.length - 1]).slice(0, 10);
-      } catch { /* fall through */ }
-      if (req.requestedDate) return new Date(req.requestedDate).toISOString().slice(0, 10);
-      return new Date().toISOString().slice(0, 10);
-    })();
-    await scheduleResignation(req.traineeCode, effDate, `Request Center #${req.id}: ${req.subject}`.slice(0, 500), opts.decidedBy);
-    await auditEntry(opts.actor, "resignation_scheduled", "agent", req.traineeCode, JSON.stringify({ via: "request_center", agentRequestId: req.id, effectiveDate: effDate }));
   }
 
   // Always stamp status / reply / resolvedBy / resolvedAt on the request itself.
@@ -1913,6 +1915,17 @@ const requestsRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: e instanceof Error ? e.message : "Could not submit request" });
       }
       return { success: true };
+    }),
+
+  /** Batch 32 — agent: withdraw my resignation. An undecided request is withdrawn on the spot; an approved one
+   *  becomes a request to HR (only staff can undo a scheduled resignation). */
+  withdrawResignation: agentProcedure
+    .input(z.object({ requestId: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const { agentWithdrawResignation } = await import("./resignationWithdrawal");
+      const out = await agentWithdrawResignation({ traineeCode: ctx.agent.traineeCode, candidateId: ctx.agent.candidateId }, input.requestId);
+      await auditEntry({ name: ctx.agent.traineeCode, openId: null, role: "agent" }, out.outcome === "withdrawn" ? "agent_withdraw_resignation_request" : "agent_ask_withdraw_resignation", "agent", ctx.agent.traineeCode, JSON.stringify({ requestId: input.requestId, outcome: out.outcome }));
+      return out;
     }),
 
   // Agent: list own requests
@@ -2251,23 +2264,25 @@ const campaignsRouter = router({
     }),
 
   headcountForecast: staffProcedure
-    .input(z.object({ campaignId: z.number(), days: z.number().int().min(1).max(90).optional() }))
+    .input(z.object({ campaignId: z.number(), days: z.number().int().min(1).max(90).optional(), teamId: z.number().int().positive().optional() }))
     .query(async ({ input }) => {
       // Batch 10 (OPS-08): honour one-week swaps exactly like the Operation Plan.
       const __ovF = await loadScheduleOverrideMap();
+      // Batch 32: a team id narrows the forecast to that team's agents (the team must be in this campaign).
       return getHeadcountForecast(input.campaignId, input.days ?? 30,
-        (a, date, dow) => isOffWithOverride(a, { date, dayOfWeek: dow }, __ovF));
+        (a, date, dow) => isOffWithOverride(a, { date, dayOfWeek: dow }, __ovF), input.teamId ?? null);
     }),
 
 
   // Dynamic operation plan: 7-day grid (Mon-Sun) showing each agent's work/off status
   getOperationPlanMonth: agentOrStaffProcedure
-    .input(z.object({ campaignId: z.number(), year: z.number().int(), month: z.number().int().min(1).max(12) }))
+    .input(z.object({ campaignId: z.number(), year: z.number().int(), month: z.number().int().min(1).max(12), teamId: z.number().int().positive().optional() }))
     .query(async ({ input }) => {
       const __ov = await loadScheduleOverrideMap(); // Batch 6 item 12: dated swap overrides
       const allAgentsMonth = await listWorkforceAgents(input.campaignId);
-      const agents = allAgentsMonth.filter((a: { agentStatus?: string | null; isActive?: boolean | null; isDemo?: boolean | null }) => {
+      const agents = allAgentsMonth.filter((a: { agentStatus?: string | null; isActive?: boolean | null; isDemo?: boolean | null; teamId?: number | null }) => {
         const st = a.agentStatus;
+        if (input.teamId != null && a.teamId !== input.teamId) return false; // Batch 32: one team only
         return !a.isDemo && st !== "resigned" && st !== "terminated" && st !== "blacklisted" && st !== "frozen" && st !== "inactive" && a.isActive !== false;
       });
       const campaign = await getCampaignById(input.campaignId);
@@ -2293,10 +2308,11 @@ const campaignsRouter = router({
       return { campaign, year: input.year, month: input.month, days, grid };
     }),
   getOperationPlan: agentOrStaffProcedure
-    .input(z.object({ campaignId: z.number(), weekOffset: z.number().int().optional() }))
+    .input(z.object({ campaignId: z.number(), weekOffset: z.number().int().optional(), teamId: z.number().int().positive().optional() }))
     .query(async ({ input }) => {
       const __ov = await loadScheduleOverrideMap(); // Batch 6 item 12: dated swap overrides
-      const allAgents = await listWorkforceAgents(input.campaignId);
+      const allAgents = (await listWorkforceAgents(input.campaignId))
+        .filter((a: { teamId?: number | null }) => input.teamId == null || a.teamId === input.teamId); // Batch 32: one team only
       // The Operation Plan is a live shift schedule — anyone who has LEFT the floor
       // (resigned / terminated / blacklisted / frozen) does not belong here, even if
       // their final pay is still being settled. Settlement is tracked in the exit flow.
@@ -3810,29 +3826,8 @@ const separationRouter = router({
       // Batch 10 (HR-17): no immediate logout. An agent working their notice keeps the portal (schedule, payslip,
       // requests) until the last working day; the separation cascade removes access on that day — or right now
       // when the last day has already passed (approveResignationRequest → alreadyDue).
-      // Look up the request to get the reason
-      const req = await getAgentRequestById(input.requestId);
-      if (!req) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
-      // Audit 18 Nov 2026 (A06): the request must be THIS agent's, a resignation, and still open.
-      if (req.traineeCode !== input.agentCode) throw new TRPCError({ code: "BAD_REQUEST", message: "This request belongs to a different agent." });
-      if (req.type !== "resignation") throw new TRPCError({ code: "BAD_REQUEST", message: "This is not a resignation request." });
-      if (req.status === "resolved" || req.status === "rejected") throw new TRPCError({ code: "CONFLICT", message: `This request was already ${req.status}.` });
-      // Admin-set last working day takes priority; fallback to agent's requested date
-      const lastWorkingDay = input.adminLastWorkingDay
-        ?? (req.requestedDate ? new Date(req.requestedDate).toISOString().slice(0, 10) : new Date().toISOString().slice(0, 10));
-      const reason = req.message ?? "Resignation request approved";
-      // Save admin's chosen last working day on the request record
-      const { getDb } = await import("./db");
-      const { agentRequests: arTable } = await import("../drizzle/schema");
-      const { eq: eqOp } = await import("drizzle-orm");
-      const dbConn = await getDb();
-      if (dbConn && input.adminLastWorkingDay) {
-        await dbConn.update(arTable).set({ adminLastWorkingDay: input.adminLastWorkingDay }).where(eqOp(arTable.id, input.requestId));
-      }
-      await approveResignationRequest(input.agentCode, lastWorkingDay, reason, adminName, req.requestedDate ?? Date.now());
-      // Also update the request status to resolved
-      await updateAgentRequestStatus(input.requestId, "resolved", input.adminReply ?? "Your resignation has been approved.");
-      await auditEntry(ctx.user, "approve_resignation", "agent", input.agentCode, JSON.stringify({ requestId: input.requestId, lastWorkingDay }));
+      const { approveResignationRequestSerialized } = await import("./resignationDecision");
+      await approveResignationRequestSerialized({ ...input, decidedBy: adminName, actor: ctx.user });
       return { success: true };
     }),
 
@@ -3931,7 +3926,19 @@ const separationRouter = router({
       separationId: z.number().int().positive(),
       reason: z.string().trim().max(1000).optional(),
     }))
-    .mutation(({ ctx, input }) => withdrawPendingResignation(input, ctx.user)),
+    .mutation(async ({ ctx, input }) => {
+      const out = await withdrawPendingResignation(input, ctx.user);
+      // Batch 32 (audit B13): the agent's own request must stop saying "approved", and they are told.
+      try {
+        const { reflectResignationWithdrawn } = await import("./resignationWithdrawal");
+        const { businessDateKey } = await import("./_core/time");
+        const seen = await reflectResignationWithdrawn(input.traineeCode, ctx.user.name ?? ctx.user.email ?? "HR", businessDateKey());
+        if (seen.candidateId && seen.candidateId > 0) {
+          await createAgentNotification({ candidateId: seen.candidateId, message: "Your resignation was withdrawn. You remain employed.", type: "request_reply", relatedId: seen.updatedRequestIds[0] ?? null });
+        }
+      } catch (e) { console.warn("[withdrawResignation] request centre not updated", e); }
+      return out;
+    }),
 
   // Cancel a pending scheduled separation
   cancelScheduled: roleProcedure("hr", "manager", "ops_manager")

@@ -85,8 +85,10 @@ export async function upsertUser(user: InsertUser): Promise<void> {
     values.role = user.role;
     updateSet.role = user.role;
   } else if (user.openId === ENV.ownerOpenId) {
+    // First-ever sign-in of the project owner's account: start as admin. This runs on EVERY authenticated request
+    // (authenticateRequest refreshes lastSignedIn), so it must never write the role of an account that already
+    // exists — doing so silently turned an "owner" back into "admin" (22 Nov 2026).
     values.role = "admin";
-    updateSet.role = "admin";
   }
 
   if (!values.lastSignedIn) values.lastSignedIn = new Date();
@@ -2331,8 +2333,8 @@ export async function terminateAgent(agentCode: string, reason: string, adminNam
  * 1. Sets agentStatus = 'resigned', isActive = false
  * 2. Stores separation record with lastWorkingDay
  */
-export async function approveResignationRequest(agentCode: string, lastWorkingDay: string, reason: string, adminName: string, requestedAt: number) {
-  const db = await getDb();
+export async function approveResignationRequest(agentCode: string, lastWorkingDay: string, reason: string, adminName: string, requestedAt: number, exec?: DbExec) {
+  const db = exec ?? await getDb();
   if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database not available" });
   const { workforceAgents, agentSeparations, agentCredentials, exitProcess } = await import("../drizzle/schema");
   const now = Date.now();
@@ -2354,9 +2356,9 @@ export async function approveResignationRequest(agentCode: string, lastWorkingDa
   await db.insert(agentSeparations).values({
     agentCode, type: "resignation_request", reason, lastWorkingDay,
     requestedAt, effectiveAt: lwdMs, approvedBy: adminName, approvedAt: now,
-    appliedAt: alreadyDue ? now : null, // only mark as applied if date already passed
+    appliedAt: alreadyDue && !exec ? now : null, // transaction caller runs the due cascade after commit
   });
-  if (alreadyDue) {
+  if (alreadyDue && !exec) {
     // LWD passed → full cascade now (mirror of processDueSeparations).
     await db.update(workforceAgents).set({ agentStatus: "resigned", salarySettled: false, isActive: false, updatedAt: new Date() })
       .where(eq(workforceAgents.traineeCode, agentCode));
@@ -2386,6 +2388,7 @@ export async function approveResignationRequest(agentCode: string, lastWorkingDa
     // Update lastWorkingDay if admin set one
     await db.update(exitProcess).set({ lastWorkingDay, updatedAt: now }).where(eq(exitProcess.traineeCode, agentCode));
   }
+  if (exec) return { alreadyDue };
 }
 
 // ─── Agent Payment Methods ────────────────────────────────────────────────────
@@ -2574,7 +2577,9 @@ export async function updateScheduleChangeRequest(id: number, data: Partial<{
  *  - dates are Cairo calendar days.
  */
 export async function getHeadcountForecast(campaignId: number, days = 30,
-  isOff?: (agent: { traineeCode: string; offDay1: number | null; offDay2: number | null }, date: string, dow: number) => boolean) {
+  isOff?: (agent: { traineeCode: string; offDay1: number | null; offDay2: number | null }, date: string, dow: number) => boolean,
+  /** Batch 32: narrow the forecast to one team of this campaign. */
+  teamId?: number | null) {
   const db = await getDb();
   if (!db) return [];
   const { workforceAgents, leaveRequests, campaigns } = await import("../drizzle/schema");
@@ -2585,7 +2590,8 @@ export async function getHeadcountForecast(campaignId: number, days = 30,
   }).from(workforceAgents)
     .where(and(eq(workforceAgents.campaignId, campaignId), eq(workforceAgents.isActive, true),
       eq(workforceAgents.agentStatus, "active"), // frozen/on-notice-inactive agents are not available capacity
-      or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false))));
+      or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false)),
+      ...(teamId != null ? [eq(workforceAgents.teamId, teamId)] : [])));
   const [camp] = await db.select({ workDays: campaigns.workDays }).from(campaigns).where(eq(campaigns.id, campaignId)).limit(1);
   const weekdaysOnly = camp?.workDays === "weekdays";
   const { businessDateKey } = await import("./_core/time");
@@ -4483,8 +4489,8 @@ export async function resolveCrdtsForWrite(crdtsRaw: string, agentCode?: string 
 
 /** Schedule a resignation for a future effective date. The agent stays fully
  *  active (login + headcount) until that date; processDueSeparations applies it. */
-export async function scheduleResignation(agentCode: string, effectiveDate: string, reason: string, adminName: string) {
-  const db = await getDb();
+export async function scheduleResignation(agentCode: string, effectiveDate: string, reason: string, adminName: string, exec?: DbExec) {
+  const db = exec ?? await getDb();
   if (!db) throw new Error("Database not available");
   const { agentSeparations, workforceAgents } = await import("../drizzle/schema");
   const ag = await db.select({ id: workforceAgents.id })
@@ -4502,7 +4508,7 @@ export async function scheduleResignation(agentCode: string, effectiveDate: stri
     agentCode, type: "resignation_request", reason, lastWorkingDay: effectiveDate,
     requestedAt: now, effectiveAt, approvedBy: adminName, approvedAt: now, appliedAt: null,
   });
-  if (effectiveAt <= now) await processDueSeparations(); // date already passed → apply now
+  if (effectiveAt <= now && !exec) await processDueSeparations(); // transaction caller applies due dates after commit
   return { effectiveAt };
 }
 

@@ -1588,6 +1588,12 @@ function RequestCenterTab({ candidateId: _candidateId, theme }: { candidateId: n
     onError: (e) => toast.error(getErrorMessage(e)),
   });
   const uploadMutation = trpc.requests.uploadAttachment.useMutation();
+  // Batch 32: withdraw my resignation (undecided → withdrawn now; approved → sent to HR).
+  const [withdrawAskId, setWithdrawAskId] = useState<number | null>(null);
+  const withdrawResignation = trpc.requests.withdrawResignation.useMutation({
+    onSuccess: (out) => { utils.requests.listMine.invalidate(); setWithdrawAskId(null); toast.success(out.message); },
+    onError: (e) => { setWithdrawAskId(null); toast.error(getErrorMessage(e)); },
+  });
 
   const [showForm, setShowForm] = useState(false);
    const [form, setForm] = useState({
@@ -1901,6 +1907,33 @@ function RequestCenterTab({ candidateId: _candidateId, theme }: { candidateId: n
                     <p className="text-sm whitespace-pre-wrap rounded-lg px-3 py-2" style={{ color: theme.textMuted, background: theme.surface }}>
                       {req.adminReply}
                     </p>
+                  </div>
+                )}
+                {req.type === "resignation" && req.status !== "rejected" && !String(req.adminReply ?? "").includes("Resignation withdrawn on") && (
+                  <div className="mt-3 pt-3 flex flex-wrap items-center gap-2" style={{ borderTop: `1px solid ${theme.surfaceBorder}` }}>
+                    {withdrawAskId === req.id ? (
+                      <>
+                        <span className="text-xs" style={{ color: theme.textMuted }}>
+                          {req.status === "resolved" ? "Ask HR to withdraw your resignation?" : "Withdraw this resignation request?"}
+                        </span>
+                        <button
+                          type="button"
+                          disabled={withdrawResignation.isPending}
+                          onClick={() => withdrawResignation.mutate({ requestId: req.id })}
+                          className="text-xs font-semibold px-3 py-1.5 rounded-lg text-white disabled:opacity-60"
+                          style={{ background: "#047857" }}
+                        >
+                          {withdrawResignation.isPending ? "Sending…" : "Yes, withdraw"}
+                        </button>
+                        <button type="button" onClick={() => setWithdrawAskId(null)} className="text-xs px-3 py-1.5 rounded-lg" style={{ color: theme.textMuted, border: `1px solid ${theme.surfaceBorder}` }}>
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button type="button" onClick={() => setWithdrawAskId(req.id)} className="text-xs font-semibold px-3 py-1.5 rounded-lg" style={{ color: theme.text, border: `1px solid ${theme.surfaceBorder}` }}>
+                        Withdraw resignation
+                      </button>
+                    )}
                   </div>
                 )}
               </div>
