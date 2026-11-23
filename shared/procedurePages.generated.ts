@@ -220,6 +220,8 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "payrollV2.bulkPartialPay": ["/payroll"],
   "payrollV2.deleteForMonth": ["/payroll"],
   "payrollV2.getAgentPayrollHistory": ["/operations/agents/_"],
+  "payrollV2.getMyStaffMonths": ["/my-profile"],
+  "payrollV2.getMyStaffRecord": ["/my-profile"],
   "payrollV2.getStatusPage": ["/payroll"],
   "payrollV2.partialPay": ["/payroll"],
   "payrollV2.payRemaining": ["/payroll"],

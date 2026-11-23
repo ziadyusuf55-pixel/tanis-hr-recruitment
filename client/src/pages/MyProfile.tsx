@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
+import { finalPay, num, type PayParts } from "@shared/pay";
 import { UserCircle, Save } from "lucide-react";
 
 const BRAND = "#FF6A13";
@@ -127,9 +128,83 @@ export default function MyProfile() {
         </Button>
       </CardContent></Card>
 
+      {/* My payslip — the employee's own payroll row, read-only */}
+      <MyPayslipSection />
+
       {/* Leave requests section */}
       <MyLeaveSection />
     </div>
+  );
+}
+
+function MyPayslipSection() {
+  const { data: months = [], isLoading: loadingMonths } = trpc.payrollV2.getMyStaffMonths.useQuery();
+  const [picked, setPicked] = useState<string | null>(null);
+  const month = picked ?? (months as string[])[0] ?? null;
+  const { data: record, isLoading: loadingRecord } = trpc.payrollV2.getMyStaffRecord.useQuery(
+    { month: month ?? "" },
+    { enabled: !!month },
+  );
+  type Adj = { id?: number; type: string; label: string | null; amount: string | number | null };
+  const r = record as (Record<string, string | number | null> & { adjustments?: Adj[] }) | null | undefined;
+  const egp = (v: unknown) => `EGP ${num(v).toLocaleString("en-EG", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+  const monthLabel = (m: string) => {
+    const [y, mo] = m.split("-");
+    return new Date(parseInt(y), parseInt(mo) - 1).toLocaleString("en-US", { month: "long", year: "numeric" });
+  };
+  const adjustments = r?.adjustments ?? [];
+  const total = r ? finalPay(r as PayParts, adjustments) : 0;
+  const paid = r ? num(r.amountPaid) : 0;
+  const status = r?.paymentStatus === "paid" ? "Paid" : paid > 0 ? "Part paid" : "Not paid yet";
+  const line = (label: string, value: unknown, sign: "" | "+" | "-" = "") =>
+    num(value) === 0 ? null : (
+      <div className="flex items-center justify-between text-sm py-1.5 border-b last:border-b-0">
+        <span className="text-muted-foreground">{label}</span>
+        <span className={sign === "-" ? "text-red-600" : ""}>{sign === "-" ? "− " : sign === "+" ? "+ " : ""}{egp(value)}</span>
+      </div>
+    );
+  return (
+    <Card><CardContent className="p-4 space-y-3">
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <p className="text-sm font-semibold">My Payslip</p>
+          <p className="text-xs text-muted-foreground">Only you can see this here. It is entered by HR.</p>
+        </div>
+        {(months as string[]).length > 0 && (
+          <select className="text-xs border rounded-md px-2 py-1 bg-background" value={month ?? ""} onChange={(e) => setPicked(e.target.value)}>
+            {(months as string[]).map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
+          </select>
+        )}
+      </div>
+      {(loadingMonths || (!!month && loadingRecord)) && <p className="text-xs text-muted-foreground text-center py-2">Loading…</p>}
+      {!loadingMonths && (months as string[]).length === 0 && <p className="text-xs text-muted-foreground text-center py-2">No payslips yet.</p>}
+      {!loadingRecord && month && !r && (months as string[]).length > 0 && <p className="text-xs text-muted-foreground text-center py-2">No payslip for this month.</p>}
+      {r && (
+        <div>
+          {line("Base salary", r.baseSalary)}
+          {line("Overtime 1.5×", r.ot1x5Pay, "+")}
+          {line("Overtime 2×", r.ot2xPay, "+")}
+          {line("Overtime 3×", r.ot3xPay, "+")}
+          {line("Coaching bonus", r.coachingBonus, "+")}
+          {line("Deductions", r.totalDeductions, "-")}
+          {line("Commission", r.commissionEgp, "+")}
+          {adjustments.map((a, i) => (
+            <div key={a.id ?? i} className="flex items-center justify-between text-sm py-1.5 border-b">
+              <span className="text-muted-foreground">{a.label || (a.type === "deduction" ? "Deduction" : "Bonus")}</span>
+              <span className={a.type === "deduction" ? "text-red-600" : ""}>{a.type === "deduction" ? "− " : "+ "}{egp(a.amount)}</span>
+            </div>
+          ))}
+          <div className="flex items-center justify-between pt-3">
+            <span className="text-sm font-semibold">Total</span>
+            <span className="text-base font-semibold" style={{ color: BRAND }}>{egp(total)}</span>
+          </div>
+          <div className="flex items-center justify-between text-xs text-muted-foreground pt-1">
+            <span>{status}</span>
+            {paid > 0 && r.paymentStatus !== "paid" && <span>{egp(paid)} paid so far</span>}
+          </div>
+        </div>
+      )}
+    </CardContent></Card>
   );
 }
 

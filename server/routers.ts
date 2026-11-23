@@ -4003,6 +4003,19 @@ function strictNumber(raw: string): number | null {
 const finiteMoney = () => z.number().finite();
 
 const sqlFnVer = drizzleSql;
+/** Batch 36: the ONE employee record linked to this login, or null. A login linked to two employee records is a
+ *  data error — show nobody's pay rather than guess. */
+async function ownWorkforceRowForLogin(openId: string | null | undefined) {
+  if (!openId) return null;
+  const { getDb } = await import("./db");
+  const { workforceAgents } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  const db = await getDb();
+  if (!db) return null;
+  const rows = await db.select().from(workforceAgents).where(eq(workforceAgents.openId, openId)).limit(2);
+  return rows.length === 1 ? rows[0]! : null;
+}
+
 const payrollV2Router = router({
   uploadPayrollV2: roleProcedure("finance", "hr", "manager")
     .input(z.object({
@@ -4272,6 +4285,23 @@ const payrollV2Router = router({
       if (!agent) return null;
       if (agent.crdts?.trim()) return getMyPayrollRecordByCrdts(agent.crdts, input.month, agent.id);
       return getPayrollRecordByWorkforceCode(agent, input.month);
+    }),
+  // Batch 36 (owner decision 23 Nov 2026): a staff login reads ITS OWN payslip on My Profile. The employee is
+  // taken from the login only — there is no input that names a person, so nobody can ask for someone else's.
+  // Same lookup rules as the agent portal payslip.
+  getMyStaffMonths: staffProcedure.query(async ({ ctx }) => {
+    const me = await ownWorkforceRowForLogin(ctx.user?.openId);
+    if (!me) return [];
+    if (me.crdts?.trim()) return getMyPayrollMonthsByCrdts(me.crdts, me.id);
+    return getPayrollMonthsByWorkforceCode(me);
+  }),
+  getMyStaffRecord: staffProcedure
+    .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
+    .query(async ({ ctx, input }) => {
+      const me = await ownWorkforceRowForLogin(ctx.user?.openId);
+      if (!me) return null;
+      if (me.crdts?.trim()) return getMyPayrollRecordByCrdts(me.crdts, input.month, me.id);
+      return getPayrollRecordByWorkforceCode(me, input.month);
     }),
   // Admin: get all payroll records for a specific agent by CRDTS
   getAgentPayrollHistory: roleProcedure("finance", "hr", "manager")
