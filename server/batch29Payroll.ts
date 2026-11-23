@@ -154,7 +154,8 @@ export async function createManagementPayrollEntry(
         .where(sql`BINARY ${workforceAgents.traineeCode} = ${input.staffCode}`)
         .for("update").limit(1);
       if (!staff) throw new TRPCError({ code: "NOT_FOUND", message: "Management staff record not found." });
-      if (!["team_lead", "manager", "hr", "ops_manager", "finance", "admin"].includes(staff.employeeType)) {
+      // Batch 38 (owner decision): management = ANYONE who is not an agent, including positions added later.
+      if (!staff.employeeType || staff.employeeType === "agent") {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Payroll entry requires an existing management employee, not an ordinary agent." });
       }
       const [existing] = await tx.select({ id: payrollRecords.id }).from(payrollRecords)

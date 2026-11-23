@@ -19,7 +19,7 @@ export const publicProcedure = t.procedure;
 // with Google reaches the whole admin API.
 export type HubRole =
   | "owner" | "admin" | "manager"
-  | "hr" | "ops_manager" | "team_lead" | "finance" | "bd"
+  | "hr" | "ops_manager" | "team_lead" | "finance" | "bd" | "it"
   | "user" | "viewer";
 
 export const FULL_ACCESS_ROLES: readonly HubRole[] = ["owner", "admin"];

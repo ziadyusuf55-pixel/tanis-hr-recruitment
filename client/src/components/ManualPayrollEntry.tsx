@@ -44,11 +44,11 @@ export function ManualPayrollEntry() {
     <Card>
       <CardHeader className="pb-3">
         <CardTitle className="text-base">Manual Payroll Entry</CardTitle>
-        <p className="text-xs text-muted-foreground">For existing agents in campaigns with manual payroll enabled. One record per agent per month.</p>
+        <p className="text-xs text-muted-foreground">For every agent who is not paid from the Apello payroll file. One record per agent per month.</p>
       </CardHeader>
       <CardContent className="space-y-4">
         <QueryError error={error} onRetry={() => refetch()} />
-        {!isLoading && !error && agents.length === 0 && <p className="text-sm text-muted-foreground">No eligible agents. Enable manual payroll on the agent's campaign first.</p>}
+        {!isLoading && !error && agents.length === 0 && <p className="text-sm text-muted-foreground">No eligible agents. Apello agents are paid from the uploaded payroll file, not from here.</p>}
         <fieldset disabled={busy} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <div>

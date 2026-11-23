@@ -275,7 +275,8 @@ describe("Batch29 management payroll creation", () => {
     await expect(createManagementPayrollEntry(input, actor)).resolves.toMatchObject({ ok: true });
   });
 
-  it.each(["agent", "management"])("does not treat employeeType %s as valid management", async employeeType => {
+  // Batch 38 (owner decision): management = anyone who is not an agent, so only "agent" (or no type) is refused.
+  it.each(["agent", ""])("does not treat employeeType '%s' as valid management", async employeeType => {
     const db = mockDatabase({ staff: [{ ...staff, employeeType }] });
     await expect(createManagementPayrollEntry(input, actor)).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(db.stored).not.toHaveBeenCalled();

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
-import { ASSIGNABLE_ROLES, ROLE_LABELS, ROLE_SUMMARY, MODULE_GROUPS, ALL_MODULE_PATHS } from "@/lib/roleTabs";
+import { ASSIGNABLE_ROLES, ROLE_LABELS, ROLE_SUMMARY, MODULE_GROUPS, ALL_MODULE_PATHS, EMPLOYEE_TYPE_LABELS } from "@/lib/roleTabs";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -839,7 +839,7 @@ export default function Settings() {
           </CardHeader>
           <CardContent>
             <div className="space-y-3">
-              {(["admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd"] as const).map((role) => {
+              {(["admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it"] as const).map((role) => {
                 const rd = (roleDefaults as Array<{ role: string; permissions: unknown }>).find(r => r.role === role);
                 const perms: string[] = Array.isArray(rd?.permissions) ? rd.permissions as string[] : [];
                 const isWild = perms.includes("*");
@@ -1244,7 +1244,8 @@ function ManagementCard() {
   type Emp = { traineeCode: string; fullName: string | null; alias: string | null; email: string | null; jobTitle: string | null; employeeType: string; openId: string | null };
   const management = (staff as Emp[]).filter(e => e.employeeType && e.employeeType !== "agent");
 
-  const TYPES = ["manager", "team_lead", "hr", "ops_manager", "finance", "admin"];
+  // Batch 38: "Admin" is the office-support position (no Hub access). A System admin is a Hub role, set above.
+  const TYPES = ["manager", "team_lead", "hr", "ops_manager", "finance", "it", "office_admin"];
 
   return (
     <Card>
@@ -1272,7 +1273,7 @@ function ManagementCard() {
             <p className="text-xs text-muted-foreground mb-1">Type</p>
             <select className="border rounded-md px-2 py-2 text-sm bg-background w-full"
               value={form.employeeType} onChange={(e) => setForm({ ...form, employeeType: e.target.value })}>
-              {TYPES.map(t => <option key={t} value={t}>{t.replace(/_/g, " ")}</option>)}
+              {TYPES.map(t => <option key={t} value={t}>{EMPLOYEE_TYPE_LABELS[t] ?? t}</option>)}
             </select>
           </div>
         </div>
@@ -1295,7 +1296,7 @@ function ManagementCard() {
                 <div className="min-w-0">
                   <p className="text-sm font-medium">{e.fullName || e.alias}</p>
                   <p className="text-xs text-muted-foreground">
-                    {e.jobTitle || e.employeeType.replace(/_/g, " ")}{e.email ? ` · ${e.email}` : ""}
+                    {e.jobTitle || EMPLOYEE_TYPE_LABELS[e.employeeType] || e.employeeType}{e.email ? ` · ${e.email}` : ""}
                   </p>
                 </div>
                 <div className="flex items-center gap-2">

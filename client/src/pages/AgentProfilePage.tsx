@@ -74,6 +74,9 @@ export default function AgentProfilePage() {
   const { data: campaigns = [] } = trpc.campaigns.list.useQuery();
   const { data: teamLeaders = [] } = trpc.settings.listTeamLeaders.useQuery();
   const utils = trpc.useUtils();
+  // Batch 38: how many formal warnings this person has — shown beside the name and on the Warnings tab.
+  const warningsFor = (profile as { agent?: { traineeCode?: string } } | undefined)?.agent?.traineeCode ?? "";
+  const { data: warningCount } = trpc.warnings.countFor.useQuery({ traineeCode: warningsFor }, { enabled: !!warningsFor });
   const { data: pendingSep } = trpc.separation.getPendingForAgent.useQuery({ agentCode: traineeCode }, { enabled: !!traineeCode });
 
   // ── Separation dialogs ────────────────────────────────────────────────────
@@ -347,6 +350,13 @@ export default function AgentProfilePage() {
               <div className="flex items-center gap-3 flex-wrap">
                 <h1 className="text-xl font-bold text-foreground">{agent.fullName}</h1>
                 {agent.alias && <span className="text-muted-foreground text-sm">({agent.alias})</span>}
+                {(warningCount?.total ?? 0) > 0 && (
+                  <button type="button" onClick={() => setActiveTab("warnings")} title="Open the Warnings tab">
+                    <Badge className="bg-amber-100 text-amber-800 border-amber-300" variant="outline">
+                      ⚠ {warningCount!.total} {warningCount!.total === 1 ? "warning" : "warnings"}{warningCount!.unacknowledged ? ` · ${warningCount!.unacknowledged} not acknowledged` : ""}
+                    </Badge>
+                  </button>
+                )}
                 {agent.agentStatus === "resigned" ? (
                   <Badge className="bg-red-100 text-red-700 border-red-200" variant="outline">Resigned</Badge>
                 ) : agent.agentStatus === "terminated" ? (
@@ -585,7 +595,7 @@ export default function AgentProfilePage() {
           { id: "payment",   label: "Payment Preferences", icon: CreditCard, count: paymentMethods.length },
           { id: "comments",  label: "Comments / Issues", icon: MessageSquare, count: comments.length },
           { id: "coaching",  label: "Coaching", icon: GraduationCap, count: 0 },
-          { id: "warnings",  label: "Warnings", icon: AlertTriangle, count: 0 },
+          { id: "warnings",  label: "Warnings", icon: AlertTriangle, count: warningCount?.total ?? 0 },
           { id: "history",   label: "History",  icon: History, count: 0 },
         ] as const).map(tab => (
           <button
@@ -1029,7 +1039,8 @@ export default function AgentProfilePage() {
                     <SelectItem value="hr">HR</SelectItem>
                     <SelectItem value="ops_manager">Ops Manager</SelectItem>
                     <SelectItem value="finance">Finance</SelectItem>
-                    <SelectItem value="admin">Admin</SelectItem>
+                    <SelectItem value="it">IT (My Profile and Management AUX only)</SelectItem>
+                    <SelectItem value="admin">System admin (full access)</SelectItem>
                   </SelectContent>
                 </Select>
               </div>
@@ -1763,11 +1774,11 @@ function WarningsTab({ traineeCode, agentName }: { traineeCode: string; agentNam
   const [note, setNote] = useState("");
 
   const issue = trpc.warnings.issue.useMutation({
-    onSuccess: () => { utils.warnings.list.invalidate(); setShowForm(false); setReason(""); setNote(""); toast.success("Warning issued"); },
+    onSuccess: () => { utils.warnings.list.invalidate(); utils.warnings.countFor.invalidate(); setShowForm(false); setReason(""); setNote(""); toast.success("Warning issued"); },
     onError: (e) => toast.error(e.message),
   });
   const del = trpc.warnings.delete.useMutation({
-    onSuccess: () => { utils.warnings.list.invalidate(); toast.success("Warning deleted"); },
+    onSuccess: () => { utils.warnings.list.invalidate(); utils.warnings.countFor.invalidate(); toast.success("Warning deleted"); },
     onError: (e) => toast.error(e.message),
   });
 

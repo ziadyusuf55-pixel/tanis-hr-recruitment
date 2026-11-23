@@ -3102,7 +3102,77 @@ function MonthlyLogsView({ theme, monthKey }: { theme: Theme; monthKey: string }
   );
 }
 
+// Batch 38: the agent's own FORMAL warnings (issued from their profile in the Hub), with a count.
+const FORMAL_WARNING_LABEL: Record<string, string> = {
+  verbal: "Verbal warning", written: "Written warning", final: "Final warning", investigation: "Investigation", deduction: "Deduction",
+};
+function MyWarningsCard({ theme }: { theme: Theme }) {
+  const { data: warnings = [], isLoading, isError, refetch } = trpc.warnings.mine.useQuery();
+  const ack = trpc.warnings.acknowledgeMine.useMutation({ onSuccess: () => refetch() });
+  if (isLoading) return null;
+  if (isError) {
+    return (
+      <div className="rounded-xl p-4 border mb-4" style={{ background: theme.cardBg, borderColor: theme.cardBorder }}>
+        <p className="text-sm" style={{ color: theme.text }}>Your warnings could not be loaded.</p>
+        <button className="mt-2 text-xs font-medium px-3 py-1.5 rounded-lg border" style={{ borderColor: theme.cardBorder, color: theme.text }} onClick={() => refetch()}>Try again</button>
+      </div>
+    );
+  }
+  const open = warnings.filter(w => !w.acknowledged).length;
+  return (
+    <div className="rounded-xl p-4 border mb-4" style={{ background: theme.cardBg, borderColor: theme.cardBorder }}>
+      <div className="flex items-center justify-between gap-2 flex-wrap">
+        <p className="text-sm font-semibold" style={{ color: theme.text }}>Formal warnings</p>
+        <span className="text-xs font-medium px-2 py-0.5 rounded-full border" style={{ borderColor: theme.cardBorder, color: warnings.length ? "#ef4444" : theme.textMuted }}>
+          {warnings.length === 0 ? "None" : `${warnings.length} total${open ? ` · ${open} to acknowledge` : ""}`}
+        </span>
+      </div>
+      {warnings.length === 0 ? (
+        <p className="text-xs mt-2" style={{ color: theme.textMuted }}>You have no formal warnings.</p>
+      ) : (
+        <div className="mt-3 space-y-3">
+          {warnings.map(w => (
+            <div key={w.id} className="rounded-lg p-3 border" style={{ borderColor: theme.cardBorder }}>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-semibold" style={{ color: "#ef4444" }}>{FORMAL_WARNING_LABEL[w.warningType] ?? w.warningType}</span>
+                <span className="text-xs" style={{ color: theme.textFaint }}>
+                  {new Date(Number(w.issuedAt)).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
+                  {w.issuedBy ? ` · from ${w.issuedBy}` : ""}
+                </span>
+              </div>
+              <p className="text-sm mt-1 whitespace-pre-wrap" style={{ color: theme.text }}>{w.reason}</p>
+              {w.acknowledged ? (
+                <p className="text-xs mt-2" style={{ color: theme.textMuted }}>
+                  ✓ Acknowledged{w.acknowledgedAt ? ` on ${new Date(Number(w.acknowledgedAt)).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}
+                </p>
+              ) : (
+                <button
+                  className="mt-2 text-xs font-medium px-3 py-1.5 rounded-lg border transition-colors"
+                  style={{ borderColor: theme.cardBorder, color: theme.text }}
+                  disabled={ack.isPending}
+                  onClick={() => ack.mutate({ id: w.id })}
+                >
+                  {ack.isPending ? "Saving…" : "I acknowledge this warning"}
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function AgentCommentsTab({ theme }: { theme: Theme }) {
+  return (
+    <>
+      <MyWarningsCard theme={theme} />
+      <AgentCommentsList theme={theme} />
+    </>
+  );
+}
+
+function AgentCommentsList({ theme }: { theme: Theme }) {
   const { data: comments = [], isLoading, refetch } = trpc.agentComments.listMine.useQuery();
   const acknowledge = trpc.agentComments.acknowledge.useMutation({ onSuccess: () => refetch() });
 

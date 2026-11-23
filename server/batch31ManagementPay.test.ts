@@ -171,7 +171,7 @@ describe("payroll reads and writes outside the main Payroll list", () => {
     tables.set(workforceAgents, [{ ...MANAGER, waId: 50, waCandidateId: 0, waCrdts: null }]);
     tables.set(campaigns, [{ id: 1, manualPayroll: true }]);
     await expect(appRouter.createCaller(staff("finance")).auth.createManualPayrollRecord({ agentCode: "M-50", month: "2026-11", baseSalary: "30000", netPay: "30000" }))
-      .rejects.toMatchObject({ code: "FORBIDDEN" });
+      .rejects.toMatchObject({ code: "BAD_REQUEST" }); // Batch 38: management is not entered in the agents' form at all
     expect(writes.filter(w => w.table === payrollRecords)).toHaveLength(0);
   });
 

@@ -373,7 +373,7 @@ const authRouter = router({
 
   // Owner/admin sets another user's role. Can't demote yourself out of full access by accident.
   setUserRole: roleProcedure("hr")
-    .input(z.object({ openId: z.string(), role: z.enum(["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "viewer", "user"]) }))
+    .input(z.object({ openId: z.string(), role: z.enum(["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "viewer", "user"]) }))
     .mutation(async ({ ctx, input }) => {
       if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN" });
       // Only an owner may create another owner, and only an owner may change an owner's role.
@@ -416,6 +416,15 @@ const authRouter = router({
           const [roleDefault] = await db.select().from(rolePermissionDefaults).where(eq(rolePermissionDefaults.role, input.role)).limit(1);
           if (roleDefault?.permissions) {
             await db.update(users).set({ permissions: roleDefault.permissions }).where(eq(users.openId, input.openId));
+          } else {
+            // Batch 38: a role with no saved default used to leave the person's page list as it was — for someone
+            // new that meant "has a role, opens nothing". Fall back to the role's built-in pages.
+            const { ROLE_PATHS } = await import("../client/src/lib/roleTabs");
+            const builtIn = ROLE_PATHS[input.role];
+            const [cur] = await db.select({ permissions: users.permissions }).from(users).where(eq(users.openId, input.openId)).limit(1);
+            if (builtIn?.length && !Array.isArray(cur?.permissions)) {
+              await db.update(users).set({ permissions: builtIn }).where(eq(users.openId, input.openId));
+            }
           }
         } catch (_e) { /* role defaults table may not exist yet during migration */ }
       } else if (input.role === "viewer" || input.role === "user") {
@@ -473,11 +482,9 @@ const authRouter = router({
     }
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-    const { workforceAgents, campaigns } = await import("../drizzle/schema");
-    const { eq } = await import("drizzle-orm");
-    const rows = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, campaignName: campaigns.name })
-      .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
-      .where(eq(campaigns.manualPayroll, true)).orderBy(workforceAgents.fullName);
+    // Batch 38 (owner decision 23 Nov 2026): Manual Entry is for EVERY agent who is not paid from the Apello file.
+    const { manualPayrollCandidates } = await import("./manualPayrollEligibility");
+    const rows = await manualPayrollCandidates(db);
     // Batch 31: management staff are offered to HR and the owner only.
     const { hideManagementPayRows } = await import("./db");
     const visible = await hideManagementPayRows(ctx.user.role, rows.map(r => ({ ...r, workforceAgentId: r.id })));
@@ -502,12 +509,14 @@ const authRouter = router({
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       // Use the same typed eligibility condition as the picker; unknown agents fail closed.
-      const { eq, and } = await import("drizzle-orm");
-      const [_mpRow] = await db.select({ waId: workforceAgents.id, waCandidateId: workforceAgents.candidateId, waCrdts: workforceAgents.crdts })
-        .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id))
-        .where(and(eq(workforceAgents.traineeCode, input.agentCode), eq(campaigns.manualPayroll, true))).limit(1);
+      const { eq, and, or } = await import("drizzle-orm");
+      void workforceAgents; void campaigns;
+      // Batch 38: the same rule as the picker — any agent not paid from the Apello file. Unknown codes fail closed.
+      const { manualPayrollCandidates } = await import("./manualPayrollEligibility");
+      const _mpHit = (await manualPayrollCandidates(db, input.agentCode))[0];
+      const _mpRow = _mpHit ? { waId: _mpHit.id, waCandidateId: _mpHit.candidateId, waCrdts: _mpHit.crdts } : undefined;
       if (!_mpRow) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign does not allow manual payroll entry" });
+        throw new TRPCError({ code: "BAD_REQUEST", message: "This employee is not entered here. Apello agents are paid from the uploaded payroll file; management is entered in the management form." });
       }
       // Batch 31: a management employee's pay is entered by HR or the owner only.
       await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { workforceAgentId: _mpRow.waId });
@@ -519,7 +528,9 @@ const authRouter = router({
       if (!Number.isFinite(computedNet) || computedNet < 0 || computedNet > maxAmount) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid payroll amounts: net pay must be within the supported nonnegative range" });
       // Batch 28: keep the existing unique index and return an actionable duplicate error.
       const [existing] = await db.select({ id: payrollRecords.id }).from(payrollRecords)
-        .where(and(eq(payrollRecords.agentCode, input.agentCode), eq(payrollRecords.month, input.month)))
+        // Batch 38: the same PERSON may already have a row for the month under their dialer number (an uploaded
+        // file) — match on the owner id as well as the code, or they would be paid twice.
+        .where(and(eq(payrollRecords.month, input.month), or(eq(payrollRecords.agentCode, input.agentCode), eq(payrollRecords.workforceAgentId, _mpRow.waId))))
         .limit(1);
       if (existing) throw new TRPCError({ code: "CONFLICT", message: "Payroll record already exists for " + input.agentCode + " in " + input.month + ". Edit the existing record instead." });
       const now = Date.now();
@@ -3254,7 +3265,7 @@ const workforceRouter = router({
   promoteToHub: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       traineeCode: z.string(),
-      hubRole: z.enum(["team_lead", "manager", "hr", "ops_manager", "finance", "admin"]),
+      hubRole: z.enum(["team_lead", "manager", "hr", "ops_manager", "finance", "it", "admin"]),
       email: z.string().email().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
@@ -4577,7 +4588,7 @@ const otRouter = router({
 // Managers get an employee record, link their Hub login to it, and can edit
 // their own profile ("My Profile").
 // ════════════════════════════════════════════════════════════════════════════
-const NON_AGENT_TYPES = ["team_lead", "manager", "hr", "ops_manager", "finance", "admin"] as const;
+const NON_AGENT_TYPES = ["team_lead", "manager", "hr", "ops_manager", "finance", "admin", "it", "office_admin"] as const;
 
 /* ══════════════════════════════════════════════════════════════════════════
  * TANIS ACADEMY — courses, assignments, progress, and data-driven suggestions.
@@ -8474,6 +8485,52 @@ const warningsRouter = router({
       const db = await getDb();
       if (!db) return [];
       return db.select().from(agentWarnings).where(eq(agentWarnings.traineeCode, input.traineeCode)).orderBy(desc(agentWarnings.issuedAt));
+    }),
+
+  /** Batch 38: how many formal warnings an employee has — a number only, for the profile header and tab. */
+  countFor: staffProcedure
+    .input(z.object({ traineeCode: z.string().min(1) }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const { agentWarnings } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) return { total: 0, unacknowledged: 0 };
+      const rows = await db.select({ acknowledged: agentWarnings.acknowledged }).from(agentWarnings).where(eq(agentWarnings.traineeCode, input.traineeCode));
+      return { total: rows.length, unacknowledged: rows.filter(r => !r.acknowledged).length };
+    }),
+
+  /** Batch 38 (owner decision 23 Nov 2026): the agent sees their OWN formal warnings in the portal. The agent is
+   *  taken from the portal session only. The internal follow-up note is not sent. */
+  mine: agentProcedure.query(async ({ ctx }) => {
+    const { getDb } = await import("./db");
+    const { agentWarnings } = await import("../drizzle/schema");
+    const { eq, desc } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    return db.select({
+      id: agentWarnings.id, warningType: agentWarnings.warningType, reason: agentWarnings.reason,
+      issuedBy: agentWarnings.issuedBy, issuedAt: agentWarnings.issuedAt,
+      acknowledged: agentWarnings.acknowledged, acknowledgedAt: agentWarnings.acknowledgedAt,
+    }).from(agentWarnings).where(eq(agentWarnings.traineeCode, ctx.agent.traineeCode)).orderBy(desc(agentWarnings.issuedAt));
+  }),
+
+  /** Batch 38: the agent confirms they have read one of THEIR OWN warnings. Someone else's id changes nothing. */
+  acknowledgeMine: agentProcedure
+    .input(z.object({ id: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { agentWarnings } = await import("../drizzle/schema");
+      const { and, eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const [own] = await db.select({ id: agentWarnings.id, acknowledged: agentWarnings.acknowledged }).from(agentWarnings)
+        .where(and(eq(agentWarnings.id, input.id), eq(agentWarnings.traineeCode, ctx.agent.traineeCode))).limit(1);
+      if (!own) throw new TRPCError({ code: "NOT_FOUND", message: "Warning not found." });
+      if (own.acknowledged) return { ok: true, changed: false } as const;
+      await db.update(agentWarnings).set({ acknowledged: true, acknowledgedAt: Date.now() })
+        .where(and(eq(agentWarnings.id, input.id), eq(agentWarnings.traineeCode, ctx.agent.traineeCode)));
+      return { ok: true, changed: true } as const;
     }),
 
   /** List ALL warnings using the existing warning-read role policy. */

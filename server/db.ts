@@ -147,7 +147,7 @@ export async function assertLoginCanBeLinked(
  */
 export async function promoteAgentToHub(
   traineeCode: string,
-  hubRole: "team_lead" | "manager" | "hr" | "ops_manager" | "finance" | "admin",
+  hubRole: "team_lead" | "manager" | "hr" | "ops_manager" | "finance" | "it" | "admin",
   email?: string | null,
 ): Promise<{ hubUserFound: boolean; hubUserEmail: string | null }> {
   const db = await getDb();
@@ -234,7 +234,9 @@ export async function applyPendingHubPromotion(openId: string, email: string | n
   const [taken] = await db.select({ traineeCode: workforceAgents.traineeCode }).from(workforceAgents).where(eq(workforceAgents.openId, openId)).limit(1);
   if (taken) return;
 
-  const role = pending.employeeType as "team_lead" | "manager" | "hr" | "ops_manager" | "finance" | "admin" | "agent";
+  const role = pending.employeeType as "team_lead" | "manager" | "hr" | "ops_manager" | "finance" | "admin" | "agent" | "it" | "office_admin";
+  // Batch 38: "Admin (office support)" is a position with NO Hub access — signing in never gives it a role.
+  if (role === "office_admin") return;
   const hubRole = role === "agent" ? "user" : role;
 
   await Promise.all([

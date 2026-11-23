@@ -577,7 +577,7 @@ export default function PayrollPage() {
 
       {/* Tab bar */}
       <div className="flex gap-1 border-b overflow-x-auto">
-        {(["status", "bulk", "stats", "adjustments", "upload", "manual_entry"] as const).filter(tab => tab !== "manual_entry" || canManageManualPayroll).map(tab => (
+        {(["status", "stats", "upload", "manual_entry"] as const).filter(tab => tab !== "manual_entry" || canManageManualPayroll).map(tab => (
           <button
             key={tab}
             onClick={() => setActiveTab(tab)}
@@ -587,7 +587,7 @@ export default function PayrollPage() {
                 : "border-transparent text-muted-foreground hover:text-foreground"
             }`}
           >
-            {tab === "status" ? "Payment Status" : tab === "bulk" ? "Bulk Pay" : tab === "stats" ? "Stats" : tab === "adjustments" ? "Manual Adjustments" : tab === "manual_entry" ? "Manual Entry" : "Upload History"}
+            {tab === "status" ? "Payment Status" : tab === "stats" ? "Stats" : tab === "manual_entry" ? "Manual Entry" : "Upload History"}
           </button>
         ))}
       </div>
@@ -925,113 +925,6 @@ export default function PayrollPage() {
         </div>
       )}
 
-      {/* ── Manual Adjustments Tab ── */}
-      {activeTab === "bulk" && (
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-center gap-3">
-            <input type="month" value={bulkMonth} onChange={e => { setBulkMonth(e.target.value); setSelectedIds(new Set()); }} className="border rounded-md px-3 py-1.5 text-sm bg-background" />
-            <span className="text-sm text-muted-foreground">{pending.length} pending · {paid.length} paid</span>
-            {selectedIds.size > 0 && (
-              <div className="flex items-center gap-2 flex-wrap">
-                <Button size="sm" disabled={bulkMarkPaid.isPending} onClick={() => {
-                  if (confirm(`Mark ${selectedIds.size} agent(s) as fully paid?`))
-                    { const ids = Array.from(selectedIds).sort((a, b) => a - b); bulkMarkPaid.mutate({ ids, month: bulkMonth, idempotencyKey: idem.keyFor("bulkMarkPaid", [ids, bulkMonth]) }); }
-                }} className="text-white" style={{ background: "oklch(0.55 0.18 145)" }}>
-                  ✓ Mark {selectedIds.size} fully paid
-                </Button>
-                <Button size="sm" variant="outline" onClick={() => setShowBulkPartial(!showBulkPartial)}>
-                  Partial pay {selectedIds.size} agents
-                </Button>
-                {showBulkPartial && (
-                  <div className="flex items-center gap-2">
-                    <Input
-                      type="number" placeholder="EGP amount each" value={bulkPartialAmt}
-                      onChange={e => setBulkPartialAmt(e.target.value)}
-                      className="h-8 w-40 text-sm"
-                    />
-                    <Button size="sm" className="h-8 text-white" style={{ background: "oklch(0.55 0.18 145)" }}
-                      disabled={bulkPartialPay.isPending || !bulkPartialAmt}
-                      onClick={() => {
-                        const a = parseFloat(bulkPartialAmt);
-                        if (!a || a <= 0) return toast.error("Enter a valid amount");
-                        if (!confirm(`Pay EGP ${a.toLocaleString()} to each of ${selectedIds.size} agents?`)) return;
-                        { const ids = Array.from(selectedIds).sort((x, y) => x - y); bulkPartialPay.mutate({ ids, amountEach: a, month: bulkMonth, idempotencyKey: idem.keyFor("bulkPartialPay", [ids, a, bulkMonth]) }); }
-                      }}>
-                      {bulkPartialPay.isPending ? "Paying…" : "Pay"}
-                    </Button>
-                    <Button size="sm" variant="ghost" className="h-8" onClick={() => { setShowBulkPartial(false); setBulkPartialAmt(""); }}>✕</Button>
-                  </div>
-                )}
-              </div>
-            )}
-          </div>
-          {bulkLoading ? <p className="text-sm text-muted-foreground">Loading…</p> : (
-            <div className="rounded-xl border overflow-hidden">
-              <table className="w-full text-sm">
-                <thead><tr className="border-b bg-muted/30">
-                  <th className="px-3 py-2 w-8"><input type="checkbox" checked={selectedIds.size === pending.length && pending.length > 0} onChange={e => setSelectedIds(e.target.checked ? new Set(pending.map((r: BulkRow) => r.id)) : new Set())} /></th>
-                  <th className="px-3 py-2 text-left">Agent</th><th className="px-3 py-2 text-right">Total Owed</th><th className="px-3 py-2 text-right">Paid So Far</th><th className="px-3 py-2 text-center">Status</th><th className="px-3 py-2 text-left">Paid By</th><th className="px-3 py-2"></th>
-                </tr></thead>
-                <tbody>
-                  {bulkTyped.map((r: BulkRow) => {
-                    // What bulk "Mark paid" will actually record: net + commission + adjustments.
-                    const net = finalPay(r, r.adjustments ?? []);
-                    const amtPaid = parseFloat(String(r.amountPaid ?? "0"));
-                    const partial = amtPaid > 0 && r.paymentStatus !== "paid";
-                    return (
-                      <tr key={r.id} className="border-b last:border-0">
-                        <td className="px-3 py-2 text-center">
-                          {r.paymentStatus !== "paid" && <input type="checkbox" checked={selectedIds.has(r.id)} onChange={e => { const s = new Set(selectedIds); e.target.checked ? s.add(r.id) : s.delete(r.id); setSelectedIds(s); }} />}
-                        </td>
-                        <td className="px-3 py-2">
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <span className="font-medium">
-                              {(() => {
-                                const cleanAlias = r.alias?.replace(/\s*\(\d+\)$/, "").trim();
-                                if (cleanAlias) return cleanAlias;
-                                const found = (allForDisplay as Array<Record<string,unknown>>).find(x => x.crdts === r.crdts || x.traineeCode === r.agentCode);
-                                return found ? String(found.alias ?? found.fullName ?? r.crdts ?? "—") : (r.agentCode || r.crdts || "—");
-                              })()}
-                            </span>
-                            {statusBadge((allForDisplay as Array<Record<string,unknown>>).find(x => x.crdts === r.crdts || x.traineeCode === r.agentCode)?.agentStatus as string | null)}
-                            <span className="text-xs text-muted-foreground font-mono">{r.crdts}</span>
-                          </div>
-                        </td>
-                        <td className="px-3 py-2 text-right font-medium">EGP {net.toLocaleString()}</td>
-                        <td className="px-3 py-2 text-right text-xs text-muted-foreground">{amtPaid > 0 ? `EGP ${amtPaid.toLocaleString()}` : "—"}</td>
-                        <td className="px-3 py-2 text-center">
-                          <span className={`text-[10px] px-2 py-0.5 rounded-full font-medium ${r.paymentStatus === "paid" ? "bg-green-100 text-green-700" : partial ? "bg-amber-100 text-amber-700" : "bg-gray-100 text-gray-600"}`}>
-                            {r.paymentStatus === "paid" ? "paid" : partial ? `partial (${Math.round(amtPaid/net*100)}%)` : "pending"}
-                          </span>
-                        </td>
-                        <td className="px-3 py-2 text-xs text-muted-foreground">{r.paidBy ?? "—"}</td>
-                        <td className="px-3 py-2">
-                          {r.paymentStatus !== "paid" && (
-                            <div className="flex items-center gap-1">
-                              {partial && <Button size="sm" variant="outline" className="h-7 text-xs" disabled={payRemaining.isPending} onClick={() => payRemaining.mutate({ id: r.id, idempotencyKey: idem.keyFor("payRemaining", [r.id]) })}>Pay remaining</Button>}
-                              {partialId === r.id ? (
-                                <div className="flex items-center gap-1">
-                                  <input type="number" placeholder="Amount" value={partialAmt} onChange={e => setPartialAmt(e.target.value)} className="w-24 h-7 border rounded px-2 text-xs bg-background" />
-                                  <Button size="sm" className="h-7 text-xs text-white" style={{ background: "oklch(0.55 0.18 145)" }} disabled={partialPay.isPending} onClick={() => { const a = parseFloat(partialAmt); if (!a || a <= 0) return toast.error("Enter a valid amount"); partialPay.mutate({ id: r.id, amountPaid: a, idempotencyKey: idem.keyFor("partialPay", [r.id, a]) }); }}>Pay</Button>
-                                  <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => { setPartialId(null); setPartialAmt(""); }}>✕</Button>
-                                </div>
-                              ) : (
-                                <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => setPartialId(r.id)}>Partial pay</Button>
-                              )}
-                            </div>
-                          )}
-                        </td>
-                      </tr>
-                    );
-                  })}
-                  {bulkTyped.length === 0 && <tr><td colSpan={7} className="px-3 py-8 text-center text-muted-foreground">No payroll data for {bulkMonth}</td></tr>}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
-
       {activeTab === "stats" && (
         <div className="space-y-5">
           <div className="flex items-center gap-3">
@@ -1141,175 +1034,8 @@ export default function PayrollPage() {
         </div>
       )}
 
-      {activeTab === "adjustments" && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between flex-wrap gap-3">
-            <div className="flex items-center gap-3">
-              <label className="text-sm font-medium">Pay Cycle:</label>
-              <input
-                type="month"
-                value={adjMonth}
-                onChange={e => setAdjMonth(e.target.value)}
-                className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
-              />
-            </div>
-            <Button size="sm" className="gap-1.5" onClick={() => { setAdjEditId(null); setAdjForm({ crdts: "", type: "bonus", label: "", amount: "" }); setAdjDialog(true); }}>
-              <PlusCircle className="h-3.5 w-3.5" /> Add Adjustment
-            </Button>
-          </div>
-
-          {adjRows.length === 0 ? (
-            <Card><CardContent className="py-10 text-center text-sm text-muted-foreground">No manual adjustments for this pay cycle.</CardContent></Card>
-          ) : (
-            <Card>
-              <CardContent className="p-0">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="border-b bg-muted/40">
-                        <th className="px-4 py-3 text-left font-semibold text-muted-foreground">CRDTS</th>
-                        <th className="px-4 py-3 text-left font-semibold text-muted-foreground">Type</th>
-                        <th className="px-4 py-3 text-left font-semibold text-muted-foreground">Label / Reason</th>
-                        <th className="px-4 py-3 text-right font-semibold text-muted-foreground">Amount (EGP)</th>
-                        <th className="px-4 py-3 text-left font-semibold text-muted-foreground">Added By</th>
-                        <th className="px-4 py-3 text-center font-semibold text-muted-foreground">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {adjRows.map((adj, idx) => (
-                        <tr key={adj.id} className={`border-b last:border-0 ${idx % 2 === 0 ? "" : "bg-muted/20"}`}>
-                          <td className="px-4 py-3 font-mono text-xs">{adj.crdts}</td>
-                          <td className="px-4 py-3">
-                            <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-semibold ${
-                              adj.type === "bonus" ? "bg-emerald-100 text-emerald-700" : "bg-red-100 text-red-700"
-                            }`}>{adj.type === "bonus" ? "Bonus" : "Deduction"}</span>
-                          </td>
-                          <td className="px-4 py-3">{adj.label}</td>
-                          <td className={`px-4 py-3 text-right font-semibold ${
-                            adj.type === "bonus" ? "text-emerald-600" : "text-red-600"
-                          }`}>{adj.type === "deduction" ? "-" : "+"}EGP {parseFloat(adj.amount).toLocaleString()}</td>
-                          <td className="px-4 py-3 text-xs text-muted-foreground">{adj.createdBy ?? "—"}</td>
-                          <td className="px-4 py-3 text-center">
-                            <div className="flex items-center justify-center gap-1">
-                              <Button variant="ghost" size="sm" className="h-7 text-blue-600 hover:text-blue-700"
-                                onClick={() => {
-                                  setAdjEditId(adj.id);
-                                  setAdjForm({ crdts: adj.crdts, type: adj.type as "bonus" | "deduction", label: adj.label, amount: adj.amount });
-                                  setAdjDialog(true);
-                                }}>
-                                <Pencil className="h-3 w-3" />
-                              </Button>
-                              <Button variant="ghost" size="sm" className="h-7 text-red-500 hover:text-red-600"
-                                onClick={() => { if (confirm("Delete this adjustment?")) deleteAdjMutation.mutate({ id: adj.id }); }}
-                                disabled={deleteAdjMutation.isPending}>
-                                <Trash2 className="h-3 w-3" />
-                              </Button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                    <tfoot>
-                      <tr className="border-t bg-muted/30 font-semibold">
-                        <td colSpan={3} className="px-4 py-3 text-right text-sm text-muted-foreground">{adjRows.length} adjustments</td>
-                        <td className="px-4 py-3 text-right text-sm">
-                          {(() => {
-                            const total = adjRows.reduce((s, a) => s + (a.type === "bonus" ? parseFloat(a.amount) : -parseFloat(a.amount)), 0);
-                            return <span className={total >= 0 ? "text-emerald-600" : "text-red-600"}>{total >= 0 ? "+" : ""}EGP {total.toLocaleString()}</span>;
-                          })()}
-                        </td>
-                        <td colSpan={2} />
-                      </tr>
-                    </tfoot>
-                  </table>
-                </div>
-              </CardContent>
-            </Card>
-          )}
-
-          {/* Add/Edit Adjustment Dialog */}
-          <Dialog open={adjDialog} onOpenChange={(o) => { if (!o) { setAdjDialog(false); setAdjEditId(null); setAdjForm({ crdts: "", type: "bonus", label: "", amount: "" }); } }}>
-            <DialogContent className="max-w-md">
-              <DialogHeader>
-                <DialogTitle className="flex items-center gap-2">
-                  <PlusCircle className="h-4 w-4" /> {adjEditId ? "Edit Adjustment" : "Add Manual Adjustment"}
-                </DialogTitle>
-              </DialogHeader>
-              <div className="space-y-3 py-2 text-sm">
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-muted-foreground">CRDTS</label>
-                  <select
-                    value={adjForm.crdts}
-                    onChange={e => setAdjForm(f => ({ ...f, crdts: e.target.value }))}
-                    className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
-                    disabled={!!adjEditId}
-                  >
-                    <option value="">Select agent…</option>
-                    {agentOptions.map(o => (
-                      <option key={o.crdts} value={o.crdts}>{o.label}</option>
-                    ))}
-                    {!!adjEditId && adjForm.crdts && !agentOptions.some(o => o.crdts === adjForm.crdts) && (
-                      <option value={adjForm.crdts}>{adjForm.crdts}</option>
-                    )}
-                  </select>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-muted-foreground">Type</label>
-                  <select
-                    value={adjForm.type}
-                    onChange={e => setAdjForm(f => ({ ...f, type: e.target.value as "bonus" | "deduction" }))}
-                    className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
-                  >
-                    <option value="bonus">Bonus</option>
-                    <option value="deduction">Deduction</option>
-                  </select>
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-muted-foreground">Label / Reason</label>
-                  <input
-                    type="text"
-                    value={adjForm.label}
-                    onChange={e => setAdjForm(f => ({ ...f, label: e.target.value }))}
-                    placeholder="e.g. Overtime bonus, Equipment deduction"
-                    className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
-                  />
-                </div>
-                <div className="flex flex-col gap-1">
-                  <label className="text-xs font-medium text-muted-foreground">Amount (EGP)</label>
-                  <input
-                    type="number"
-                    min="0.01"
-                    step="0.01"
-                    value={adjForm.amount}
-                    onChange={e => setAdjForm(f => ({ ...f, amount: e.target.value }))}
-                    placeholder="0.00"
-                    className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
-                  />
-                </div>
-              </div>
-              <DialogFooter>
-                <Button variant="outline" onClick={() => { setAdjDialog(false); setAdjEditId(null); setAdjForm({ crdts: "", type: "bonus", label: "", amount: "" }); }}>Cancel</Button>
-                <Button
-                  onClick={() => {
-                    const amt = parseFloat(adjForm.amount);
-                    if (!adjForm.crdts.trim()) return toast.error("CRDTS is required");
-                    if (!adjForm.label.trim()) return toast.error("Label is required");
-                    if (isNaN(amt) || amt <= 0) return toast.error("Amount must be a positive number");
-                    if (adjEditId) {
-                      updateAdjMutation.mutate({ id: adjEditId, type: adjForm.type, label: adjForm.label, amount: amt });
-                    } else {
-                      addAdjMutation.mutate({ crdts: adjForm.crdts.trim(), month: adjMonth, type: adjForm.type, label: adjForm.label, amount: amt });
-                    }
-                  }}
-                  disabled={addAdjMutation.isPending || updateAdjMutation.isPending}
-                >
-                  {(addAdjMutation.isPending || updateAdjMutation.isPending) ? "Saving…" : adjEditId ? "Save Changes" : "Add Adjustment"}
-                </Button>
-              </DialogFooter>
-            </DialogContent>
-          </Dialog>
-        </div>
-      )}
+      {/* Batch 38 (owner decision 23 Nov 2026): the Bulk Pay and Manual Adjustments tabs were removed. Adjustments
+          already saved still count in every total and payslip; nothing new is added from here. */}
 
       {/* ── Upload History Tab ── */}
       {activeTab === "upload" && (

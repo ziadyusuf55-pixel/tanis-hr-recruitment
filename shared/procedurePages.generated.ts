@@ -285,6 +285,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "timeTracking.updateShift": ["/time-tracking"],
   "timeTracking.workedSummary": ["/clients/_","/time-tracking"],
   "violations.list": ["/adherence","/agent-profiles","/quality"],
+  "warnings.countFor": ["/operations/agents/_"],
   "warnings.delete": ["/operations/agents/_","/warnings"],
   "warnings.issue": ["/operations/agents/_","/warnings"],
   "warnings.list": ["/operations/agents/_"],

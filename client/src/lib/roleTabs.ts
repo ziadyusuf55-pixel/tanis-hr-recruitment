@@ -11,7 +11,7 @@
 export type AppRole =
   | "owner" | "admin"
   | "manager"
-  | "hr" | "ops_manager" | "team_lead" | "finance" | "bd"
+  | "hr" | "ops_manager" | "team_lead" | "finance" | "bd" | "it"
   | "user" | "viewer";
 
 // ── Path groups ──────────────────────────────────────────────────
@@ -34,6 +34,8 @@ export const ROLE_PATHS: Record<string, string[]> = {
   team_lead: ["/", ...OPERATIONS, ...HR_NO_MONEY, ...EXTRAS, "/business-development", "/my-profile", "/time-tracking"],
   finance: ["/", ...OPERATIONS, ...MONEY, "/coaching-admin", "/my-profile", "/time-tracking"],
   bd: ["/business-development", ...OPERATIONS, "/my-profile"],
+  // Batch 38 (owner decision 23 Nov 2026): IT is a label for a person, not a set of responsibilities.
+  it: ["/my-profile", "/management-aux"],
 };
 
 // ── Module groups for the Settings UI ────────────────────────────
@@ -123,13 +125,14 @@ export const ROLE_LABELS: Record<string, string> = {
   team_lead: "Team Lead",
   finance: "Finance",
   bd: "Business Dev",
+  it: "IT",
   user: "Unassigned",
   viewer: "No access",
 };
 
 /** Roles an owner can assign from Settings. */
 export const ASSIGNABLE_ROLES: AppRole[] = [
-  "owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "viewer",
+  "owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "viewer",
 ];
 
 /** Plain-English summary for Settings. */
@@ -142,6 +145,21 @@ export const ROLE_SUMMARY: Record<string, string> = {
   team_lead: "The pages ticked for them below",
   finance: "The pages ticked for them below",
   bd: "The pages ticked for them below",
+  it: "My Profile and Management AUX only, unless you tick more below",
   viewer: "Locked out",
   user: "Locked out — waiting for access",
+};
+
+/** Batch 38: names for the POSITION on an employee record (not the Hub role). "Admin" here is office support
+ *  staff with no Hub access; the powerful Hub role of the same internal name is shown as "System admin". */
+export const EMPLOYEE_TYPE_LABELS: Record<string, string> = {
+  agent: "Agent",
+  team_lead: "Team Lead",
+  manager: "Manager",
+  hr: "HR",
+  ops_manager: "Ops Manager",
+  finance: "Finance",
+  it: "IT",
+  office_admin: "Admin (office support)",
+  admin: "System admin",
 };

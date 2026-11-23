@@ -31,8 +31,9 @@ const limit = vi.fn();
 beforeEach(() => {
   vi.resetAllMocks();
   stored.mockResolvedValue([{ insertId: 1 }]);
-  limit.mockResolvedValue([]).mockResolvedValueOnce([{ waCandidateId: 7, waCrdts: "114000" }]);
-  const chain = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
+  // Batch 38: eligibility is "an agent who is not paid from the Apello file" (no campaign switch needed).
+  limit.mockResolvedValue([]).mockResolvedValueOnce([{ id: 5, traineeCode: "T-TEST", fullName: "Test", candidateId: 7, crdts: "114000", employeeType: "agent", isDemo: false, campaignName: "Quantum Sales", clientName: "Quantum", manualPayroll: false }]);
+  const chain = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), leftJoin: vi.fn().mockReturnThis(), orderBy: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
   vi.mocked(getDb).mockResolvedValue({ select: vi.fn(() => chain), insert: vi.fn(() => ({ values: stored })) } as never);
 });
 
@@ -53,8 +54,16 @@ describe("Batch 27 manual payroll server safeguards", () => {
       expect(stored).not.toHaveBeenCalled();
     });
   }
-  it("rejects unknown agents, missing campaigns and campaigns not flagged for manual payroll", async () => {
+  it("rejects unknown agents", async () => {
     limit.mockReset().mockResolvedValue([]);
+    await expect(caller().auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(stored).not.toHaveBeenCalled();
+  });
+  it("rejects an Apello agent, and anyone who is not an agent", async () => {
+    const row = { id: 5, traineeCode: "T-TEST", candidateId: 7, crdts: "114000", employeeType: "agent", isDemo: false, clientName: "Apello", manualPayroll: false };
+    limit.mockReset().mockResolvedValue([]).mockResolvedValueOnce([row]);
+    await expect(caller().auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    limit.mockReset().mockResolvedValue([]).mockResolvedValueOnce([{ ...row, clientName: "Quantum", employeeType: "team_lead" }]);
     await expect(caller().auth.createManualPayrollRecord(entry)).rejects.toMatchObject({ code: "BAD_REQUEST" });
     expect(stored).not.toHaveBeenCalled();
   });

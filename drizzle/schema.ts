@@ -22,7 +22,7 @@ export const users = mysqlTable("users", {
   name: text("name"),
   email: varchar("email", { length: 320 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
-  role: mysqlEnum("role", ["user", "admin", "owner", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "viewer"]).default("user").notNull(),
+  role: mysqlEnum("role", ["user", "admin", "owner", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "viewer", "it"]).default("user").notNull(),
   /** Hub JWTs issued BEFORE this instant are rejected — set by "revoke sessions" / password events. */
   sessionsRevokedAt: bigint("sessionsRevokedAt", { mode: "number" }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
@@ -555,7 +555,7 @@ export const workforceAgents = mysqlTable("workforce_agents", {
   dialerCredentials: varchar("dialerCredentials", { length: 500 }), // dialer/hub login credentials (admin fills manually)
   crdts: varchar("crdts", { length: 500 }),                         // CRDTS field — admin fills manually
   agentStatus: mysqlEnum("agentStatus", ["active", "inactive", "frozen", "resigned", "terminated", "blacklisted"]).default("active").notNull(),
-  employeeType: mysqlEnum("employeeType", ["agent", "team_lead", "manager", "hr", "ops_manager", "finance", "admin"]).default("agent").notNull(),
+  employeeType: mysqlEnum("employeeType", ["agent", "team_lead", "manager", "hr", "ops_manager", "finance", "admin", "it", "office_admin"]).default("agent").notNull(),
   openId: varchar("openId", { length: 255 }),   // links a Hub login to this employee record
   salarySettled: boolean("salarySettled").default(true).notNull(),   // false = former agent still owed pay → stays visible in Operations
   address: varchar("address", { length: 500 }),
