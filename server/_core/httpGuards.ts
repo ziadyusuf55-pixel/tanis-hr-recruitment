@@ -38,7 +38,7 @@ export function installBodyParsers(app: Express) {
 
 type UploadDeps = {
   resolveAgent: (req: Request) => Promise<{ traineeCode: string; mustChangePassword?: boolean } | null>;
-  authenticateStaff: (req: Request) => Promise<{ openId?: string | null } | null>;
+  authenticateStaff: (req: Request) => Promise<{ openId?: string | null; role?: string | null; permissions?: unknown } | null>;
   storagePut: (key: string, buf: Buffer, mime: string) => Promise<{ url: string }>;
 };
 
@@ -51,9 +51,16 @@ export function createDocUploadHandler(deps: UploadDeps) {
     try {
       // Auth: a live agent session OR a staff login. Anonymous uploads are refused.
       const agent = await deps.resolveAgent(req);
-      let staff: { openId?: string | null } | null = null;
+      let staff: { openId?: string | null; role?: string | null; permissions?: unknown } | null = null;
       if (!agent) { try { staff = await deps.authenticateStaff(req); } catch { staff = null; } }
       if (!agent && !staff) return fail(401, "Login required");
+      // Batch 33 (audit A12): a signed-in Hub identity is not enough. "user" (never assigned) and "viewer" (removed)
+      // have no access anywhere, and permissions = null means the owner revoked this login — same bar as the staff API.
+      if (!agent && staff) {
+        const assigned = !!staff.role && staff.role !== "user" && staff.role !== "viewer";
+        const revoked = staff.role !== "owner" && staff.permissions === null;
+        if (!assigned || revoked) { req.resume(); return fail(403, "Your account does not have access to upload files."); }
+      }
       if (agent?.mustChangePassword) return fail(403, "You must change your password before using the portal.");
       const ownerKey = agent ? agent.traineeCode : `staff-${staff?.openId ?? "unknown"}`;
 

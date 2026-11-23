@@ -289,7 +289,7 @@ describe("wiring that the fake database cannot exercise end to end", () => {
     expect(section("getAgentFullProfile:", "getMyOperationPlan:")).toContain("canSeeManagementPay(ctx.user?.role)");
     expect(section("profileFull: staffProcedure", "/** Everyone — agents AND management.")).toContain("personIsManagement");
     expect(section("getDashboard: staffProcedure", "// Per-row FINAL total")).toContain("hideManagementPayRows(ctx.user?.role, payroll)");
-    expect(section("deleteForMonth: adminProcedure", "// ─── Orientation Router")).toContain("hideManagementPayRows(ctx.user.role, allMonthRows)");
+    expect(section("deleteForMonth: adminProcedure", "// ─── Orientation Router")).toContain("hideManagementPayRows(ctx.user.role, allMonthRows, tx as never)"); // Batch 33: now inside the delete transaction
     expect(section("bulkGenerateCredentials: roleProcedure(\"manager\", \"hr\")", "forceDelete:")).toContain("_mgmtCodes?.has(agent.traineeCode)");
   });
 

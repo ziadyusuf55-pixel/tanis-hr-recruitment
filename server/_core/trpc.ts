@@ -1,6 +1,7 @@
 import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import { allowedDuringForcedPasswordChange } from "./policy";
+import { assertModuleAccess, moduleAccessAllowed, modulePermissionsEnforced } from "./modulePermissions";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
 
@@ -45,7 +46,7 @@ const requireUser = t.middleware(async ({ ctx, next }) => {
 });
 
 /** Default for every admin-side endpoint: logged in AND holds an assigned role. */
-const requireStaff = t.middleware(async ({ ctx, next }) => {
+const requireStaff = t.middleware(async ({ ctx, next, path }) => {
   if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
   if (!isStaff(ctx.user.role)) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Your account has not been given access yet. Ask an owner to assign your role." });
@@ -55,22 +56,24 @@ const requireStaff = t.middleware(async ({ ctx, next }) => {
   if (ctx.user.role !== "owner" && ctx.user.permissions === null) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
   }
+  assertModuleAccess(ctx.user, path); // Batch 33: page permissions are enforced here, not only in the menu
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
 /** owner / admin only. */
-const requireAdmin = t.middleware(async ({ ctx, next }) => {
+const requireAdmin = t.middleware(async ({ ctx, next, path }) => {
   if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
   if (!isFullAccess(ctx.user.role)) throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
   if (ctx.user.role !== "owner" && ctx.user.permissions === null) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
   }
+  assertModuleAccess(ctx.user, path); // Batch 33
   return next({ ctx: { ...ctx, user: ctx.user } });
 });
 
 /** Any of the listed roles (owner/admin always pass). */
 export function requireRole(...roles: HubRole[]) {
-  return t.middleware(async ({ ctx, next }) => {
+  return t.middleware(async ({ ctx, next, path }) => {
     if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
     const role = ctx.user.role as HubRole;
     if (!isFullAccess(role) && !roles.includes(role)) {
@@ -79,6 +82,7 @@ export function requireRole(...roles: HubRole[]) {
     if (role !== "owner" && ctx.user.permissions === null) {
       throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
     }
+    assertModuleAccess(ctx.user, path); // Batch 33
     return next({ ctx: { ...ctx, user: ctx.user } });
   });
 }
@@ -108,6 +112,15 @@ const requireAgentOrStaff = t.middleware(async ({ ctx, next, path }) => {
   }
   if (!staffOk && ctx.agent?.mustChangePassword && !allowedDuringForcedPasswordChange(path)) {
     throw new TRPCError({ code: "FORBIDDEN", message: PASSWORD_CHANGE_MSG });
+  }
+  // Batch 33: a staff login whose page permissions don't cover this procedure gets no STAFF standing here.
+  // With no agent session that is a refusal; with one, the call continues as the agent only.
+  if (staffOk && ctx.user && modulePermissionsEnforced() && !moduleAccessAllowed(ctx.user, path)) {
+    if (!ctx.agent) assertModuleAccess(ctx.user, path);
+    if (ctx.agent!.mustChangePassword && !allowedDuringForcedPasswordChange(path)) {
+      throw new TRPCError({ code: "FORBIDDEN", message: PASSWORD_CHANGE_MSG });
+    }
+    return next({ ctx: { ...ctx, user: null } });
   }
   return next({ ctx });
 });

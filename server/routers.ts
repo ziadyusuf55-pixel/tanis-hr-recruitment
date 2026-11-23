@@ -4444,23 +4444,28 @@ const payrollV2Router = router({
       // Batch 10 (FIN-12): a month that has money paid against it can't be deleted — that would erase paid
       // history and leave the payment ledger pointing at nothing. Unpaid rows (a bad import) still can.
       const { sql: sqlOp, inArray: inArr } = await import("drizzle-orm");
-      const allMonthRows = await db.select({ id: payrollRecords.id, paymentStatus: payrollRecords.paymentStatus, amountPaid: payrollRecords.amountPaid, workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode, crdts: payrollRecords.crdts })
-        .from(payrollRecords).where(eqOp(payrollRecords.month, input.month));
-      // Batch 31: an admin clears only the rows an admin can see. Management salaries stay unless HR / the owner deletes.
-      const monthRows = await (await import("./db")).hideManagementPayRows(ctx.user.role, allMonthRows);
-      const keptManagement = allMonthRows.length - monthRows.length;
-      const ids = monthRows.map(r => r.id);
-      const withMoney = monthRows.filter(r => r.paymentStatus === "paid" || (parseFloat(String(r.amountPaid ?? "0")) || 0) > 0).length;
-      const [ev] = ids.length ? await db.select({ c: sqlOp<number>`COUNT(*)` }).from(paymentEvents).where(inArr(paymentEvents.payrollRecordId, ids)) : [{ c: 0 }];
-      if (withMoney > 0 || Number(ev?.c ?? 0) > 0) {
-        throw new TRPCError({ code: "CONFLICT", message: `${input.month} has ${withMoney} row(s) with payments recorded. A month with payments can't be deleted — correct rows individually instead.` });
-      }
-      if (!ids.length) return { deleted: 0, keptManagement };
-      const result = keptManagement
-        ? await db.delete(payrollRecords).where(inArr(payrollRecords.id, ids))
-        : await db.delete(payrollRecords).where(eqOp(payrollRecords.month, input.month));
-      await auditEntry(ctx.user, "delete_payroll_month", "payroll", input.month, JSON.stringify({ deleted: affectedRows(result), keptManagement }));
-      return { deleted: affectedRows(result), keptManagement };
+      // Batch 33 (audit A04): the check and the delete are ONE transaction on locked rows. Payments lock the same
+      // payroll row first, so exactly one side wins: a payment that commits first is seen here and blocks the delete;
+      // a delete that locks first makes the waiting payment find no row. Only the verified ids are deleted — never
+      // "everything in the month", which could take rows that appeared after the check.
+      const outcome = await db.transaction(async (tx) => {
+        const allMonthRows = await tx.select({ id: payrollRecords.id, paymentStatus: payrollRecords.paymentStatus, amountPaid: payrollRecords.amountPaid, workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode, crdts: payrollRecords.crdts })
+          .from(payrollRecords).where(eqOp(payrollRecords.month, input.month)).orderBy(payrollRecords.id).for("update");
+        // Batch 31: an admin clears only the rows an admin can see. Management salaries stay unless HR / the owner deletes.
+        const monthRows = await (await import("./db")).hideManagementPayRows(ctx.user.role, allMonthRows, tx as never);
+        const keptManagement = allMonthRows.length - monthRows.length;
+        const ids = monthRows.map(r => r.id);
+        const withMoney = monthRows.filter(r => r.paymentStatus === "paid" || (parseFloat(String(r.amountPaid ?? "0")) || 0) > 0).length;
+        const [ev] = ids.length ? await tx.select({ c: sqlOp<number>`COUNT(*)` }).from(paymentEvents).where(inArr(paymentEvents.payrollRecordId, ids)) : [{ c: 0 }];
+        if (withMoney > 0 || Number(ev?.c ?? 0) > 0) {
+          throw new TRPCError({ code: "CONFLICT", message: `${input.month} has ${withMoney} row(s) with payments recorded. A month with payments can't be deleted — correct rows individually instead.` });
+        }
+        if (!ids.length) return { deleted: 0, keptManagement };
+        const result = await tx.delete(payrollRecords).where(inArr(payrollRecords.id, ids));
+        return { deleted: affectedRows(result), keptManagement };
+      });
+      if (outcome.deleted > 0) await auditEntry(ctx.user, "delete_payroll_month", "payroll", input.month, JSON.stringify(outcome));
+      return outcome;
     }),
 });
 // ─── Orientation Router ────────────────────────────────────────────────────────

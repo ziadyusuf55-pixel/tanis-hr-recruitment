@@ -10,6 +10,7 @@
     "check": "tsc --noEmit",
     "format": "prettier --write .",
     "test": "vitest run",
+    "gen:procedures": "tsx server/tools/genProcedurePages.ts",
     "db:migrate": "node scripts/migrate.mjs",
     "db:migrate:dry": "node scripts/migrate.mjs --dry-run",
     "db:baseline": "node scripts/migrate.mjs --baseline-through 0016",
@@ -86,7 +87,7 @@
     "vaul": "^1.1.2",
     "wouter": "^3.3.5",
     "xlsx": "npm:@e965/xlsx@^0.20.3",
-    "zod": "^4.6.5"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@builder.io/vite-plugin-jsx-loc": "^0.1.1",

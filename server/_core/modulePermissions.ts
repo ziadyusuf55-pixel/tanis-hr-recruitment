@@ -1,0 +1,62 @@
+/**
+ * Batch 33 (audit A02) — per-user page permissions are enforced on the SERVER, not only in the menu.
+ *
+ * Rule: a staff member with an explicit list of pages may call a procedure only if they may open at least one page
+ * that uses it. "Which page uses which procedure" is generated from the client source
+ * (shared/procedurePages.generated.ts — `pnpm gen:procedures`), so the server and the screens cannot disagree.
+ *
+ *  - owner: never restricted.                       - ["*"]: full access (the role check still applies).
+ *  - null: locked out — handled by the role guards. - undefined: legacy rows/tests → role check only, as before.
+ *  - procedures the signed-in shell uses (auth.me, notification counts, …) are never page-restricted.
+ *  - a procedure no staff page uses is judged by its ROUTER: the caller needs one page that uses that router.
+ *    A router no staff page touches at all (agent-portal only, public) is left to its role check.
+ *
+ * Emergency switch: MODULE_PERMISSIONS_ENFORCEMENT=off restores the previous behaviour (menu-only) without a deploy
+ * of new code. Every refusal is logged with role and procedure name only — never request data.
+ */
+import { TRPCError } from "@trpc/server";
+import { canAccessPath } from "../../client/src/lib/roleTabs";
+import { PROCEDURE_PAGES, SHARED_PROCEDURES } from "@shared/procedurePages.generated";
+
+export const MODULE_DENIED_MSG = "You don't have access to this section. Ask the owner to enable it for you in Settings.";
+
+const SHARED = new Set(SHARED_PROCEDURES);
+const ROUTER_PAGES = new Map<string, Set<string>>();
+for (const [procedure, pages] of Object.entries(PROCEDURE_PAGES)) {
+  const routerName = procedure.slice(0, procedure.indexOf("."));
+  if (!ROUTER_PAGES.has(routerName)) ROUTER_PAGES.set(routerName, new Set());
+  for (const p of pages) ROUTER_PAGES.get(routerName)!.add(p);
+}
+
+export function modulePermissionsEnforced(): boolean {
+  return String(process.env.MODULE_PERMISSIONS_ENFORCEMENT ?? "").toLowerCase() !== "off";
+}
+
+/** The pages that unlock this procedure, or null when it is not page-restricted. */
+export function pagesForProcedure(path: string): readonly string[] | null {
+  if (SHARED.has(path)) return null;
+  const own = PROCEDURE_PAGES[path];
+  if (own) return own;
+  const dot = path.indexOf(".");
+  const viaRouter = dot > 0 ? ROUTER_PAGES.get(path.slice(0, dot)) : undefined;
+  return viaRouter && viaRouter.size ? Array.from(viaRouter) : null;
+}
+
+/** Pure decision — exported for tests. */
+export function moduleAccessAllowed(user: { role?: string | null; permissions?: unknown }, path: string): boolean {
+  if (user.role === "owner") return true;
+  const perms = user.permissions;
+  if (!Array.isArray(perms)) return true;          // null is refused earlier by the role guards; undefined = legacy
+  const list = perms.filter((p): p is string => typeof p === "string");
+  if (list.includes("*")) return true;
+  const pages = pagesForProcedure(path);
+  if (!pages) return true;
+  return pages.some(page => canAccessPath(user.role, page, list));
+}
+
+export function assertModuleAccess(user: { role?: string | null; permissions?: unknown }, path: string): void {
+  if (!modulePermissionsEnforced()) return;
+  if (moduleAccessAllowed(user, path)) return;
+  console.warn(JSON.stringify({ level: "warn", event: "module_permission_denied", role: user.role ?? null, procedure: path }));
+  throw new TRPCError({ code: "FORBIDDEN", message: MODULE_DENIED_MSG });
+}

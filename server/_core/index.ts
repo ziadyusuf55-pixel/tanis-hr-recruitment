@@ -19,6 +19,7 @@ import { createHmac, timingSafeEqual, randomBytes } from "crypto";
 import { cycleKeyFor } from "./time";
 import { toDecimalHours, normalizeOtType, round2 } from "../../shared/hours";
 import { shouldRunHourlyJobs } from "./scheduler";
+import { installSafeConsole, safeErrorMessage } from "./safeError";
 
 function isPortAvailable(port: number): Promise<boolean> {
   return new Promise(resolve => {
@@ -262,6 +263,7 @@ function isAllowedOrigin(origin: string): boolean {
 }
 
 async function startServer() {
+  installSafeConsole(); // Batch 33 (A14): no console.error / console.warn may print a failed query's values
   const app = express();
   const server = createServer(app);
   if (TRUST_PROXY) app.set("trust proxy", 1);
@@ -1252,8 +1254,10 @@ async function startServer() {
       onError({ error, path }) {
         // Log message + path ONLY. The raw error object can carry the failed query's
         // parameters (bank numbers, national IDs) — those must never reach the logs.
+        // Batch 33 (A14): error.message of a failed query CONTAINS the bound values ("Failed query: … params: …"),
+        // so the message itself is reduced to a database error code before it is written.
         if (error.code === "INTERNAL_SERVER_ERROR") {
-          console.error(`[tRPC] ${path ?? "unknown"}: ${error.message}`);
+          console.error(`[tRPC] ${path ?? "unknown"}: ${safeErrorMessage(error.cause ?? error)}`);
         }
         // Sanitize: replace generic internal errors with a safe message
         if (error.code === "INTERNAL_SERVER_ERROR" && process.env.NODE_ENV === "production") {

@@ -7,6 +7,7 @@
  * action already happened; losing the trail must be loud, not fatal.
  */
 import { currentRequestId } from "./_core/requestContext";
+import { safeErrorMessage } from "./_core/safeError";
 
 export type AuditActor = { name?: string | null; openId?: string | null; role?: string | null } | null | undefined;
 export type AuditChange = { before?: unknown; after?: unknown };
@@ -31,7 +32,7 @@ function toJson(v: unknown): string | null {
 function reportFailure(action: string, targetId: string, err: unknown) {
   health.failures++;
   health.lastFailureAt = Date.now();
-  health.lastError = err instanceof Error ? err.message : String(err);
+  health.lastError = safeErrorMessage(err); // Batch 33 (A14): never the raw message — it can carry the audited values
   console.error(JSON.stringify({ level: "error", event: "audit_write_failed", action, targetId, requestId: currentRequestId(), error: health.lastError }));
   const hook = process.env.SLACK_MANAGEMENT_WEBHOOK || process.env.SLACK_ADMIN_WEBHOOK;
   if (hook && Date.now() - health.lastAlertAt > 10 * 60_000) {

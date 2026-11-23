@@ -52,7 +52,17 @@ export async function applyPayment(tx: Tx, recordId: number, action: PaymentActi
     // A key belongs to ONE action. Re-using it for a different action (or a different single-payment
     // amount) is refused loudly instead of being silently "replayed" — the money would otherwise vanish.
     const sameKind = existing.eventType === action.kind;
-    const sameAmount = action.kind !== "partial" || Math.abs(parseFloat(String(existing.amount)) - action.amount) < 0.005;
+    let sameAmount = action.kind !== "partial" || Math.abs(parseFloat(String(existing.amount)) - action.amount) < 0.005;
+    // Batch 33 (audit A06): a bulk payment is capped at what was owed, so its ledger amount is not the amount that
+    // was asked for. Work out what THIS request would have paid at that moment; if that differs from what was
+    // recorded, the instruction changed and must not be reported as a successful replay of the old one.
+    if (action.kind === "bulk_partial" && existing.owedAtEvent != null) {
+      const appliedThen = parseFloat(String(existing.amount)) || 0;
+      const paidBefore = (parseFloat(String(existing.totalPaidAfter)) || 0) - appliedThen;
+      const owedThen = parseFloat(String(existing.owedAtEvent)) || 0;
+      const wouldApply = Math.max(0, Math.min(paidBefore + action.amount, owedThen) - paidBefore);
+      sameAmount = Math.abs(r2(wouldApply) - r2(appliedThen)) < 0.005;
+    }
     if (!sameKind || !sameAmount) {
       throw new TRPCError({ code: "CONFLICT", message: "This payment key was already used for a different payment. Refresh the page and try again." });
     }
