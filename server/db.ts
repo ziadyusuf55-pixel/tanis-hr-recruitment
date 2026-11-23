@@ -111,6 +111,30 @@ export async function getUserByEmail(email: string) {
   return result[0] ?? undefined;
 }
 
+/** Batch 37 (Settings audit S01/S02): THE rule for attaching a Hub login to an employee record.
+ *  - the owner's login is never attached or re-roled from these paths;
+ *  - one login belongs to one employee: a login already linked to someone else is refused. */
+export async function assertLoginCanBeLinked(
+  login: { openId: string; role?: string | null; name?: string | null; email?: string | null },
+  traineeCode: string,
+  exec?: DbExec,
+  opts: { allowOwner?: boolean } = {},
+): Promise<void> {
+  const db = exec ?? await getDb();
+  if (!db) throw new Error("DB unavailable");
+  const { workforceAgents } = await import("../drizzle/schema");
+  const who = login.name || login.email || "That login";
+  if (login.role === "owner" && !opts.allowOwner) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: `${who} is an owner login. It can't be linked or given another role from here.` });
+  }
+  const others = await db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName })
+    .from(workforceAgents).where(eq(workforceAgents.openId, login.openId));
+  const other = others.find(o => o.traineeCode !== traineeCode);
+  if (other) {
+    throw new TRPCError({ code: "CONFLICT", message: `${who} is already linked to ${other.fullName || other.traineeCode}. Unlink that first.` });
+  }
+}
+
 /**
  * Promote an agent to a Hub role. Atomically:
  *  1. Revokes all agent-portal sessions (sessionRevokedAt = now)
@@ -131,6 +155,13 @@ export async function promoteAgentToHub(
   const { workforceAgents, agentCredentials } = await import("../drizzle/schema");
 
   const now = Date.now();
+
+  // Batch 37 (Settings audit S02): check the login BEFORE changing anything. This step used to set the role of
+  // whichever Hub user held the typed email — including the owner — and attach this employee to that login.
+  if (email) {
+    const target = await getUserByEmail(email);
+    if (target) await assertLoginCanBeLinked(target, traineeCode, db);
+  }
 
   // 1-4: Update the workforce agent record
   await db.update(workforceAgents)
@@ -197,6 +228,11 @@ export async function applyPendingHubPromotion(openId: string, email: string | n
     .limit(1);
 
   if (!pending) return;
+  // Batch 37 (S02): never re-role the owner, and never attach a second employee to a login that already has one.
+  const [login] = await db.select({ role: users.role }).from(users).where(eq(users.openId, openId)).limit(1);
+  if (!login || login.role === "owner") return;
+  const [taken] = await db.select({ traineeCode: workforceAgents.traineeCode }).from(workforceAgents).where(eq(workforceAgents.openId, openId)).limit(1);
+  if (taken) return;
 
   const role = pending.employeeType as "team_lead" | "manager" | "hr" | "ops_manager" | "finance" | "admin" | "agent";
   const hubRole = role === "agent" ? "user" : role;
@@ -4997,7 +5033,12 @@ type LeaveRequestRowInput = {
  * nothing to lock and keeps the plain check.)
  */
 export async function createLeaveRequestRow(input: LeaveRequestRowInput, exec?: DbExec) {
-  const lockOwner = (tx: DbExec) => tx.execute(sql`SELECT id FROM workforce_agents WHERE traineeCode = ${input.traineeCode} FOR UPDATE`);
+  // Batch 37 (A18): staff with no employee record request leave as "STAFF-<login id>". There is no workforce row to
+  // lock for them, so two simultaneous requests both passed the overlap check. Lock their login row instead.
+  const staffLogin = input.traineeCode.startsWith("STAFF-") ? input.traineeCode.slice("STAFF-".length) : null;
+  const lockOwner = (tx: DbExec) => staffLogin
+    ? tx.execute(sql`SELECT id FROM users WHERE openId = ${staffLogin} FOR UPDATE`)
+    : tx.execute(sql`SELECT id FROM workforce_agents WHERE traineeCode = ${input.traineeCode} FOR UPDATE`);
   if (exec) { await lockOwner(exec); return createLeaveRequestRowLocked(input, exec); }
   const pool = await getDb();
   if (!pool) throw new Error("DB unavailable");

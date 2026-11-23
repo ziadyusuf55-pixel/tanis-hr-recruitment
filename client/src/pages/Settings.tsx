@@ -718,6 +718,8 @@ export default function Settings() {
   const { data: admins, refetch } = trpc.adminAuth.list.useQuery();
 
   const { user } = useAuth();
+  // Batch 37 (S04): a change to a role's pages also reaches the people who already hold it, unless unticked.
+  const [applyExisting, setApplyExisting] = useState(true);
 
     // Central permissions: Google-login users + their roles
   const utilsRoles = trpc.useUtils();
@@ -729,7 +731,12 @@ export default function Settings() {
   });
   const { data: roleDefaults = [], refetch: refetchRoleDefaults } = trpc.auth.getRoleDefaults.useQuery(undefined, { retry: false });
   const updateRoleDefaultMutation = trpc.auth.updateRoleDefault.useMutation({
-    onSuccess: () => { refetchRoleDefaults(); toast.success("Role default updated"); },
+    onSuccess: (res) => {
+      refetchRoleDefaults();
+      utilsRoles.auth.listAppUsers.invalidate();
+      const n = (res as { updatedUsers?: number } | undefined)?.updatedUsers ?? 0;
+      toast.success(n > 0 ? `Role updated — ${n} ${n === 1 ? "person" : "people"} updated too` : "Role default updated");
+    },
     onError: (e: { message: string }) => toast.error(e.message),
   });
     const updatePermsMutation = trpc.auth.updateUserPermissions.useMutation({
@@ -813,19 +820,22 @@ export default function Settings() {
     <div className="max-w-3xl mx-auto space-y-8">
       <div>
         <h1 className="text-2xl font-bold tracking-tight">Settings</h1>
-        <p className="text-muted-foreground text-sm mt-1">Manage admin access, team leaders, and platform settings.</p>
+        <p className="text-muted-foreground text-sm mt-1">Who can sign in and what they can open, the team-leader list, API keys, integrations and login history.</p>
       </div>
-
-      {/* Central permissions — tab-level roles on Google-login users */}
-      <Card>
-        <CardHeader className="pb-4">
 
       {/* ── Role Access Defaults ─────────────────────────────── */}
       {(user as { role?: string } | null)?.role === "owner" && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-base">Role Access Defaults</CardTitle>
-            <p className="text-xs text-muted-foreground">Set the default modules each role gets when assigned. Changes apply to future role assignments, not existing users.</p>
+            <p className="text-xs text-muted-foreground">The pages each role gets when it is assigned.</p>
+            <label className="flex items-start gap-2 text-xs mt-2 cursor-pointer">
+              <input type="checkbox" className="mt-0.5" checked={applyExisting} onChange={(e) => setApplyExisting(e.target.checked)} />
+              <span>
+                <span className="font-medium">Also update everyone who already has the role.</span>{" "}
+                <span className="text-muted-foreground">A page you tick is added for them and a page you untick is removed. Extra pages you gave one person stay. People on full access are not changed.</span>
+              </span>
+            </label>
           </CardHeader>
           <CardContent>
             <div className="space-y-3">
@@ -837,7 +847,7 @@ export default function Settings() {
                   <details key={role} className="group border rounded-md px-3 py-2">
                     <summary className="text-sm font-medium cursor-pointer select-none flex items-center justify-between">
                       <span>{ROLE_LABELS[role] || role}</span>
-                      <span className="text-xs text-muted-foreground">{isWild ? "Full access" : perms.length + " paths"}</span>
+                      <span className="text-xs text-muted-foreground">{isWild ? "Full access" : perms.length + " pages"}</span>
                     </summary>
                     <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                       {MODULE_GROUPS.map((g) => {
@@ -853,7 +863,7 @@ export default function Settings() {
                               } else {
                                 next = perms.filter((p: string) => !(g.paths as readonly string[]).includes(p));
                               }
-                              updateRoleDefaultMutation.mutate({ role, permissions: next });
+                              updateRoleDefaultMutation.mutate({ role, permissions: next, applyToExisting: applyExisting });
                             }} />
                             {g.label}
                           </label>
@@ -871,7 +881,10 @@ export default function Settings() {
         </Card>
       )}
 
-<CardTitle className="text-base">Team Roles &amp; Access</CardTitle>
+      {/* Central permissions — tab-level roles on Google-login users */}
+      <Card>
+        <CardHeader className="pb-4">
+          <CardTitle className="text-base">Team Roles &amp; Access</CardTitle>
           <CardDescription className="text-sm mt-0.5">
             Control what each person can see. Set a role and everything outside it is hidden and blocked.
             People appear here after their first sign-in.
@@ -906,7 +919,7 @@ export default function Settings() {
                     </select>
                     <button
                       className="text-xs text-red-500 hover:text-red-700 px-2 py-1 rounded border border-red-200 hover:border-red-400 transition-colors"
-                      title="Revoke access — sets role to viewer (no access)"
+                      title="Remove access — no role and no pages. Assign a role again to restore."
                       onClick={() => { if (confirm(`Revoke access for ${u.name || u.email}?`)) removeUserMutation.mutate({ openId: u.openId }); }}
                     >Remove</button>
                   </div>
@@ -915,7 +928,7 @@ export default function Settings() {
                   <details className="mt-0.5 pl-1">
                     <summary className="text-xs text-primary cursor-pointer select-none">
                       Module access{" "}
-                      {u.permissions?.includes("*") ? "(full)" : u.permissions ? `(${u.permissions.length} paths)` : "(locked out)"}
+                      {u.permissions?.includes("*") ? "(full)" : u.permissions ? `(${u.permissions.length} pages)` : "(no access)"}
                     </summary>
                     <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-1.5">
                       {MODULE_GROUPS.map((g) => {
@@ -948,7 +961,6 @@ export default function Settings() {
                     </div>
                     <div className="flex gap-2 mt-2">
                       <button className="text-[10px] px-2 py-0.5 rounded border hover:bg-muted" onClick={() => updatePermsMutation.mutate({ openId: u.openId, permissions: ["*"] })}>Full Access</button>
-                      <button className="text-[10px] px-2 py-0.5 rounded border text-red-600 hover:bg-red-50" onClick={() => { if (confirm("Lock out " + (u.name || u.email) + "?")) updatePermsMutation.mutate({ openId: u.openId, permissions: null }); }}>Lock Out</button>
                     </div>
                   </details>
                 )}
@@ -1217,6 +1229,15 @@ function ManagementCard() {
     onSuccess: () => { utils.employees.list.invalidate(); toast.success("Login linked"); },
     onError: (e) => toast.error(e.message),
   });
+  const unlink = trpc.employees.unlinkLogin.useMutation({
+    onSuccess: () => { utils.employees.list.invalidate(); toast.success("Login unlinked"); },
+    onError: (e) => toast.error(e.message),
+  });
+  type Login = { openId: string; name: string | null; email: string | null };
+  const logins = appUsers as unknown as Login[];
+  const loginLabel = (u: Login) => `${u.name || "No name"} — ${u.email || "no email"}`;
+  // A login that already belongs to an employee is not offered again: one login, one employee.
+  const takenLogins = new Set((staff as { openId: string | null }[]).map(e => e.openId).filter(Boolean) as string[]);
 
   const [form, setForm] = useState({ fullName: "", email: "", phone: "", jobTitle: "", employeeType: "manager" });
 
@@ -1279,16 +1300,31 @@ function ManagementCard() {
                 </div>
                 <div className="flex items-center gap-2">
                   {e.openId ? (
-                    <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-100 rounded-full px-2 py-0.5">Login linked</span>
+                    <>
+                      <span className="text-[10px] font-semibold text-emerald-700 bg-emerald-100 rounded-full px-2 py-0.5">
+                        Linked: {(() => { const u = logins.find(x => x.openId === e.openId); return u ? loginLabel(u) : "a login that is no longer listed"; })()}
+                      </span>
+                      <button
+                        className="text-xs text-red-500 hover:text-red-700 px-2 py-1 rounded border border-red-200 hover:border-red-400"
+                        disabled={unlink.isPending}
+                        onClick={() => { if (confirm(`Unlink the login from ${e.fullName || e.alias}? They will no longer see this profile or its payslip under My Profile.`)) unlink.mutate({ traineeCode: e.traineeCode }); }}
+                      >Unlink</button>
+                    </>
                   ) : (
                     <select
-                      className="border rounded-md px-2 py-1.5 text-xs bg-background"
-                      defaultValue=""
-                      onChange={(ev) => { if (ev.target.value) link.mutate({ traineeCode: e.traineeCode, openId: ev.target.value }); }}
+                      className="border rounded-md px-2 py-1.5 text-xs bg-background max-w-[260px]"
+                      value=""
+                      onChange={(ev) => {
+                        const u = logins.find(x => x.openId === ev.target.value);
+                        if (!u) return;
+                        if (confirm(`Link this login to this employee?\n\nEmployee: ${e.fullName || e.alias}${e.email ? " (" + e.email + ")" : ""}\nLogin: ${loginLabel(u)}\n\nThat login will see and edit this employee's profile and see their payslip under My Profile. Check it is the same person.`)) {
+                          link.mutate({ traineeCode: e.traineeCode, openId: u.openId });
+                        }
+                      }}
                     >
                       <option value="">Link a login…</option>
-                      {(appUsers as { openId: string; name: string | null; email: string | null }[]).map(u => (
-                        <option key={u.openId} value={u.openId}>{u.name || u.email}</option>
+                      {logins.filter(u => !takenLogins.has(u.openId)).map(u => (
+                        <option key={u.openId} value={u.openId}>{loginLabel(u)}</option>
                       ))}
                     </select>
                   )}

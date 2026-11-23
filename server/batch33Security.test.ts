@@ -91,7 +91,10 @@ describe("A02 — page permissions are enforced by the server", () => {
   });
 
   it("the signed-in shell is never page-restricted, even with an empty list", () => {
-    for (const p of SHARED_PROCEDURES) expect(moduleAccessAllowed({ role: "team_lead", permissions: [] }, p)).toBe(true);
+    // Batch 37: a CHANGE is never exempt just because the page frame imports it — the portal lock needs Settings.
+    for (const p of SHARED_PROCEDURES) {
+      expect(moduleAccessAllowed({ role: "team_lead", permissions: [] }, p)).toBe(p !== "documents.setPortalLock");
+    }
   });
 
   it("a procedure no page uses is judged by its router; a router no staff page touches is left to its role check", () => {

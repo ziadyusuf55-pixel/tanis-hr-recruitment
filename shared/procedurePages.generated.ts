@@ -178,6 +178,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "employees.list": ["/settings"],
   "employees.myProfile": ["/my-profile"],
   "employees.profileFull": ["/agent-profiles"],
+  "employees.unlinkLogin": ["/settings"],
   "employees.updateMyProfile": ["/my-profile"],
   "exit.archive": ["/operations"],
   "exit.get": ["/agent-profiles","/operations"],

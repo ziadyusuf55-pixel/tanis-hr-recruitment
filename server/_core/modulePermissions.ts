@@ -20,9 +20,23 @@ import { PROCEDURE_PAGES, SHARED_PROCEDURES } from "@shared/procedurePages.gener
 
 export const MODULE_DENIED_MSG = "You don't have access to this section. Ask the owner to enable it for you in Settings.";
 
+/**
+ * Batch 37 (verification of 23 Nov 2026, A02) — hand-written rules that win over the generated map.
+ *  - A CHANGE is never exempt just because the page frame imports it: the portal lock belongs to Settings.
+ *  - A sensitive read that no page uses is listed here instead of inheriting "any page of its group".
+ */
+export const EXPLICIT_PAGES: Readonly<Record<string, readonly string[]>> = {
+  "documents.setPortalLock": ["/settings"],
+  "payrollV2.paymentHistory": ["/payroll", "/agent-profiles"],
+};
+/** Self-service calls (a person reading their OWN data). Allowed by their own page, but they never widen the
+ *  fallback of the group they live in — being allowed to see your own payslip says nothing about Payroll. */
+export const SELF_SERVICE_PROCEDURES: ReadonlySet<string> = new Set(["payrollV2.getMyStaffMonths", "payrollV2.getMyStaffRecord"]);
+
 const SHARED = new Set(SHARED_PROCEDURES);
 const ROUTER_PAGES = new Map<string, Set<string>>();
 for (const [procedure, pages] of Object.entries(PROCEDURE_PAGES)) {
+  if (SELF_SERVICE_PROCEDURES.has(procedure)) continue;
   const routerName = procedure.slice(0, procedure.indexOf("."));
   if (!ROUTER_PAGES.has(routerName)) ROUTER_PAGES.set(routerName, new Set());
   for (const p of pages) ROUTER_PAGES.get(routerName)!.add(p);
@@ -34,6 +48,8 @@ export function modulePermissionsEnforced(): boolean {
 
 /** The pages that unlock this procedure, or null when it is not page-restricted. */
 export function pagesForProcedure(path: string): readonly string[] | null {
+  const explicit = EXPLICIT_PAGES[path];
+  if (explicit) return explicit;
   if (SHARED.has(path)) return null;
   const own = PROCEDURE_PAGES[path];
   if (own) return own;

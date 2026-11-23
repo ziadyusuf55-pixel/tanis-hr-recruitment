@@ -136,7 +136,8 @@ describe("Batch 26 — role-default checkbox wiring", () => {
     const checkbox = roleDefaultsPanel?.match(/onChange=\{\(e\) => \{([\s\S]*?)\}\} \/>/)?.[1];
     expect(checkbox).toBeDefined();
     expect(checkbox).toMatch(/next = perms\.filter\(/);
-    expect(checkbox).toMatch(/updateRoleDefaultMutation\.mutate\(\{\s*role,\s*permissions:\s*next\s*\}\)/);
+    // Batch 37: the same computed array is saved, now with the "also update existing people" choice beside it.
+    expect(checkbox).toMatch(/updateRoleDefaultMutation\.mutate\(\{\s*role,\s*permissions:\s*next,\s*applyToExisting:\s*applyExisting\s*\}\)/);
     expect(checkbox).not.toMatch(/next\.length/);
     expect(checkbox).not.toMatch(/permissions:\s*\[\s*["']\*["']\s*\]/);
   });

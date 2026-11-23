@@ -38,7 +38,7 @@ function codeOwnership(owner: AnyMySqlColumn, code: AnyMySqlColumn, agent: Workf
 }
 
 /** Internal fallback ONLY: caller must have resolved a workforce row with blank CRDTS. */
-export async function getPayrollMonthsByWorkforceCode(agent: WorkforcePayrollIdentity): Promise<string[]> {
+export async function getPayrollMonthsByWorkforceCode(agent: WorkforcePayrollIdentity, opts: { strict?: boolean } = {}): Promise<string[]> {
   if (!validOwner(agent)) return [];
   try {
     const db = await getDb();
@@ -50,6 +50,7 @@ export async function getPayrollMonthsByWorkforceCode(agent: WorkforcePayrollIde
     return rows.map(row => row.month);
   } catch (error) {
     console.warn("[payroll] Workforce-code months unavailable", error);
+    if (opts.strict) throw error; // Batch 37 (R19): "could not load" must not look like "no payslips"
     return [];
   }
 }
@@ -58,6 +59,7 @@ export async function getPayrollMonthsByWorkforceCode(agent: WorkforcePayrollIde
 export async function getPayrollRecordByWorkforceCode(
   agent: WorkforcePayrollIdentity,
   month: string,
+  opts: { strict?: boolean } = {},
 ): Promise<(PayrollRecord & { adjustments: PayrollAdjustment[] }) | null> {
   if (!validOwner(agent)) return null;
   try {
@@ -83,6 +85,7 @@ export async function getPayrollRecordByWorkforceCode(
     return { ...record, adjustments };
   } catch (error) {
     console.warn("[payroll] Workforce-code record unavailable", error);
+    if (opts.strict) throw error;
     return null;
   }
 }

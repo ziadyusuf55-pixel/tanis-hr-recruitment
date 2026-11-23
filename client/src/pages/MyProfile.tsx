@@ -138,13 +138,18 @@ export default function MyProfile() {
 }
 
 function MyPayslipSection() {
-  const { data: months = [], isLoading: loadingMonths } = trpc.payrollV2.getMyStaffMonths.useQuery();
+  const monthsQuery = trpc.payrollV2.getMyStaffMonths.useQuery();
+  const { data: months = [], isLoading: loadingMonths } = monthsQuery;
   const [picked, setPicked] = useState<string | null>(null);
   const month = picked ?? (months as string[])[0] ?? null;
-  const { data: record, isLoading: loadingRecord } = trpc.payrollV2.getMyStaffRecord.useQuery(
+  const recordQuery = trpc.payrollV2.getMyStaffRecord.useQuery(
     { month: month ?? "" },
     { enabled: !!month },
   );
+  const { data: record, isLoading: loadingRecord } = recordQuery;
+  // Batch 37 (R19): "could not load" is shown as that, with a retry — never as "No payslips yet".
+  const failed = monthsQuery.isError || recordQuery.isError;
+  const retry = () => { if (monthsQuery.isError) void monthsQuery.refetch(); if (recordQuery.isError) void recordQuery.refetch(); };
   type Adj = { id?: number; type: string; label: string | null; amount: string | number | null };
   const r = record as (Record<string, string | number | null> & { adjustments?: Adj[] }) | null | undefined;
   const egp = (v: unknown) => `EGP ${num(v).toLocaleString("en-EG", { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
@@ -171,15 +176,21 @@ function MyPayslipSection() {
           <p className="text-xs text-muted-foreground">Only you can see this here. It is entered by HR.</p>
         </div>
         {(months as string[]).length > 0 && (
-          <select className="text-xs border rounded-md px-2 py-1 bg-background" value={month ?? ""} onChange={(e) => setPicked(e.target.value)}>
+          <select aria-label="Payslip month" className="text-xs border rounded-md px-2 py-1 bg-background" value={month ?? ""} onChange={(e) => setPicked(e.target.value)}>
             {(months as string[]).map((m) => <option key={m} value={m}>{monthLabel(m)}</option>)}
           </select>
         )}
       </div>
       {(loadingMonths || (!!month && loadingRecord)) && <p className="text-xs text-muted-foreground text-center py-2">Loading…</p>}
-      {!loadingMonths && (months as string[]).length === 0 && <p className="text-xs text-muted-foreground text-center py-2">No payslips yet.</p>}
-      {!loadingRecord && month && !r && (months as string[]).length > 0 && <p className="text-xs text-muted-foreground text-center py-2">No payslip for this month.</p>}
-      {r && (
+      {failed && (
+        <div role="alert" className="text-xs text-center py-2 space-y-2">
+          <p className="text-red-600">Your payslip could not be loaded. This is a loading problem, not a missing payslip.</p>
+          <Button size="sm" variant="outline" onClick={retry}>Try again</Button>
+        </div>
+      )}
+      {!failed && !loadingMonths && (months as string[]).length === 0 && <p className="text-xs text-muted-foreground text-center py-2">No payslips yet.</p>}
+      {!failed && !loadingRecord && month && !r && (months as string[]).length > 0 && <p className="text-xs text-muted-foreground text-center py-2">No payslip for this month.</p>}
+      {!failed && r && (
         <div>
           {line("Base salary", r.baseSalary)}
           {line("Overtime 1.5×", r.ot1x5Pay, "+")}

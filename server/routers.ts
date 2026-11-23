@@ -315,6 +315,9 @@ const authRouter = router({
     .input(z.object({
       role: z.string().min(1),
       permissions: z.array(z.string()),
+      /** Batch 37 (S04): also add the newly ticked pages to, and remove the unticked pages from, everyone who
+       *  already holds this role and has their own page list. People on full access are left alone. */
+      applyToExisting: z.boolean().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       if (ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner can change role defaults" });
@@ -330,8 +333,24 @@ const authRouter = router({
       } else {
         await db.insert(rolePermissionDefaults).values({ role: input.role, permissions: input.permissions });
       }
-      await auditEntry(ctx.user, "update_role_default", "role_default", input.role, JSON.stringify(input.permissions));
-      return { ok: true } as const;
+      let updatedUsers = 0;
+      if (input.applyToExisting && input.role !== "owner" && !input.permissions.includes("*")) {
+        const before = Array.isArray(existing?.permissions) ? (existing!.permissions as unknown[]).filter((p): p is string => typeof p === "string") : [];
+        const { changedPages, applyPageChange } = await import("./rolePages");
+        const change = changedPages(before, input.permissions);
+        if (change.added.length || change.removed.length) {
+          const { users } = await import("../drizzle/schema");
+          const holders = await db.select({ openId: users.openId, permissions: users.permissions }).from(users).where(eq(users.role, input.role as never));
+          for (const h of holders) {
+            const next = applyPageChange(h.permissions, change);
+            if (!next) continue;
+            await db.update(users).set({ permissions: next }).where(eq(users.openId, h.openId));
+            updatedUsers++;
+          }
+        }
+      }
+      await auditEntry(ctx.user, "update_role_default", "role_default", input.role, JSON.stringify({ permissions: input.permissions, applyToExisting: !!input.applyToExisting, updatedUsers }));
+      return { ok: true, updatedUsers } as const;
     }),
 
   /** Batch 24: owner sets per-user module access. */
@@ -440,7 +459,8 @@ const authRouter = router({
           .for("update")
           .limit(1);
         if (!_ruLocked) throw new TRPCError({ code: "NOT_FOUND", message: "User not found" });
-        await tx.update(users).set({ role: "viewer" }).where(eq(users.openId, input.openId));
+        // Batch 37 (S07): one meaning for "remove" — no role AND no page list, the same as choosing "No access".
+        await tx.update(users).set({ role: "viewer", permissions: null }).where(eq(users.openId, input.openId));
         await tx.update(_ruBd).set({ active: false }).where(eq(_ruBd.openId, input.openId));
       });
       await auditEntry(ctx.user, "remove_user", "user", input.openId, JSON.stringify({ hadRole: _ruTarget?.role ?? null, email: _ruTarget?.email ?? null }));
@@ -4293,7 +4313,7 @@ const payrollV2Router = router({
     const me = await ownWorkforceRowForLogin(ctx.user?.openId);
     if (!me) return [];
     if (me.crdts?.trim()) return getMyPayrollMonthsByCrdts(me.crdts, me.id);
-    return getPayrollMonthsByWorkforceCode(me);
+    return getPayrollMonthsByWorkforceCode(me, { strict: true });
   }),
   getMyStaffRecord: staffProcedure
     .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
@@ -4301,7 +4321,7 @@ const payrollV2Router = router({
       const me = await ownWorkforceRowForLogin(ctx.user?.openId);
       if (!me) return null;
       if (me.crdts?.trim()) return getMyPayrollRecordByCrdts(me.crdts, input.month, me.id);
-      return getPayrollRecordByWorkforceCode(me, input.month);
+      return getPayrollRecordByWorkforceCode(me, input.month, { strict: true });
     }),
   // Admin: get all payroll records for a specific agent by CRDTS
   getAgentPayrollHistory: roleProcedure("finance", "hr", "manager")
@@ -5184,18 +5204,55 @@ const employeesRouter = router({
       return { ok: true, traineeCode: code } as const;
     }),
 
-  /** Link a Hub login to an employee record, so they can edit their own profile. */
-  linkLogin: roleProcedure("hr", "manager")
-    .input(z.object({ traineeCode: z.string(), openId: z.string() }))
+  /** Link a Hub login to an employee record. Since Batch 36 the link decides whose profile AND payslip that login
+   *  sees, so (Batch 37, Settings audit S01) it is checked, confirmed and audited:
+   *  HR / owner / system admin only · the employee and the login must exist · one login ↔ one employee ·
+   *  an employee who already has a login must be unlinked first · an owner login only by an owner. */
+  linkLogin: roleProcedure("hr")
+    .input(z.object({ traineeCode: z.string().min(1), openId: z.string().min(1) }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb, assertLoginCanBeLinked } = await import("./db");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { workforceAgents, users } = await import("../drizzle/schema");
+      await db.transaction(async (tx) => {
+        const [emp] = await tx.select({ id: workforceAgents.id, fullName: workforceAgents.fullName, openId: workforceAgents.openId })
+          .from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).for("update").limit(1);
+        if (!emp) throw new TRPCError({ code: "NOT_FOUND", message: "Employee record not found." });
+        const [login] = await tx.select({ openId: users.openId, role: users.role, name: users.name, email: users.email })
+          .from(users).where(eq(users.openId, input.openId)).for("update").limit(1);
+        if (!login) throw new TRPCError({ code: "NOT_FOUND", message: "That login was not found." });
+        if (emp.openId && emp.openId !== input.openId) {
+          throw new TRPCError({ code: "CONFLICT", message: `${emp.fullName || input.traineeCode} already has a login linked. Unlink it first.` });
+        }
+        await assertLoginCanBeLinked(login, input.traineeCode, tx as never, { allowOwner: ctx.user?.role === "owner" });
+        await tx.update(workforceAgents).set({ openId: input.openId }).where(eq(workforceAgents.id, emp.id));
+        await auditEntry(ctx.user, "link_login", "agent", input.traineeCode, JSON.stringify({ employee: emp.fullName ?? null, loginEmail: login.email ?? null, loginName: login.name ?? null }));
+      });
+      return { ok: true } as const;
+    }),
+
+  /** Remove the link between an employee record and its Hub login (Batch 37). The login keeps its role. */
+  unlinkLogin: roleProcedure("hr")
+    .input(z.object({ traineeCode: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
       const { getDb } = await import("./db");
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { workforceAgents } = await import("../drizzle/schema");
-      await db.update(workforceAgents).set({ openId: input.openId })
-        .where(eq(workforceAgents.traineeCode, input.traineeCode));
-      return { ok: true } as const;
+      const { workforceAgents, users } = await import("../drizzle/schema");
+      const [emp] = await db.select({ id: workforceAgents.id, fullName: workforceAgents.fullName, openId: workforceAgents.openId })
+        .from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!emp) throw new TRPCError({ code: "NOT_FOUND", message: "Employee record not found." });
+      if (!emp.openId) return { ok: true, changed: false } as const;
+      const [login] = await db.select({ role: users.role, email: users.email }).from(users).where(eq(users.openId, emp.openId)).limit(1);
+      if (login?.role === "owner" && ctx.user?.role !== "owner") {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only an owner can unlink an owner login." });
+      }
+      await db.update(workforceAgents).set({ openId: null }).where(eq(workforceAgents.id, emp.id));
+      await auditEntry(ctx.user, "unlink_login", "agent", input.traineeCode, JSON.stringify({ employee: emp.fullName ?? null, loginEmail: login?.email ?? null }));
+      return { ok: true, changed: true } as const;
     }),
 
   /** The logged-in person's OWN employee record (null if their login isn't linked). */

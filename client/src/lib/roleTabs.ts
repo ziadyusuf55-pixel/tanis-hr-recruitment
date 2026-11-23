@@ -116,7 +116,7 @@ export function firstAllowedPath(role?: string | null, permissions?: string[] | 
 
 export const ROLE_LABELS: Record<string, string> = {
   owner: "Owner",
-  admin: "Admin",
+  admin: "System admin",
   manager: "Manager",
   hr: "HR",
   ops_manager: "Ops Manager",
@@ -135,13 +135,13 @@ export const ASSIGNABLE_ROLES: AppRole[] = [
 /** Plain-English summary for Settings. */
 export const ROLE_SUMMARY: Record<string, string> = {
   owner: "Everything — cannot be restricted",
-  admin: "Determined by module permissions below",
-  manager: "Determined by module permissions below",
-  hr: "Determined by module permissions below",
-  ops_manager: "Determined by module permissions below",
-  team_lead: "Determined by module permissions below",
-  finance: "Determined by module permissions below",
-  bd: "Determined by module permissions below",
+  admin: "Full technical access — passes every permission check. Give it rarely.",
+  manager: "The pages ticked for them below",
+  hr: "The pages ticked for them below",
+  ops_manager: "The pages ticked for them below",
+  team_lead: "The pages ticked for them below",
+  finance: "The pages ticked for them below",
+  bd: "The pages ticked for them below",
   viewer: "Locked out",
   user: "Locked out — waiting for access",
 };
