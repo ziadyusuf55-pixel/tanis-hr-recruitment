@@ -125,7 +125,7 @@ export default function Advances() {
                   {statusBadge(a.status)}
                   <Button size="sm" variant="outline" className="text-emerald-700 border-emerald-400 hover:bg-emerald-50 gap-1"
                     onClick={() => { setDeductCycle(""); setShowDeduct(a); }}>
-                    <CheckCircle2 className="w-3.5 h-3.5" /> Deduct
+                    <CheckCircle2 className="w-3.5 h-3.5" /> Mark deducted
                   </Button>
                   <Button size="sm" variant="ghost" className="text-red-500 hover:text-red-700"
                     onClick={() => { if (confirm(`Cancel advance of ${parseFloat(a.amountEgp).toLocaleString()} EGP for ${agentName(a)}?`)) cancelMut.mutate({ id: a.id }); }}>
@@ -241,7 +241,10 @@ export default function Advances() {
             </DialogHeader>
             <div className="py-3 space-y-3">
               <p className="text-sm">
-                Confirm deduction of <span className="font-semibold">{parseFloat(showDeduct.amountEgp).toLocaleString()} EGP</span> from <span className="font-semibold">{agentName(showDeduct)}</span>'s salary.
+                Mark the advance of <span className="font-semibold">{parseFloat(showDeduct.amountEgp).toLocaleString()} EGP</span> for <span className="font-semibold">{agentName(showDeduct)}</span> as deducted.
+              </p>
+              <p className="text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-2 py-1.5">
+                This is a tag only. It does not change payroll — make the deduction in Payroll yourself. Tagging it removes the alarm from the employee's payroll row.
               </p>
               <div>
                 <label className="text-xs font-medium text-muted-foreground block mb-1">Pay Cycle (YYYY-MM) *</label>
@@ -254,7 +257,7 @@ export default function Advances() {
               <Button
                 disabled={!/^\d{4}-\d{2}$/.test(deductCycle) || deductMut.isPending}
                 onClick={() => deductMut.mutate({ id: showDeduct.id, deductCycle })}>
-                {deductMut.isPending ? "Saving…" : "Confirm Deduction"}
+                {deductMut.isPending ? "Saving…" : "Mark as deducted"}
               </Button>
             </DialogFooter>
           </DialogContent>

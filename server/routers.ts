@@ -4207,12 +4207,28 @@ const payrollV2Router = router({
           // Legacy fallback for clients that only send lastKnownPaidAt
           throw new TRPCError({ code: "CONFLICT", message: "Record was updated by someone else — please refresh and try again." });
         }
-        // Auto-recalculate netPay if not explicitly set but other fields changed
-        if (!updates.netPay) {
-          const r = { ...cur, ...updates };
-          const n = (v: string | null) => parseFloat(String(v || "0")) || 0;
-          const calcNet = n(r.baseSalary) + n(r.ot1x5Pay) + n(r.ot2xPay) + n(r.ot3xPay) + n(r.coachingBonus) - n(r.totalDeductions);
-          updates.netPay = calcNet.toFixed(2);
+        // Batch 34 (audit A03, owner decision 23 Nov 2026): net pay is never taken on trust.
+        //   net = base + overtime pay + coaching bonus − deductions   (commission and adjustments are added on top)
+        //  - a part changed → the net must equal the formula; a net that is left out is calculated;
+        //  - only the net changed → it must equal the formula too;
+        //  - nothing that feeds the net changed → the stored net stays exactly as it was (an uploaded payroll file
+        //    may carry its own net, and editing e.g. the commission must not rewrite it).
+        // Anything else goes in as a labelled bonus or deduction, which is visible and audited.
+        {
+          const cents = (v: unknown) => Math.round((parseFloat(String(v ?? "0")) || 0) * 100);
+          const NET_PARTS = ["baseSalary", "ot1x5Pay", "ot2xPay", "ot3xPay", "coachingBonus", "totalDeductions"] as const;
+          const merged = { ...cur, ...updates } as Record<string, unknown>;
+          const formulaCents = cents(merged.baseSalary) + cents(merged.ot1x5Pay) + cents(merged.ot2xPay) + cents(merged.ot3xPay) + cents(merged.coachingBonus) - cents(merged.totalDeductions);
+          const curRow = cur as unknown as Record<string, unknown>;
+          const partChanged = NET_PARTS.some(k => k in updates && cents(updates[k]) !== cents(curRow[k]));
+          const netGiven = typeof updates.netPay === "string" && updates.netPay !== "";
+          const netCleared = "netPay" in updates && !netGiven;
+          const netChanged = netGiven && cents(updates.netPay) !== cents(cur.netPay);
+          if (netGiven && (partChanged || netChanged) && cents(updates.netPay) !== formulaCents) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: `Net pay (EGP ${(cents(updates.netPay) / 100).toFixed(2)}) doesn't match base + overtime + coaching bonus − deductions (EGP ${(formulaCents / 100).toFixed(2)}). Fix the amounts, or add the difference as a bonus or deduction.` });
+          }
+          if (!netGiven && (partChanged || netCleared)) updates.netPay = (formulaCents / 100).toFixed(2);
+          else if (!netGiven) delete updates.netPay;
         }
         // Audit 18 Nov 2026 (A05): same rule the commission screen already enforces. Money that has left is
         // never edited underneath: a PAID row is not editable, and a PART-paid row can't be lowered below
@@ -6832,125 +6848,7 @@ const integrationsRouter = router({
     }),
 });
 
-// ─── Trainer Salaries Router ─────────────────────────────────────────────────
-const trainerSalariesRouter = router({
-  // Agent: get own trainer salary
-  getForAgent: agentProcedure
-    .input(z.object({ month: z.string() }))
-    .query(async ({ input, ctx }) => {
-      const { getDb } = await import("./db");
-      const { trainerSalaries } = await import("../drizzle/schema");
-      const { eq, and } = await import("drizzle-orm");
-      const db = await getDb();
-      if (!db) return null;
-      const agent = await getWorkforceAgentByCode(ctx.agent.traineeCode);
-      const crdts = agent?.crdts || ctx.agent.traineeCode;
-      const rows = await db.select().from(trainerSalaries)
-        .where(and(eq(trainerSalaries.crdts, crdts), eq(trainerSalaries.month, input.month)))
-        .limit(1);
-      return rows[0] ?? null;
-    }),
-  /** Staff: view own salary history */
-  getMySalary: staffProcedure
-    .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/).optional() }))
-    .query(async ({ ctx, input }) => {
-      const openId = ctx.user?.openId;
-      if (!openId) return [];
-      const { getDb } = await import("./db");
-      const { trainerSalaries, workforceAgents } = await import("../drizzle/schema");
-      const { eq, and, desc } = await import("drizzle-orm");
-      const db = await getDb();
-      if (!db) return [];
-      // Find workforce record by openId to get crdts
-      const [agent] = await db.select({ crdts: workforceAgents.crdts, fullName: workforceAgents.fullName })
-        .from(workforceAgents).where(eq(workforceAgents.openId, openId));
-      if (!agent?.crdts) return [];
-      const where = input.month
-        ? and(eq(trainerSalaries.crdts, agent.crdts), eq(trainerSalaries.month, input.month))
-        : eq(trainerSalaries.crdts, agent.crdts);
-      return db.select({
-        id: trainerSalaries.id,
-        month: trainerSalaries.month,
-        salaryEgp: trainerSalaries.salaryEgp,
-        notes: trainerSalaries.notes,
-      }).from(trainerSalaries).where(where).orderBy(desc(trainerSalaries.month));
-    }),
-  getForMonth: roleProcedure("finance", "hr", "manager")
-    .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
-    .query(async ({ input }) => {
-      const { getDb } = await import("./db");
-      const db = await getDb();
-      if (!db) return [];
-      const { trainerSalaries } = await import("../drizzle/schema");
-      const { eq, asc } = await import("drizzle-orm");
-      return db.select().from(trainerSalaries)
-        .where(eq(trainerSalaries.month, input.month))
-        .orderBy(asc(trainerSalaries.trainerName));
-    }),
-
-  upsert: roleProcedure("finance", "hr", "manager")
-    .input(z.object({
-      id: z.number().optional(),
-      crdts: z.string().optional(),
-      trainerName: z.string().min(1),
-      month: z.string().regex(/^\d{4}-\d{2}$/),
-      salaryEgp: z.number().min(0),
-      notes: z.string().optional(),
-    }))
-    .mutation(async ({ input }) => {
-      const { getDb } = await import("./db");
-      const db = await getDb();
-      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { trainerSalaries } = await import("../drizzle/schema");
-      const { eq } = await import("drizzle-orm");
-      const now = Date.now();
-      const crdts = input.crdts?.trim() || null;
-      if (input.id) {
-        await db.update(trainerSalaries).set({
-          crdts,
-          trainerName: input.trainerName,
-          salaryEgp: String(input.salaryEgp),
-          notes: input.notes ?? null,
-          updatedAt: now,
-        }).where(eq(trainerSalaries.id, input.id));
-        return { id: input.id };
-      }
-      // One row per (crdts, month) when a CRDTS is given; per (name, month) otherwise. Never a silent duplicate.
-      const { and: andOp } = await import("drizzle-orm");
-      const [dup] = await db.select({ id: trainerSalaries.id }).from(trainerSalaries)
-        .where(crdts
-          ? andOp(eq(trainerSalaries.crdts, crdts), eq(trainerSalaries.month, input.month))
-          : andOp(eq(trainerSalaries.trainerName, input.trainerName), eq(trainerSalaries.month, input.month)))
-        .limit(1);
-      if (dup) {
-        await db.update(trainerSalaries).set({ crdts, trainerName: input.trainerName, salaryEgp: String(input.salaryEgp), notes: input.notes ?? null, updatedAt: now })
-          .where(eq(trainerSalaries.id, dup.id));
-        return { id: dup.id };
-      }
-      const [result] = await db.insert(trainerSalaries).values({
-        crdts,
-        trainerName: input.trainerName,
-        month: input.month,
-        salaryEgp: String(input.salaryEgp),
-        notes: input.notes ?? null,
-        createdAt: now,
-        updatedAt: now,
-      });
-      return { id: (result as { insertId: number }).insertId };
-    }),
-
-  delete: roleProcedure("finance", "hr", "manager")
-    .input(z.object({ id: z.number() }))
-    .mutation(async ({ ctx, input }) => {
-      const { getDb } = await import("./db");
-      const db = await getDb();
-      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { trainerSalaries } = await import("../drizzle/schema");
-      const { eq } = await import("drizzle-orm");
-      await db.delete(trainerSalaries).where(eq(trainerSalaries.id, input.id));
-      return { ok: true };
-    }),
-});
+// Trainer salaries were removed in Batch 34 (owner decision 23 Nov 2026). The table and its rows are kept.
 
 // ─── Commission Router ────────────────────────────────────────────────────────
 // ─── Payroll Adjustments Router ──────────────────────────────────────────────
@@ -9451,7 +9349,7 @@ const advancesRouter = router({
       return { ok: true } as const;
     }),
 
-  /** HR: mark an advance as deducted — creates the payroll deduction for that cycle in the same transaction. */
+  /** HR: TAG an advance as deducted. Tag only — it never creates a payroll deduction (owner decision 23 Nov 2026). */
   deduct: roleProcedure("hr", "finance", "manager")
     .input(z.object({
       id:          z.number().int().positive(),
@@ -9459,12 +9357,8 @@ const advancesRouter = router({
     }))
     .mutation(async ({ ctx, input }) => {
       const { deductAdvance } = await import("./db");
-      try {
-        await deductAdvance(input.id, input.deductCycle, ctx.user?.name ?? ctx.user?.email ?? "unknown");
-      } catch (e) {
-        const err = e as { code?: string; message?: string };
-        throw new TRPCError({ code: err.code === "CONFLICT" ? "CONFLICT" : err.code === "NOT_FOUND" ? "NOT_FOUND" : "INTERNAL_SERVER_ERROR", message: err.message ?? "Failed" });
-      }
+      // Batch 34: a tag only. Refusals (not found, already tagged, management staff) reach the user as written.
+      await deductAdvance(input.id, input.deductCycle, ctx.user?.name ?? ctx.user?.email ?? "unknown", ctx.user?.role);
       await auditEntry(ctx.user, "advance_deduct", "advance", String(input.id), JSON.stringify({ deductCycle: input.deductCycle }));
       return { ok: true } as const;
     }),
@@ -11449,7 +11343,6 @@ export const appRouter = router({
   integrations: integrationsRouter,
   commission: commissionRouter,
   adjustments: adjustmentsRouter,
-  trainerSalaries: trainerSalariesRouter,
   apiKeys: apiKeysRouter,
   bd: bdRouter,
   warnings: warningsRouter,

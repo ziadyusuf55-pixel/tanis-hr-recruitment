@@ -4775,45 +4775,30 @@ export async function listAdvances(traineeCode?: string) {
 }
 
 /**
- * Mark an advance as recovered. "Deducted" now MEANS deducted: in one transaction this
- * verifies the advance is still pending, inserts a payroll_adjustments deduction for the
- * chosen cycle (so finalPay actually drops), and flips the status. Never double-applies:
- * a non-pending advance is rejected.
+ * Tag an advance as deducted. Batch 34 (owner decision 23 Nov 2026): this is a TAG ONLY. It never creates a
+ * payroll deduction and never changes what anyone is owed or paid. A pending advance shows as an alarm on the
+ * employee's Payroll row; the person running payroll makes the deduction by hand and then tags the advance here,
+ * which clears the alarm. A non-pending advance is refused, so it cannot be tagged twice.
  */
-export async function deductAdvance(id: number, deductCycle: string, actorName: string) {
+export async function deductAdvance(id: number, deductCycle: string, actorName: string, actorRole?: string | null) {
+  void actorName;
   const db = await getDb();
   if (!db) throw new Error("DB unavailable");
-  const { agentAdvances, payrollAdjustments, workforceAgents } = await import("../drizzle/schema");
-  const { eq, sql: sqlOp } = await import("drizzle-orm");
+  const { agentAdvances, workforceAgents } = await import("../drizzle/schema");
   await db.transaction(async (tx) => {
     const [adv] = await tx.select().from(agentAdvances).where(eq(agentAdvances.id, id)).for("update").limit(1);
     if (!adv) throw new TRPCError({ code: "NOT_FOUND", message: "Advance not found" });
-    if (adv.status !== "pending") throw new TRPCError({ code: "CONFLICT", message: `Advance is already ${adv.status} — nothing to deduct.` });
-    // Adjustments are keyed by CRDTS. An agent with NO crdts has no payroll
-    // records at all, so a trainee-code-keyed adjustment would match NOTHING —
-    // the advance would read "deducted" while no payslip or paid total ever
-    // dropped. Refuse instead of lying.
-    const [wa] = await tx.select({ crdts: workforceAgents.crdts }).from(workforceAgents).where(eq(workforceAgents.traineeCode, adv.traineeCode)).limit(1);
-    const crdts = (wa?.crdts ?? "").split(",")[0]?.trim();
-    if (!crdts) {
-      throw Object.assign(
-        new Error(`${adv.traineeCode} has no CRDTS, so this deduction cannot reach any payroll record. Set the agent's CRDTS first, or settle the advance outside payroll and cancel it here.`),
-        { code: "BAD_REQUEST" },
-      );
-    }
-    await tx.insert(payrollAdjustments).values({
-      crdts, month: deductCycle, type: "deduction",
-      label: `Salary advance #${id} (${adv.issuedDate})`,
-      amount: adv.amountEgp, createdAt: Date.now(), createdBy: actorName,
-    });
+    if (adv.status !== "pending") throw new TRPCError({ code: "CONFLICT", message: `Advance is already ${adv.status}.` });
+    const [person] = adv.workforceAgentId != null
+      ? await tx.select({ id: workforceAgents.id }).from(workforceAgents).where(eq(workforceAgents.id, adv.workforceAgentId)).limit(1)
+      : await tx.select({ id: workforceAgents.id }).from(workforceAgents).where(eq(workforceAgents.traineeCode, adv.traineeCode)).limit(1);
+    // Management staff pay is handled by HR and the owner only (Batch 31) — that includes tagging their advances.
+    if (person) await assertManagementPayAllowed(actorRole, { workforceAgentId: person.id }, tx as unknown as DbExec);
     await tx.update(agentAdvances)
-      .set({ status: "deducted", deductCycle, deductedAt: Date.now(), updatedAt: Date.now() })
+      .set({ status: "deducted", deductCycle, deductedAt: Date.now(), updatedAt: Date.now(), workforceAgentId: adv.workforceAgentId ?? person?.id ?? null })
       .where(eq(agentAdvances.id, id));
-    void sqlOp;
   });
 }
-
-/** Cancel / write off an advance. Only a pending advance can be cancelled. */
 export async function cancelAdvance(id: number) {
   const db = await getDb();
   if (!db) throw new Error("DB unavailable");
