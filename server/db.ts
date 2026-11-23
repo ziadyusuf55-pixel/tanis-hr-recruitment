@@ -4980,7 +4980,7 @@ export async function cancelLeaveRequest(input: { id: number; cancelledBy: strin
   });
 }
 
-export async function createLeaveRequestRow(input: {
+type LeaveRequestRowInput = {
   traineeCode: string; requesterName?: string | null; startDate: string; endDate: string;
   days?: number; reason?: string | null; agentRequestId?: number | null;
   /** The EXACT dates requested (portal multi-date picker). When given, days =
@@ -4988,9 +4988,25 @@ export async function createLeaveRequestRow(input: {
    * 2 days, not 5. The dates themselves are validated and re-derive start/end,
    * so this is no more spoofable than the span: the dates ARE the request. */
   dates?: string[];
-}, exec?: DbExec) {
-  const db = exec ?? await getDb();
-  if (!db) throw new Error("DB unavailable");
+};
+/**
+ * Batch 35 (audit A18): the overlap check and the insert are ONE locked step per employee. Two submissions for the
+ * same person and date used to both read "no overlap" before either was saved. Every creation path comes through
+ * here: inside the caller's transaction when there is one, otherwise in its own. The employee's workforce row is the
+ * lock — the same row the time-tracking and payment paths serialize on. (A staff member with no workforce row has
+ * nothing to lock and keeps the plain check.)
+ */
+export async function createLeaveRequestRow(input: LeaveRequestRowInput, exec?: DbExec) {
+  const lockOwner = (tx: DbExec) => tx.execute(sql`SELECT id FROM workforce_agents WHERE traineeCode = ${input.traineeCode} FOR UPDATE`);
+  if (exec) { await lockOwner(exec); return createLeaveRequestRowLocked(input, exec); }
+  const pool = await getDb();
+  if (!pool) throw new Error("DB unavailable");
+  return pool.transaction(async (tx) => {
+    await lockOwner(tx as unknown as DbExec);
+    return createLeaveRequestRowLocked(input, tx as unknown as DbExec);
+  });
+}
+async function createLeaveRequestRowLocked(input: LeaveRequestRowInput, db: DbExec) {
   const { leaveRequests } = await import("../drizzle/schema");
   // Days are ALWAYS computed server-side — never trusted from a bare client
   // number (request 10 days, send days:1, burn 1 from balance).

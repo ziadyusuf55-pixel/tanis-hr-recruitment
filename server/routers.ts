@@ -5973,6 +5973,18 @@ const coachingRouter = router({
           uploadedAt: now,
         });
       }
+      // Batch 35 (audit A07): a session is identified by agent + date. Two rows for the same agent and date in ONE
+      // file used to be inserted twice (and both could be approved for a bonus). The file is refused instead, with
+      // the duplicates listed, so nothing is merged or dropped silently.
+      {
+        const seen = new Map<string, number>();
+        for (const r of rows) { const k = `${r.crdts}|${r.sessionDate}`; seen.set(k, (seen.get(k) ?? 0) + 1); }
+        const dups = Array.from(seen.entries()).filter(([, n]) => n > 1);
+        if (dups.length) {
+          const list = dups.slice(0, 10).map(([k, n]) => { const [c, d] = k.split("|"); return `${c} on ${d} (${n} rows)`; }).join("; ");
+          throw new TRPCError({ code: "BAD_REQUEST", message: `The file has more than one session for the same agent and date: ${list}${dups.length > 10 ? "; …" : ""}. Combine them into one row per agent per day (add the hours and the bonus) and upload again. Nothing was saved.` });
+        }
+      }
       // Re-upload safe: replace PENDING rows for the same (crdts, sessionDate); never
       // touch approved/rejected history, and skip incoming duplicates of approved rows.
       let inserted = 0, replaced = 0, skippedApproved = 0;
@@ -8694,18 +8706,24 @@ const leaveRouter = router({
 
       // Get policy: client-specific → global → LEAVE_DEFAULTS
       const { LEAVE_DEFAULTS } = await import("@shared/const");
-      let annualDays: number = LEAVE_DEFAULTS.annualTotal;
-      let casualDays: number = LEAVE_DEFAULTS.casualTotal;
-      let prorateEnabled = true;
-      let probationMonths = 0;
-      if (input.clientId) {
-        const [cp] = await db.select().from(leavePolicies).where(eq(leavePolicies.clientId, input.clientId)).limit(1);
-        if (cp) { annualDays = cp.annualDays; casualDays = cp.casualDays; prorateEnabled = cp.prorateEnabled; probationMonths = cp.probationMonths; }
-        else {
-          const [gp] = await db.select().from(leavePolicies).where(isNull2(leavePolicies.clientId)).limit(1);
-          if (gp) { annualDays = gp.annualDays; casualDays = gp.casualDays; prorateEnabled = gp.prorateEnabled; probationMonths = gp.probationMonths; }
-        }
-      }
+      // Batch 35 (audit A09): ONE rule for every employee, whether one client or all are seeded —
+      // their own client's policy, else the global policy, else the built-in defaults. (Seeding "all clients" used
+      // to skip even a saved global policy and hand everyone 21 / 6.)
+      type SeedPolicy = { annualDays: number; casualDays: number; prorateEnabled: boolean; probationMonths: number };
+      const builtIn: SeedPolicy = { annualDays: LEAVE_DEFAULTS.annualTotal, casualDays: LEAVE_DEFAULTS.casualTotal, prorateEnabled: true, probationMonths: 0 };
+      const allPolicies = await db.select().from(leavePolicies);
+      const globalPolicy: SeedPolicy = allPolicies.find(p => p.clientId == null) ?? builtIn;
+      const policyByClient = new Map<number, SeedPolicy>();
+      for (const p of allPolicies) if (p.clientId != null) policyByClient.set(p.clientId, p);
+      const allCampaigns = await db.select({ id: campaigns.id, clientId: campaigns.clientId }).from(campaigns);
+      const clientByCampaign = new Map(allCampaigns.map(c => [c.id, c.clientId]));
+      const policyFor = (campaignId: number | null | undefined): SeedPolicy => {
+        const clientId = input.clientId ?? (campaignId != null ? clientByCampaign.get(campaignId) ?? null : null);
+        return (clientId != null ? policyByClient.get(clientId) : undefined) ?? globalPolicy;
+      };
+      const headline = input.clientId ? policyFor(null) : globalPolicy;
+      const annualDays = headline.annualDays, casualDays = headline.casualDays, prorateEnabled = headline.prorateEnabled;
+      void isNull2;
 
       // Get agents — either for this client or all active agents
       let agentFilter = and(
@@ -8720,6 +8738,8 @@ const leaveRouter = router({
       const agents = await db.select({
         traineeCode: workforceAgents.traineeCode,
         createdAt: workforceAgents.createdAt,
+        joinDate: workforceAgents.joinDate,
+        campaignId: workforceAgents.campaignId,
       }).from(workforceAgents).where(agentFilter);
 
       let created = 0, updated = 0, skipped = 0;
@@ -8729,11 +8749,16 @@ const leaveRouter = router({
           .where(and(eq(leaveBalances.traineeCode, a.traineeCode), eq(leaveBalances.year, year))).limit(1);
         if (existing && !input.overwriteExisting) { skipped++; continue; }
 
-        // Proration: if the agent's createdAt is in the seed year, prorate based on remaining months
-        let proratedAnnual = annualDays;
-        let proratedCasual = casualDays;
-        if (prorateEnabled && a.createdAt) {
-          const joinDate = new Date(typeof a.createdAt === "number" ? a.createdAt : Number(a.createdAt));
+        // Proration: if the employee JOINED in the seed year, prorate on the remaining months. Batch 35 (A09): the
+        // employment date decides; the date the record was typed into the Hub is only a fallback when it is unknown
+        // (a long-serving employee imported this month keeps their full allowance).
+        const pol = policyFor(a.campaignId);
+        const probationMonths = pol.probationMonths;
+        let proratedAnnual = pol.annualDays;
+        let proratedCasual = pol.casualDays;
+        const startedAt = a.joinDate ?? a.createdAt;
+        if (pol.prorateEnabled && startedAt) {
+          const joinDate = new Date(typeof startedAt === "number" ? startedAt : Number(startedAt));
           if (joinDate.getFullYear() === year) {
             const joinMonth = joinDate.getMonth() + 1; // 1-based
             // Check probation: if probation months > remaining months, no leave eligible
@@ -8743,8 +8768,8 @@ const leaveRouter = router({
               proratedCasual = 0;
             } else {
               const eligibleMonths = remainingMonths - probationMonths;
-              proratedAnnual = Math.ceil(annualDays * eligibleMonths / 12);
-              proratedCasual = Math.ceil(casualDays * eligibleMonths / 12);
+              proratedAnnual = Math.ceil(pol.annualDays * eligibleMonths / 12);
+              proratedCasual = Math.ceil(pol.casualDays * eligibleMonths / 12);
             }
           }
         }
@@ -10122,6 +10147,10 @@ const timeTrackingRouter = router({
       return { ok: true };
     }),
 
+  // Batch 35 (audit A08): the supervisor-managed routes follow the SAME locked transitions as the agent's own
+  // clock: lock the employee row, check, write — so two supervisors (or a supervisor and the agent) cannot both
+  // clock in or both open a break; clocking out closes every open break; each action is audited.
+
   /** Management AUX: admin clocks in a mustLogAux agent. */
   mgmtAuxClockIn: opsWriteProcedure
     .input(z.object({ traineeCode: z.string().min(1) }))
@@ -10132,14 +10161,16 @@ const timeTrackingRouter = router({
       const { agentShifts, workforceAgents } = await import("../drizzle/schema");
       const { eq, and, isNull } = await import("drizzle-orm");
       const { ttDateKey } = await import("./_core/time");
-      // Verify the agent has mustLogAux
-      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
-      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
-      // Check for existing open shift
-      const [open] = await db.select({ id: agentShifts.id }).from(agentShifts).where(and(eq(agentShifts.traineeCode, input.traineeCode), isNull(agentShifts.clockOut))).limit(1);
-      if (open) throw new TRPCError({ code: "CONFLICT", message: "Agent already has an open shift." });
       const now = Date.now();
-      await db.insert(agentShifts).values({ traineeCode: input.traineeCode, workforceAgentId: await workforceIdByCode(db, input.traineeCode), date: ttDateKey(now), clockIn: now, createdAt: now });
+      await db.transaction(async (tx) => {
+        await lockAgentRow(tx as never, input.traineeCode);
+        const [wf] = await tx.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+        if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+        const [open] = await tx.select({ id: agentShifts.id }).from(agentShifts).where(and(eq(agentShifts.traineeCode, input.traineeCode), isNull(agentShifts.clockOut))).limit(1);
+        if (open) throw new TRPCError({ code: "CONFLICT", message: "Agent already has an open shift." });
+        await tx.insert(agentShifts).values({ traineeCode: input.traineeCode, workforceAgentId: await workforceIdByCode(tx, input.traineeCode), date: ttDateKey(now), clockIn: now, createdAt: now });
+      });
+      await auditEntry(ctx.user, "mgmt_aux_clock_in", "agent", input.traineeCode, JSON.stringify({ clockIn: now }));
       return { ok: true, clockIn: now };
     }),
 
@@ -10150,16 +10181,26 @@ const timeTrackingRouter = router({
       const { getDb } = await import("./db");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      const { agentShifts, workforceAgents } = await import("../drizzle/schema");
+      const { agentShifts, agentAuxLogs, workforceAgents } = await import("../drizzle/schema");
       const { eq, and, isNull, desc } = await import("drizzle-orm");
-      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
-      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
-      const [open] = await db.select({ id: agentShifts.id, clockIn: agentShifts.clockIn }).from(agentShifts).where(and(eq(agentShifts.traineeCode, input.traineeCode), isNull(agentShifts.clockOut))).orderBy(desc(agentShifts.clockIn)).limit(1);
-      if (!open) throw new TRPCError({ code: "NOT_FOUND", message: "No open shift to clock out." });
       const now = Date.now();
-      const durationMs = now - open.clockIn;
-      await db.update(agentShifts).set({ clockOut: now, durationMs }).where(eq(agentShifts.id, open.id));
-      return { ok: true, clockOut: now, durationMs };
+      const out = await db.transaction(async (tx) => {
+        await lockAgentRow(tx as never, input.traineeCode);
+        const [wf] = await tx.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+        if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+        const [open] = await tx.select({ id: agentShifts.id, clockIn: agentShifts.clockIn }).from(agentShifts).where(and(eq(agentShifts.traineeCode, input.traineeCode), isNull(agentShifts.clockOut))).orderBy(desc(agentShifts.clockIn)).limit(1);
+        if (!open) throw new TRPCError({ code: "NOT_FOUND", message: "No open shift to clock out." });
+        // Clocking out also ends every open break, exactly like the agent's own clock-out.
+        const openAux = await tx.select().from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), isNull(agentAuxLogs.endTime)));
+        for (const a of openAux) {
+          await tx.update(agentAuxLogs).set({ endTime: now, durationMs: Math.max(0, Math.min(now - a.startTime, AUX_MAX_OPEN_MS)) }).where(eq(agentAuxLogs.id, a.id));
+        }
+        const durationMs = Math.max(0, now - open.clockIn);
+        await tx.update(agentShifts).set({ clockOut: now, durationMs }).where(eq(agentShifts.id, open.id));
+        return { durationMs, closedBreaks: openAux.length };
+      });
+      await auditEntry(ctx.user, "mgmt_aux_clock_out", "agent", input.traineeCode, JSON.stringify({ clockOut: now, ...out }));
+      return { ok: true, clockOut: now, durationMs: out.durationMs };
     }),
 
   /** Management AUX: admin starts a break for a mustLogAux agent. */
@@ -10171,13 +10212,16 @@ const timeTrackingRouter = router({
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { agentAuxLogs, workforceAgents } = await import("../drizzle/schema");
       const { eq, and, isNull } = await import("drizzle-orm");
-      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
-      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
-      // Check for existing open AUX
-      const [openAux] = await db.select({ id: agentAuxLogs.id }).from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), isNull(agentAuxLogs.endTime))).limit(1);
-      if (openAux) throw new TRPCError({ code: "CONFLICT", message: "Agent already has an open break." });
       const now = Date.now();
-      await db.insert(agentAuxLogs).values({ traineeCode: input.traineeCode, workforceAgentId: await workforceIdByCode(db, input.traineeCode), auxType: input.auxType, startTime: now, note: `Managed by ${ctx.user?.name ?? ctx.user?.email ?? "admin"}`, createdAt: now });
+      await db.transaction(async (tx) => {
+        await lockAgentRow(tx as never, input.traineeCode);
+        const [wf] = await tx.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+        if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+        const [openAux] = await tx.select({ id: agentAuxLogs.id }).from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), isNull(agentAuxLogs.endTime))).limit(1);
+        if (openAux) throw new TRPCError({ code: "CONFLICT", message: "Agent already has an open break." });
+        await tx.insert(agentAuxLogs).values({ traineeCode: input.traineeCode, workforceAgentId: await workforceIdByCode(tx, input.traineeCode), auxType: input.auxType, startTime: now, note: `Managed by ${ctx.user?.name ?? ctx.user?.email ?? "admin"}`, createdAt: now });
+      });
+      await auditEntry(ctx.user, "mgmt_aux_start_break", "agent", input.traineeCode, JSON.stringify({ auxType: input.auxType, startTime: now }));
       return { ok: true, startTime: now };
     }),
 
@@ -10190,13 +10234,18 @@ const timeTrackingRouter = router({
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { agentAuxLogs, workforceAgents } = await import("../drizzle/schema");
       const { eq, and, isNull, desc } = await import("drizzle-orm");
-      const [wf] = await db.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
-      if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
-      const [openAux] = await db.select({ id: agentAuxLogs.id, startTime: agentAuxLogs.startTime }).from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), isNull(agentAuxLogs.endTime))).orderBy(desc(agentAuxLogs.startTime)).limit(1);
-      if (!openAux) throw new TRPCError({ code: "NOT_FOUND", message: "No open break to end." });
       const now = Date.now();
-      const durationMs = now - openAux.startTime;
-      await db.update(agentAuxLogs).set({ endTime: now, durationMs }).where(eq(agentAuxLogs.id, openAux.id));
+      const durationMs = await db.transaction(async (tx) => {
+        await lockAgentRow(tx as never, input.traineeCode);
+        const [wf] = await tx.select({ mustLogAux: workforceAgents.mustLogAux }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+        if (!wf?.mustLogAux) throw new TRPCError({ code: "BAD_REQUEST", message: "Agent is not flagged for management AUX." });
+        const [openAux] = await tx.select({ id: agentAuxLogs.id, startTime: agentAuxLogs.startTime }).from(agentAuxLogs).where(and(eq(agentAuxLogs.traineeCode, input.traineeCode), isNull(agentAuxLogs.endTime))).orderBy(desc(agentAuxLogs.startTime)).limit(1);
+        if (!openAux) throw new TRPCError({ code: "NOT_FOUND", message: "No open break to end." });
+        const d = Math.max(0, Math.min(now - openAux.startTime, AUX_MAX_OPEN_MS));
+        await tx.update(agentAuxLogs).set({ endTime: now, durationMs: d }).where(eq(agentAuxLogs.id, openAux.id));
+        return d;
+      });
+      await auditEntry(ctx.user, "mgmt_aux_end_break", "agent", input.traineeCode, JSON.stringify({ endTime: now, durationMs }));
       return { ok: true, endTime: now, durationMs };
     }),
 
@@ -10342,7 +10391,8 @@ const timeTrackingRouter = router({
         return count;
       }
 
-      const { leaveWorkingDaysInRange } = await import("./leaveDates");
+      const { leaveDatesOf } = await import("./leaveDates");
+      const { scheduledDates, dayByDayDeficit } = await import("./attendanceDeficit");
 
       const now = Date.now();
       const rowsOut = agents.map(agent => {
@@ -10363,7 +10413,14 @@ const timeTrackingRouter = router({
         // Only for a range that reaches the present: today's status says nothing about last month, when they may
         // well have been active (a past report must keep showing their real absences).
         const notScheduled = (agent.agentStatus === "frozen" || agent.agentStatus === "inactive") && input.to >= yesterdayKey;
-        const schedDays = notScheduled || schedTo < schedFrom ? 0 : countWorkingDays(schedFrom, schedTo, agent.offDay1, agent.offDay2, agent.traineeCode, agent.campaignId != null && weekdaysOnly.has(agent.campaignId));
+        // Batch 35 (A10/A13): the scheduled DAYS themselves, by the one calendar rule (campaign weekdays-only +
+        // one-week swaps). Leave and absence below are judged against exactly these days.
+        const campaignWeekdaysOnly = agent.campaignId != null && weekdaysOnly.has(agent.campaignId);
+        const schedList = notScheduled || schedTo < schedFrom ? [] : scheduledDates(schedFrom, schedTo, (date, dow) => {
+          if (campaignWeekdaysOnly && (dow === 0 || dow === 6)) return false;
+          return !isOffWithOverride({ traineeCode: agent.traineeCode, offDay1: agent.offDay1, offDay2: agent.offDay2 }, { date, dayOfWeek: dow }, __ovSummary);
+        });
+        const schedDays = schedList.length;
         const hadActivity = myShifts.length > 0 || myAux.length > 0;
         // Former agents with no scheduled days AND no activity in the range do not belong in this month's report.
         if (isFormer && schedDays === 0 && !hadActivity) return null;
@@ -10374,31 +10431,48 @@ const timeTrackingRouter = router({
         // Batch 6 item 2: only PAID leave (casual/annual) is PTO. Approved UNPAID leave is reported on its own
         // and, per the existing policy (unplanned = scheduled − worked − PTO), stays inside unplanned hours.
         const myLeaves = leavesByCode.get(agent.traineeCode) ?? [];
-        // PTO is counted over the same window as the schedule (future leave isn't "covering" anything yet).
-        const daysIn = (l: typeof myLeaves[number]) => schedTo < schedFrom ? 0 : leaveWorkingDaysInRange(l, schedFrom, schedTo, agent.offDay1, agent.offDay2);
-        const ptoDays = myLeaves.filter(l => l.leaveType !== "unpaid").reduce((s, l) => s + daysIn(l), 0);
-        const unpaidLeaveDays = myLeaves.filter(l => l.leaveType === "unpaid").reduce((s, l) => s + daysIn(l), 0);
-        const ptoHrs = Math.round(ptoDays * dailyHrsForPto * 100) / 100;
-        const unpaidLeaveHrs = Math.round(unpaidLeaveDays * dailyHrsForPto * 100) / 100;
+        // PTO is counted over the same window as the schedule (future leave isn't "covering" anything yet), and —
+        // Batch 35 (A10) — only on days the schedule itself counts as working days.
         const lateEarly = excCountByCode.get(agent.traineeCode) ?? 0;
         // Open (forgotten) shifts count at most one scheduled day, never days of phantom hours.
         const openCapMs = Math.max(1, dailyHrsForPto || 9) * 3600000;
-        const shiftMs = myShifts.reduce((acc, s) => acc + (s.clockOut ? Math.max(0, s.clockOut - s.clockIn) : Math.min(Math.max(0, now - s.clockIn), openCapMs)), 0);
+        const shiftDur = (s: typeof myShifts[number]) => s.clockOut ? Math.max(0, s.clockOut - s.clockIn) : Math.min(Math.max(0, now - s.clockIn), openCapMs);
+        const shiftMs = myShifts.reduce((acc, s) => acc + shiftDur(s), 0);
+        // Batch 35 (A13): productive time per DAY (the day the shift started), so a missed day is not hidden by
+        // hours worked on another day.
+        const shiftMsByDay = new Map<string, number>();
+        for (const s of myShifts) { const d = ttDateKeyFn(s.clockIn); shiftMsByDay.set(d, (shiftMsByDay.get(d) ?? 0) + shiftDur(s)); }
+        const auxMsByDay = new Map<string, number>();
         const auxByType: Record<string, number> = {};
         for (const log of myAux) {
           // An abandoned open AUX never counts more than one scheduled day (same cap as an open shift).
           const durMs = log.durationMs ?? (log.endTime != null ? Math.max(0, log.endTime - log.startTime) : Math.min(Math.max(0, now - log.startTime), openCapMs));
           if (durMs < AUX_MIN_DURATION_MS) continue; // skip accidental clicks
           auxByType[log.auxType] = (auxByType[log.auxType] ?? 0) + durMs;
+          const owner = (shiftsByCode.get(log.traineeCode) ?? []).find(s => log.startTime >= s.clockIn && log.startTime < (s.clockOut ?? Math.min(nowForAttr, s.clockIn + AUX_WINDOW_MS)));
+          const day = ttDateKeyFn(owner ? owner.clockIn : log.startTime);
+          auxMsByDay.set(day, (auxMsByDay.get(day) ?? 0) + durMs);
         }
+        const workedMsByDay = new Map<string, number>();
+        shiftMsByDay.forEach((ms, d) => workedMsByDay.set(d, Math.max(0, ms - (auxMsByDay.get(d) ?? 0))));
+        const perDay = dayByDayDeficit({
+          scheduled: schedList,
+          dailyHours: dailyHrsForPto,
+          workedMsByDay,
+          paidLeaveDates: myLeaves.filter(l => l.leaveType !== "unpaid").flatMap(l => leaveDatesOf(l)),
+          unpaidLeaveDates: myLeaves.filter(l => l.leaveType === "unpaid").flatMap(l => leaveDatesOf(l)),
+        });
+        const ptoHrs = Math.round(perDay.ptoDays * dailyHrsForPto * 100) / 100;
+        const unpaidLeaveHrs = Math.round(perDay.unpaidLeaveDays * dailyHrsForPto * 100) / 100;
         const totalAuxMs = Object.values(auxByType).reduce((a, b) => a + b, 0);
         const productiveMs = Math.max(0, shiftMs - totalAuxMs);
         const scheduledHrs = Math.round(parseDailyHours(agent.shiftHours) * schedDays * 100) / 100;
         const auxMinutes: Record<string, number> = {};
         for (const [type, ms] of Object.entries(auxByType)) auxMinutes[type] = Math.round((ms / 60000) * 100) / 100;
         const workedHrs = Math.round((productiveMs / 3600000) * 100) / 100;
-        // Unplanned = scheduled time not covered by work or approved leave (never negative).
-        const unplannedHrs = Math.max(0, Math.round((scheduledHrs - workedHrs - ptoHrs) * 100) / 100);
+        // Unplanned = for each scheduled day, the part not covered by that day's work or by paid leave.
+        // Summed day by day (owner decision 23 Nov 2026): work on another day never cancels a missed day.
+        const unplannedHrs = perDay.unplannedHours;
         const statusLabel = (() => {
           const base = agent.agentStatus ? agent.agentStatus.charAt(0).toUpperCase() + agent.agentStatus.slice(1) : "—";
           if (agent.agentStatus === "active" && agent.nestingStatus === "nesting") return "Active (training)";
