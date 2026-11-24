@@ -524,6 +524,10 @@ export const teams = mysqlTable("teams", {
   campaignId: int("campaignId"),
   minHeadcount: int("minHeadcount").notNull().default(1),
   notes: text("notes"),
+  /** Batch 39: the team's own team lead and weekly off days. Given to an agent when they join the team. */
+  teamLeader: varchar("teamLeader", { length: 255 }),
+  offDay1: int("offDay1"),                             // 0-6 (Sun-Sat)
+  offDay2: int("offDay2"),                             // 0-6 (Sun-Sat)
   isActive: boolean("isActive").notNull().default(true),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),

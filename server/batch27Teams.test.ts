@@ -198,7 +198,8 @@ describe("Batch 27 actual team-router authorization matrix", () => {
           await expect(result).resolves.toEqual([]);
           expect(getDb).toHaveBeenCalled();
         } else if (operation === "assignAgent") {
-          await expect(result).resolves.toEqual({ ok: true });
+          // Batch 39: the reply also lists what the agent inherited from the team (nothing here).
+          await expect(result).resolves.toEqual({ ok: true, inherited: [] });
           expect(updateWorkforceAgent).toHaveBeenCalledWith("T-27", { teamId: 27 });
           expect(writeAudit).toHaveBeenCalled();
         } else {
@@ -230,7 +231,7 @@ describe("Batch 27 actual team-router authorization matrix", () => {
     await expect(appRouter.createCaller(context("owner", null)).teams.list()).resolves.toEqual([]);
   });
   it("explicit null reaches the actual assignAgent handler as an unassign", async () => {
-    await expect(caller("hr").teams.assignAgent({ traineeCode: "T-27", teamId: null })).resolves.toEqual({ ok: true });
+    await expect(caller("hr").teams.assignAgent({ traineeCode: "T-27", teamId: null })).resolves.toEqual({ ok: true, inherited: [] });
     expect(updateWorkforceAgent).toHaveBeenCalledWith("T-27", { teamId: null });
   });
   it.each([27, null, undefined])("inactive restoration passes teamId %s through the validated update helper", async teamId => {

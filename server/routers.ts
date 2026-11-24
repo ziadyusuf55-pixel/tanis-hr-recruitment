@@ -11340,17 +11340,32 @@ const teamsRouter = router({
       const conditions = [];
       if (input?.clientId) conditions.push(eq(teams.clientId, input.clientId));
       if (input?.campaignId) conditions.push(eq(teams.campaignId, input.campaignId));
-      return db.select().from(teams).where(conditions.length ? and(...conditions) : undefined);
+      const where = conditions.length ? and(...conditions) : undefined;
+      try {
+        return await db.select().from(teams).where(where);
+      } catch (error) {
+        // Batch 39: the team lead / off-day columns are added by drizzle/0039. If the code is live before that
+        // statement has been run, keep Operations working with the columns the table already has.
+        if (!/teamLeader|offDay1|offDay2|Unknown column/i.test(String((error as { cause?: { message?: string }; message?: string })?.cause?.message ?? (error as Error)?.message ?? ""))) throw error;
+        const rows = await db.select({
+          id: teams.id, name: teams.name, clientId: teams.clientId, campaignId: teams.campaignId, minHeadcount: teams.minHeadcount,
+          notes: teams.notes, isActive: teams.isActive, createdAt: teams.createdAt, updatedAt: teams.updatedAt,
+        }).from(teams).where(where);
+        return rows.map(r => ({ ...r, teamLeader: null as string | null, offDay1: null as number | null, offDay2: null as number | null }));
+      }
     }),
   create: opsWriteProcedure
     .input(z.object({
       name: z.string().trim().min(1).max(255), clientId: z.number().int().positive().optional(),
       campaignId: z.number().int().positive(), minHeadcount: z.number().int().min(1).default(1),
       notes: z.string().max(5000).optional(),
+      teamLeader: z.string().trim().max(255).nullable().optional(),
+      offDay1: z.number().int().min(0).max(6).nullable().optional(), offDay2: z.number().int().min(0).max(6).nullable().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      (await import("./teamDefaults")).assertTeamOffDays(input.offDay1, input.offDay2);
       const { teams } = await import("../drizzle/schema");
       const created = await db.transaction(async tx => {
         const clientId = await teamCampaignOwner(tx, input.campaignId, input.clientId);
@@ -11365,6 +11380,8 @@ const teamsRouter = router({
       id: z.number().int().positive(), name: z.string().trim().min(1).max(255).optional(),
       clientId: z.number().int().positive().optional(), campaignId: z.number().int().positive().optional(),
       minHeadcount: z.number().int().min(1).optional(), notes: z.string().max(5000).optional(), isActive: z.boolean().optional(),
+      teamLeader: z.string().trim().max(255).nullable().optional(),
+      offDay1: z.number().int().min(0).max(6).nullable().optional(), offDay2: z.number().int().min(0).max(6).nullable().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       const db = await getDb();
@@ -11376,6 +11393,10 @@ const teamsRouter = router({
         if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Team not found" });
         const campaignId = input.campaignId ?? team.campaignId;
         if (!campaignId) throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign is required for a team" });
+        (await import("./teamDefaults")).assertTeamOffDays(
+          input.offDay1 !== undefined ? input.offDay1 : team.offDay1,
+          input.offDay2 !== undefined ? input.offDay2 : team.offDay2,
+        );
         const clientId = await teamCampaignOwner(tx, campaignId, input.clientId);
         const [linked] = await tx.select({ id: workforceAgents.id }).from(workforceAgents)
           .where(eq(workforceAgents.teamId, input.id)).for("update").limit(1);
@@ -11412,9 +11433,41 @@ const teamsRouter = router({
   assignAgent: opsWriteProcedure
     .input(z.object({ traineeCode: z.string().min(1), teamId: z.number().int().positive().nullable() }))
     .mutation(async ({ ctx, input }) => {
-      await updateWorkforceAgent(input.traineeCode, { teamId: input.teamId });
-      await auditEntry(ctx.user, "assign_agent_team", "team", String(input.teamId), input.traineeCode);
-      return { ok: true };
+      // Batch 39: joining a team brings the team's team lead and off days with it (when the team has them set).
+      let inherited: Record<string, unknown> = {};
+      if (input.teamId != null) {
+        const db = await getDb();
+        if (db) { // no database → nothing to inherit; the assignment below reports the real failure
+          const { eq } = await import("drizzle-orm");
+          const { teams } = await import("../drizzle/schema");
+          const [team] = await db.select({ teamLeader: teams.teamLeader, offDay1: teams.offDay1, offDay2: teams.offDay2 }).from(teams).where(eq(teams.id, input.teamId)).limit(1);
+          if (team) inherited = (await import("./teamDefaults")).agentChangesFromTeam(team);
+        }
+      }
+      await updateWorkforceAgent(input.traineeCode, { teamId: input.teamId, ...inherited });
+      await auditEntry(ctx.user, "assign_agent_team", "team", String(input.teamId), JSON.stringify({ traineeCode: input.traineeCode, inherited }));
+      return { ok: true, inherited: Object.keys(inherited) };
+    }),
+  /** Batch 39: give the team's team lead and off days to everyone already in the team. */
+  applyDefaults: opsWriteProcedure
+    .input(z.object({ id: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { eq } = await import("drizzle-orm");
+      const { teams, workforceAgents } = await import("../drizzle/schema");
+      const [team] = await db.select().from(teams).where(eq(teams.id, input.id)).limit(1);
+      if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Team not found" });
+      const changes = (await import("./teamDefaults")).agentChangesFromTeam(team);
+      if (Object.keys(changes).length === 0) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "This team has no team lead or off days set yet." });
+      }
+      const members = await db.select({ traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus })
+        .from(workforceAgents).where(eq(workforceAgents.teamId, input.id));
+      const current = members.filter(m => !["resigned", "terminated", "blacklisted"].includes(String(m.agentStatus ?? "")));
+      for (const m of current) await updateWorkforceAgent(m.traineeCode, changes);
+      await auditEntry(ctx.user, "apply_team_defaults", "team", String(input.id), JSON.stringify({ changes, agents: current.length }));
+      return { ok: true, updated: current.length };
     }),
 });
 
