@@ -11329,6 +11329,26 @@ async function teamCampaignOwner(tx: TeamTransaction, campaignId: number, suppli
   return campaign.clientId;
 }
 
+/** Batch 41: a team belongs to a CLIENT. Returns the client and the cleaned list of campaigns it works on —
+ *  every one of which must be a campaign of that client. `legacyCampaignId` only helps find the client. */
+async function teamOwner(tx: TeamTransaction, o: { clientId?: number | null; legacyCampaignId?: number | null; campaignIds?: unknown }) {
+  const { campaigns, clients } = await import("../drizzle/schema");
+  const { eq, inArray } = await import("drizzle-orm");
+  const { cleanCampaignIds } = await import("./teamAssignments");
+  let clientId = o.clientId ?? null;
+  if (o.legacyCampaignId) clientId = await teamCampaignOwner(tx, o.legacyCampaignId, o.clientId ?? undefined);
+  if (!clientId) throw new TRPCError({ code: "BAD_REQUEST", message: "A team needs a client" });
+  const [client] = await tx.select({ id: clients.id }).from(clients).where(eq(clients.id, clientId)).for("update").limit(1);
+  if (!client) throw new TRPCError({ code: "BAD_REQUEST", message: "Client not found" });
+  const campaignIds = cleanCampaignIds(o.campaignIds);
+  if (campaignIds.length) {
+    const found = await tx.select({ id: campaigns.id, clientId: campaigns.clientId }).from(campaigns).where(inArray(campaigns.id, campaignIds));
+    const ok = new Set(found.filter(c => c.clientId === clientId).map(c => c.id));
+    if (campaignIds.some(id => !ok.has(id))) throw new TRPCError({ code: "BAD_REQUEST", message: "Every campaign given to a team must belong to the team's client" });
+  }
+  return { clientId, campaignIds };
+}
+
 const teamsRouter = router({
   list: staffProcedure
     .input(z.object({ clientId: z.number().optional(), campaignId: z.number().optional() }).optional())
@@ -11346,18 +11366,20 @@ const teamsRouter = router({
       } catch (error) {
         // Batch 39: the team lead / off-day columns are added by drizzle/0039. If the code is live before that
         // statement has been run, keep Operations working with the columns the table already has.
-        if (!/teamLeader|offDay1|offDay2|Unknown column/i.test(String((error as { cause?: { message?: string }; message?: string })?.cause?.message ?? (error as Error)?.message ?? ""))) throw error;
+        if (!/teamLeader|offDay1|offDay2|campaignIds|Unknown column/i.test(String((error as { cause?: { message?: string }; message?: string })?.cause?.message ?? (error as Error)?.message ?? ""))) throw error;
         const rows = await db.select({
           id: teams.id, name: teams.name, clientId: teams.clientId, campaignId: teams.campaignId, minHeadcount: teams.minHeadcount,
           notes: teams.notes, isActive: teams.isActive, createdAt: teams.createdAt, updatedAt: teams.updatedAt,
         }).from(teams).where(where);
-        return rows.map(r => ({ ...r, teamLeader: null as string | null, offDay1: null as number | null, offDay2: null as number | null }));
+        return rows.map(r => ({ ...r, teamLeader: null as string | null, offDay1: null as number | null, offDay2: null as number | null, campaignIds: null as number[] | null }));
       }
     }),
   create: opsWriteProcedure
     .input(z.object({
       name: z.string().trim().min(1).max(255), clientId: z.number().int().positive().optional(),
-      campaignId: z.number().int().positive(), minHeadcount: z.number().int().min(1).default(1),
+      // Batch 41: a team belongs to the client. `campaignId` is the old single-campaign form, still accepted.
+      campaignId: z.number().int().positive().optional(), campaignIds: z.array(z.number().int().positive()).max(100).optional(),
+      minHeadcount: z.number().int().min(1).default(1),
       notes: z.string().max(5000).optional(),
       teamLeader: z.string().trim().max(255).nullable().optional(),
       offDay1: z.number().int().min(0).max(6).nullable().optional(), offDay2: z.number().int().min(0).max(6).nullable().optional(),
@@ -11368,8 +11390,9 @@ const teamsRouter = router({
       (await import("./teamDefaults")).assertTeamOffDays(input.offDay1, input.offDay2);
       const { teams } = await import("../drizzle/schema");
       const created = await db.transaction(async tx => {
-        const clientId = await teamCampaignOwner(tx, input.campaignId, input.clientId);
-        const [result] = await tx.insert(teams).values({ ...input, clientId });
+        const { clientId, campaignIds } = await teamOwner(tx, { clientId: input.clientId, legacyCampaignId: input.campaignId, campaignIds: input.campaignIds ?? (input.campaignId ? [input.campaignId] : []) });
+        const { campaignId: _legacy, ...rest } = input;
+        const [result] = await tx.insert(teams).values({ ...rest, clientId, campaignId: null, campaignIds });
         return { id: result.insertId, clientId };
       });
       await auditEntry(ctx.user, "create_team", "team", String(created.id), JSON.stringify({ ...input, clientId: created.clientId }));
@@ -11379,6 +11402,7 @@ const teamsRouter = router({
     .input(z.object({
       id: z.number().int().positive(), name: z.string().trim().min(1).max(255).optional(),
       clientId: z.number().int().positive().optional(), campaignId: z.number().int().positive().optional(),
+      campaignIds: z.array(z.number().int().positive()).max(100).optional(),
       minHeadcount: z.number().int().min(1).optional(), notes: z.string().max(5000).optional(), isActive: z.boolean().optional(),
       teamLeader: z.string().trim().max(255).nullable().optional(),
       offDay1: z.number().int().min(0).max(6).nullable().optional(), offDay2: z.number().int().min(0).max(6).nullable().optional(),
@@ -11391,20 +11415,25 @@ const teamsRouter = router({
       const values = await db.transaction(async tx => {
         const [team] = await tx.select().from(teams).where(eq(teams.id, input.id)).for("update").limit(1);
         if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Team not found" });
-        const campaignId = input.campaignId ?? team.campaignId;
-        if (!campaignId) throw new TRPCError({ code: "BAD_REQUEST", message: "Campaign is required for a team" });
         (await import("./teamDefaults")).assertTeamOffDays(
           input.offDay1 !== undefined ? input.offDay1 : team.offDay1,
           input.offDay2 !== undefined ? input.offDay2 : team.offDay2,
         );
-        const clientId = await teamCampaignOwner(tx, campaignId, input.clientId);
+        // Batch 41: the team stays with its client; its campaigns are a list. A team saved the old way (one campaign)
+        // keeps that campaign as its list until someone changes it.
+        const previousCampaigns = Array.isArray(team.campaignIds) ? team.campaignIds : (team.campaignId ? [team.campaignId] : []);
+        const { clientId, campaignIds } = await teamOwner(tx, {
+          clientId: input.clientId ?? team.clientId, legacyCampaignId: input.campaignId,
+          campaignIds: input.campaignIds ?? (input.campaignId ? [input.campaignId] : previousCampaigns),
+        });
+        const campaignId = null;
         const [linked] = await tx.select({ id: workforceAgents.id }).from(workforceAgents)
           .where(eq(workforceAgents.teamId, input.id)).for("update").limit(1);
-        if (linked && (campaignId !== team.campaignId || clientId !== team.clientId || input.isActive === false)) {
-          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Unassign all agents before moving or deactivating this team" });
+        if (linked && (clientId !== team.clientId || input.isActive === false)) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "Unassign all agents before moving this team to another client or deactivating it" });
         }
         const { id, ...rest } = input;
-        const update = { ...rest, campaignId, clientId };
+        const update = { ...rest, campaignId, clientId, campaignIds };
         await tx.update(teams).set(update).where(eq(teams.id, id));
         return update;
       });

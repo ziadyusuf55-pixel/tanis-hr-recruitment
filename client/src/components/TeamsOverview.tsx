@@ -1,21 +1,36 @@
 /**
- * Batch 39 (owner decision 23 Nov 2026) — campaigns side by side, each showing its teams and the weekly plan.
+ * Batch 41 (owner decision 24 Nov 2026) — the teams of a client, side by side.
  *
- * One card per campaign. Inside it, one row per team plus a "Tanis (default)" row for agents who are in the campaign
- * but in no team. Each row shows the team lead, the team's off days, how many agents it has against its minimum, and
- * how many are planned to work on each weekday. The weekday numbers come from weekly off days only — approved leave
- * and one-week swaps are in the full Operation Plan below, which opens when a row is tapped.
+ * A team belongs to the CLIENT (Tanis, HTG, MEM under Apello) and can be given several of the client's campaigns.
+ * One box per team. Tapping a box makes the whole page — Agents, Headcount Forecast, Operation Plan and Break
+ * Schedule — show that team only; tapping it again shows everyone.
+ *
+ * "Tanis" is the default team: every agent of the client who has not been put in another team. It needs no setup.
+ *
+ * The weekday numbers are agents planned to work from weekly off days alone; approved leave and one-week swaps are
+ * in the full Operation Plan.
  */
+import { Pencil, Plus } from "lucide-react";
+
 const DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
-export const DEFAULT_TEAM_NAME = "Tanis (default)";
+export const DEFAULT_TEAM_NAME = "Tanis";
 
 type OverviewAgent = { campaignId?: number | null; teamId?: number | null; offDay1?: number | null; offDay2?: number | null; teamLeader?: string | null };
-type OverviewTeam = { id: number; name: string; campaignId: number | null; minHeadcount: number; isActive: boolean; teamLeader?: string | null; offDay1?: number | null; offDay2?: number | null };
-type OverviewCampaign = { id: number; name: string; minHeadcount: number; workDays?: "all" | "weekdays" };
+export type OverviewTeam = {
+  id: number; name: string; clientId?: number | null; campaignId?: number | null; campaignIds?: number[] | null;
+  minHeadcount: number; isActive: boolean; teamLeader?: string | null; offDay1?: number | null; offDay2?: number | null;
+};
+type OverviewCampaign = { id: number; name: string };
 
 export function plannedPerWeekday(agents: ReadonlyArray<OverviewAgent>): number[] {
   return DAYS.map((_, day) => agents.filter(a => a.offDay1 !== day && a.offDay2 !== day).length);
+}
+
+/** The campaigns a team works on: its list, or the single campaign of a team saved before Batch 41. */
+export function teamCampaignIds(team: Pick<OverviewTeam, "campaignId" | "campaignIds">): number[] {
+  if (Array.isArray(team.campaignIds) && team.campaignIds.length) return team.campaignIds;
+  return team.campaignId ? [team.campaignId] : [];
 }
 
 function offDaysLabel(d1?: number | null, d2?: number | null): string {
@@ -23,7 +38,7 @@ function offDaysLabel(d1?: number | null, d2?: number | null): string {
   return days.length ? days.join(" + ") : "not set";
 }
 
-/** The most common team lead among a group of agents — used for the default row, which has no team record. */
+/** The most common team lead among a group of agents — for the default team, which has no record of its own. */
 function commonLead(agents: ReadonlyArray<OverviewAgent>): string | null {
   const counts = new Map<string, number>();
   for (const a of agents) if (a.teamLeader) counts.set(a.teamLeader, (counts.get(a.teamLeader) ?? 0) + 1);
@@ -32,96 +47,86 @@ function commonLead(agents: ReadonlyArray<OverviewAgent>): string | null {
   return sorted.length === 1 ? sorted[0]![0] : `${sorted[0]![0]} +${sorted.length - 1}`;
 }
 
-export function TeamsOverview({ campaigns, teams, agents, teamFilter, onPickTeam }: {
+export function TeamsOverview({ campaigns, teams, agents, teamFilter, onPickTeam, canWrite, onAddTeam, onEditTeam }: {
+  /** The client's campaigns. */
   campaigns: ReadonlyArray<OverviewCampaign>;
   teams: ReadonlyArray<OverviewTeam>;
-  /** Active, non-demo agents only. */
+  /** The client's active, non-demo agents. */
   agents: ReadonlyArray<OverviewAgent>;
   teamFilter: string;
   onPickTeam: (filter: string) => void;
+  canWrite: boolean;
+  onAddTeam: () => void;
+  onEditTeam: (team: OverviewTeam) => void;
 }) {
-  if (campaigns.length === 0) return null;
+  const active = teams.filter(t => t.isActive);
+  const inNoTeam = agents.filter(a => a.teamId == null || !active.some(t => t.id === a.teamId));
+  const campaignName = (id: number) => campaigns.find(c => c.id === id)?.name ?? null;
+  const boxes: Array<{ key: string; filter: string; name: string; lead: string | null; off: string; campaigns: string; count: number; min: number | null; planned: number[]; team: OverviewTeam | null }> = [
+    {
+      key: "none", filter: "none", name: DEFAULT_TEAM_NAME, lead: commonLead(inNoTeam), off: "per agent",
+      campaigns: "All campaigns", count: inNoTeam.length, min: null, planned: plannedPerWeekday(inNoTeam), team: null,
+    },
+    ...active.map(team => {
+      const members = agents.filter(a => a.teamId === team.id);
+      const names = teamCampaignIds(team).map(campaignName).filter((n): n is string => !!n);
+      return {
+        key: String(team.id), filter: String(team.id), name: team.name,
+        lead: team.teamLeader?.trim() || commonLead(members), off: offDaysLabel(team.offDay1, team.offDay2),
+        campaigns: names.length ? names.join(", ") : "No campaigns yet", count: members.length, min: team.minHeadcount,
+        planned: plannedPerWeekday(members), team,
+      };
+    }),
+  ];
   return (
     <div className="mb-4">
       <div className="flex items-baseline justify-between gap-2 mb-2">
-        <span className="text-xs font-semibold text-muted-foreground">Campaigns, teams and weekly plan</span>
-        <span className="text-[11px] text-muted-foreground">Numbers per day = agents planned to work, from weekly off days. Tap a team for its full plan.</span>
+        <span className="text-xs font-semibold text-muted-foreground">Teams</span>
+        <span className="text-[11px] text-muted-foreground">Tap a team to see only its agents, forecast, operation plan and break schedule. Tap again for everyone.</span>
       </div>
       <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-        {campaigns.map(campaign => {
-          const inCampaign = agents.filter(a => a.campaignId === campaign.id);
-          const campaignTeams = teams.filter(t => t.isActive && t.campaignId === campaign.id);
-          const noTeam = inCampaign.filter(a => a.teamId == null || !campaignTeams.some(t => t.id === a.teamId));
-          const weekend = (day: number) => campaign.workDays === "weekdays" && (day === 5 || day === 6);
-          const rows: Array<{ key: string; name: string; lead: string | null; off: string; count: number; min: number | null; planned: number[]; filter: string }> = [
-            ...campaignTeams.map(team => {
-              const members = inCampaign.filter(a => a.teamId === team.id);
-              return {
-                key: String(team.id), name: team.name, lead: team.teamLeader?.trim() || commonLead(members),
-                off: offDaysLabel(team.offDay1, team.offDay2), count: members.length, min: team.minHeadcount,
-                planned: plannedPerWeekday(members), filter: String(team.id),
-              };
-            }),
-          ];
-          if (noTeam.length > 0 || campaignTeams.length === 0) {
-            rows.push({
-              key: "none", name: DEFAULT_TEAM_NAME, lead: commonLead(noTeam), off: "per agent",
-              count: noTeam.length, min: campaignTeams.length === 0 ? campaign.minHeadcount : null,
-              planned: plannedPerWeekday(noTeam), filter: "none",
-            });
-          }
-          const total = plannedPerWeekday(inCampaign);
+        {boxes.map(box => {
+          const picked = teamFilter === box.filter;
           return (
-            <div key={campaign.id} className="rounded-xl border bg-card p-3">
-              <div className="flex items-center justify-between gap-2">
-                <p className="text-sm font-semibold truncate">{campaign.name}</p>
-                <span className={`text-xs font-medium ${inCampaign.length >= campaign.minHeadcount ? "text-muted-foreground" : "text-amber-600"}`}>
-                  {inCampaign.length} agents · min {campaign.minHeadcount}/day
-                </span>
+            <div key={box.key} role="button" tabIndex={0}
+              onClick={() => onPickTeam(picked ? "all" : box.filter)}
+              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onPickTeam(picked ? "all" : box.filter); } }}
+              className={`rounded-xl border p-3 cursor-pointer transition-colors ${picked ? "border-primary bg-primary/10" : "bg-card hover:bg-muted/50"}`}
+              aria-pressed={picked}>
+              <div className="flex items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold truncate">{box.name}</p>
+                  <p className={`text-xs ${box.min != null && box.count < box.min ? "text-amber-600" : "text-muted-foreground"}`}>
+                    {box.count} {box.count === 1 ? "agent" : "agents"}{box.min != null ? ` · min ${box.min}/day` : ""}
+                  </p>
+                </div>
+                {canWrite && box.team && (
+                  <button type="button" aria-label={`Edit team ${box.name}`} className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-background"
+                    onClick={(e) => { e.stopPropagation(); onEditTeam(box.team!); }}>
+                    <Pencil className="h-3.5 w-3.5" />
+                  </button>
+                )}
               </div>
-              <div className="mt-2 overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr className="text-[10px] text-muted-foreground">
-                      <th className="text-left font-medium py-1 pr-2">Team</th>
-                      {DAYS.map((d, i) => <th key={d} className={`font-medium px-1 text-center ${weekend(i) ? "opacity-40" : ""}`}>{d}</th>)}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {rows.map(row => {
-                      const active = teamFilter === row.filter;
-                      return (
-                        <tr key={row.key} className={`border-t cursor-pointer hover:bg-muted/50 ${active ? "bg-primary/10" : ""}`}
-                          onClick={() => onPickTeam(active ? "all" : row.filter)} title="Show this team's agents, forecast, operation plan and break schedule">
-                          <td className="py-1.5 pr-2 align-top">
-                            <p className="font-medium whitespace-nowrap">
-                              {row.name}{" "}
-                              <span className={row.min != null && row.count < row.min ? "text-amber-600" : "text-muted-foreground"}>
-                                · {row.count}{row.min != null ? `/${row.min}` : ""}
-                              </span>
-                            </p>
-                            <p className="text-[10px] text-muted-foreground whitespace-nowrap">TL: {row.lead ?? "not set"} · Off: {row.off}</p>
-                          </td>
-                          {row.planned.map((n, i) => (
-                            <td key={i} className={`px-1 text-center tabular-nums align-top pt-1.5 ${weekend(i) ? "opacity-40" : row.min != null && n < row.min ? "text-red-600 font-semibold" : ""}`}>{weekend(i) ? "–" : n}</td>
-                          ))}
-                        </tr>
-                      );
-                    })}
-                    {rows.length > 1 && (
-                      <tr className="border-t font-medium">
-                        <td className="py-1.5 pr-2">All teams</td>
-                        {total.map((n, i) => (
-                          <td key={i} className={`px-1 text-center tabular-nums ${weekend(i) ? "opacity-40" : n < campaign.minHeadcount ? "text-red-600" : ""}`}>{weekend(i) ? "–" : n}</td>
-                        ))}
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
+              <p className="text-[11px] text-muted-foreground mt-1.5">TL: {box.lead ?? "not set"} · Off: {box.off}</p>
+              <p className="text-[11px] text-muted-foreground truncate" title={box.campaigns}>Campaigns: {box.campaigns}</p>
+              <div className="mt-2 grid grid-cols-7 gap-1 text-center">
+                {box.planned.map((n, i) => (
+                  <div key={i} className="rounded bg-muted/60 py-1">
+                    <p className="text-[9px] text-muted-foreground leading-none">{DAYS[i]}</p>
+                    <p className={`text-xs tabular-nums font-medium leading-tight mt-0.5 ${box.min != null && n < box.min ? "text-red-600" : ""}`}>{n}</p>
+                  </div>
+                ))}
               </div>
             </div>
           );
         })}
+        {canWrite && (
+          <button type="button" onClick={onAddTeam}
+            className="rounded-xl border border-dashed border-primary/50 text-primary hover:bg-primary/5 p-3 min-h-[120px] inline-flex flex-col items-center justify-center gap-1 text-sm font-medium">
+            <Plus className="h-4 w-4" /> Add team
+            <span className="text-[11px] font-normal text-muted-foreground">e.g. HTG, MEM</span>
+          </button>
+        )}
       </div>
     </div>
   );

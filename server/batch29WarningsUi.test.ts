@@ -226,15 +226,16 @@ describe("Batch 29 Operations team filtering", () => {
     expect(picker).not.toContain("teamLeader");
   });
 
-  it("reuses the client-scoped teams query and restricts team choices to the selected campaign", () => {
+  it("reuses the client-scoped teams query and offers every active team of the client", () => {
     expect(operations).toContain('typeof clientFilter === "number" ? { clientId: clientFilter } : undefined');
     expect(operations.match(/trpc\.teams\.list\.useQuery/g)).toHaveLength(1);
     // Batch 32: inactive teams are no longer offered.
-    expect(operations).toContain('teamsList.filter(team => team.isActive && (selectedCampaignId === "all" || team.campaignId === selectedCampaignId)).map(team => (');
+    // Batch 41: a team belongs to the client and covers all its campaigns, so the campaign filter no longer hides it.
+    expect(operations).toContain('teamsList.filter(team => team.isActive).map(team => (');
   });
 
-  it("resets team selection when the client or campaign context changes", () => {
-    expect(operations).toContain('useEffect(() => { setTeamFilter("all"); }, [clientFilter, selectedCampaignId]);');
+  it("resets team selection when the client changes (a team spans the client's campaigns — Batch 41)", () => {
+    expect(operations).toContain('useEffect(() => { setTeamFilter("all"); }, [clientFilter]);');
     expect(operations).toContain('const [teamFilter, setTeamFilter] = useState<string>("all")');
   });
 

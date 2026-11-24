@@ -99,16 +99,17 @@ describe("Batch 27 assertTeamAssignment", () => {
   it("rejects inactive teams, even when campaign and client match", () => {
     expect(() => assertTeamAssignment({ ...team, isActive: false }, 10, 4)).toThrow(expect.objectContaining({ code: "BAD_REQUEST", message: "Team is inactive" }));
   });
-  it.each([
-    [11, 4], [10, 5], [11, 5], [null, 4], [undefined, 4], [0, 4],
-    [10, null], [10, undefined],
-  ])("rejects incompatible campaign %s / client %s", (campaignId, clientId) => {
+  // Batch 41 (owner decision 24 Nov 2026): a team belongs to the CLIENT and holds agents from any of its campaigns.
+  it.each([[11, 4], [null, 4], [undefined, 4], [0, 4]])("accepts any campaign of the team's client: campaign %s / client %s", (campaignId, clientId) => {
+    expect(() => assertTeamAssignment(team, campaignId, clientId)).not.toThrow();
+  });
+  it.each([[10, 5], [11, 5], [10, null], [10, undefined]])("rejects another client: campaign %s / client %s", (campaignId, clientId) => {
     expect(() => assertTeamAssignment(team, campaignId, clientId)).toThrow(expect.objectContaining({
-      code: "BAD_REQUEST", message: "Agent and team must belong to the same campaign and client",
+      code: "BAD_REQUEST", message: "Agent and team must belong to the same client",
     }));
   });
-  it("rejects an orphan team without a campaign", () => {
-    expect(() => assertTeamAssignment({ ...team, campaignId: null }, 10, 4)).toThrow(expect.objectContaining({ code: "BAD_REQUEST" }));
+  it("accepts a client-level team that has no single campaign", () => {
+    expect(() => assertTeamAssignment({ ...team, campaignId: null }, 10, 4)).not.toThrow();
   });
 });
 
@@ -117,11 +118,13 @@ describe("Batch 27 nextTeamId", () => {
   it.each([{}, { campaignId: 10 }, { teamId: undefined }, { campaignId: 10, teamId: undefined }])("retains team for an unchanged campaign: %j", change => {
     expect(nextTeamId(previous, change)).toBe(27);
   });
-  it("clears the stale team when moving campaigns and team is omitted", () => {
-    expect(nextTeamId(previous, { campaignId: 11 })).toBeNull();
+  // Batch 41: a team covers the whole client, so a change of campaign keeps it (the save drops it only when the
+  // new campaign is under another client).
+  it("keeps the team when moving campaigns and team is omitted", () => {
+    expect(nextTeamId(previous, { campaignId: 11 })).toBe(27);
   });
-  it("also clears on transfer when teamId is explicitly undefined", () => {
-    expect(nextTeamId(previous, { campaignId: 11, teamId: undefined })).toBeNull();
+  it("also keeps it on transfer when teamId is explicitly undefined", () => {
+    expect(nextTeamId(previous, { campaignId: 11, teamId: undefined })).toBe(27);
   });
   it.each([{}, { campaignId: 10 }, { campaignId: 11 }])("explicit null unassigns, including during transfer: %j", change => {
     expect(nextTeamId(previous, { ...change, teamId: null })).toBeNull();
@@ -136,7 +139,7 @@ describe("Batch 27 nextTeamId", () => {
   it("does not mutate the existing record or submitted patch", () => {
     const record = Object.freeze({ ...previous });
     const change = Object.freeze({ campaignId: 11 });
-    expect(nextTeamId(record, change)).toBeNull();
+    expect(nextTeamId(record, change)).toBe(27);
     expect(record).toEqual(previous);
     expect(change).toEqual({ campaignId: 11 });
   });
@@ -157,7 +160,6 @@ describe("Batch 27 database assignment validation (in-memory reads)", () => {
   it.each([
     { name: "missing team", rows: [], campaign: [{ clientId: 4 }], code: "NOT_FOUND" },
     { name: "inactive team", rows: [{ ...team, isActive: false }], campaign: [{ clientId: 4 }], code: "BAD_REQUEST" },
-    { name: "different campaign", rows: [{ ...team, campaignId: 11 }], campaign: [{ clientId: 4 }], code: "BAD_REQUEST" },
     { name: "different client", rows: [team], campaign: [{ clientId: 5 }], code: "BAD_REQUEST" },
     { name: "missing campaign", rows: [team], campaign: [], code: "BAD_REQUEST" },
   ])("rejects $name without a write", async ({ rows, campaign, code }) => {
@@ -253,10 +255,27 @@ describe("Batch 27 actual team-router authorization matrix", () => {
 
 describe("Batch 27 team ownership and all-reference deletion guard", () => {
   it("derives client ownership from the selected campaign when creating", async () => {
-    const db = memoryDb([{ id: 10, clientId: 4 }], [{ id: 4 }]);
+    // Batch 41: the campaign only identifies the client; the team is saved under the client with a campaign LIST.
+    const db = memoryDb([{ id: 10, clientId: 4 }], [{ id: 4 }], [{ id: 4 }], [{ id: 10, clientId: 4 }]);
     useDb(db);
     await expect(caller("hr").teams.create({ name: "  Team 27  ", campaignId: 10 })).resolves.toEqual({ id: 27 });
-    expect(db.insertValues).toHaveBeenCalledWith({ name: "Team 27", campaignId: 10, clientId: 4, minHeadcount: 1 });
+    expect(db.insertValues).toHaveBeenCalledWith({ name: "Team 27", campaignId: null, campaignIds: [10], clientId: 4, minHeadcount: 1 });
+  });
+  it("creates a client-level team with several campaigns, and refuses a campaign of another client", async () => {
+    let db = memoryDb([{ id: 4 }], [{ id: 10, clientId: 4 }, { id: 11, clientId: 4 }]);
+    useDb(db);
+    await expect(caller("hr").teams.create({ name: "HTG", clientId: 4, campaignIds: [10, 11] })).resolves.toEqual({ id: 27 });
+    expect(db.insertValues).toHaveBeenCalledWith({ name: "HTG", campaignId: null, campaignIds: [10, 11], clientId: 4, minHeadcount: 1 });
+    db = memoryDb([{ id: 4 }], [{ id: 10, clientId: 4 }, { id: 99, clientId: 5 }]);
+    useDb(db);
+    await expect(caller("hr").teams.create({ name: "HTG", clientId: 4, campaignIds: [10, 99] })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.insert).not.toHaveBeenCalled();
+  });
+  it("a team needs a client", async () => {
+    const db = memoryDb();
+    useDb(db);
+    await expect(caller("hr").teams.create({ name: "HTG" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    expect(db.insert).not.toHaveBeenCalled();
   });
   it.each([
     { name: "missing campaign", campaign: [], client: [], clientId: 4 },
@@ -271,27 +290,32 @@ describe("Batch 27 team ownership and all-reference deletion guard", () => {
     expect(writeAudit).not.toHaveBeenCalled();
   });
   it.each([
-    { name: "moving campaign", patch: { campaignId: 11 }, campaign: { id: 11, clientId: 4 } },
-    { name: "deactivating", patch: { isActive: false }, campaign: { id: 10, clientId: 4 } },
-    { name: "moving client ownership", patch: { campaignId: 11 }, campaign: { id: 11, clientId: 5 } },
-  ])("linked agents prevent $name", async ({ patch, campaign }) => {
-    const db = memoryDb([team], [campaign], [{ id: campaign.clientId }], [{ id: 123 }]);
+    { name: "deactivating", patch: { isActive: false }, queue: [[team], [{ id: 4 }], [{ id: 10, clientId: 4 }], [{ id: 123 }]] },
+    { name: "moving to another client", patch: { clientId: 5, campaignIds: [] as number[] }, queue: [[team], [{ id: 5 }], [{ id: 123 }]] },
+  ])("linked agents prevent $name", async ({ patch, queue }) => {
+    const db = memoryDb(...queue);
     useDb(db);
     await expect(caller("hr").teams.update({ id: 27, ...patch })).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
     expect(db.update).not.toHaveBeenCalled();
     expect(writeAudit).not.toHaveBeenCalled();
   });
-  it("allows renaming a linked team without moving or deactivating it", async () => {
-    const db = memoryDb([team], [{ id: 10, clientId: 4 }], [{ id: 4 }], [{ id: 123 }]);
+  it("allows renaming a linked team; a team saved the old way keeps its campaign as its list", async () => {
+    const db = memoryDb([team], [{ id: 4 }], [{ id: 10, clientId: 4 }], [{ id: 123 }]);
     useDb(db);
     await expect(caller("hr").teams.update({ id: 27, name: "Renamed" })).resolves.toEqual({ ok: true });
-    expect(db.updateValues).toHaveBeenCalledWith({ name: "Renamed", campaignId: 10, clientId: 4 });
+    expect(db.updateValues).toHaveBeenCalledWith({ name: "Renamed", campaignId: null, campaignIds: [10], clientId: 4 });
   });
-  it("allows moving an unlinked team and derives its new client", async () => {
-    const db = memoryDb([team], [{ id: 11, clientId: 5 }], [{ id: 5 }], []);
+  it("a linked team's campaigns can be changed within its client (Batch 41)", async () => {
+    const db = memoryDb([team], [{ id: 4 }], [{ id: 10, clientId: 4 }, { id: 11, clientId: 4 }], [{ id: 123 }]);
     useDb(db);
-    await expect(caller("hr").teams.update({ id: 27, campaignId: 11 })).resolves.toEqual({ ok: true });
-    expect(db.updateValues).toHaveBeenCalledWith({ campaignId: 11, clientId: 5 });
+    await expect(caller("hr").teams.update({ id: 27, campaignIds: [10, 11] })).resolves.toEqual({ ok: true });
+    expect(db.updateValues).toHaveBeenCalledWith({ campaignId: null, campaignIds: [10, 11], clientId: 4 });
+  });
+  it("allows moving an unlinked team to another client", async () => {
+    const db = memoryDb([team], [{ id: 5 }], []);
+    useDb(db);
+    await expect(caller("hr").teams.update({ id: 27, clientId: 5, campaignIds: [] })).resolves.toEqual({ ok: true });
+    expect(db.updateValues).toHaveBeenCalledWith({ clientId: 5, campaignId: null, campaignIds: [] });
   });
   it("allows deletion only when there are zero references", async () => {
     expect(() => assertTeamCanBeDeleted(0)).not.toThrow();
@@ -377,7 +401,9 @@ describe("Batch 27 workforce schema and scoped source wiring", () => {
     const update = section(dbSource, "export async function updateWorkforceAgent(", "export async function createSeparationRecord(");
     expect(update).toContain("await db.transaction");
     expect(update).toContain('.for("update")');
-    expect(update).toContain("const teamId = nextTeamId(previous, data)");
+    expect(update).toContain("let teamId = nextTeamId(previous, data)");
+    // Batch 41: an unchosen team is dropped only when the agent moved to another client's campaign.
+    expect(update).toContain("if (data.teamId === undefined && teamId != null && !(await workforceTeamFitsCampaign(tx, teamId, data.campaignId ?? previous.campaignId))) teamId = null;");
     expect(update).toContain("await validateWorkforceTeam(tx, teamId, data.campaignId ?? previous.campaignId)");
     expect(update).toContain("await tx.update(workforceAgents).set({ ...data, teamId })");
     expect(update.indexOf("await validateWorkforceTeam")).toBeLessThan(update.indexOf("await tx.update(workforceAgents)"));
@@ -397,7 +423,8 @@ describe("Batch 27 workforce schema and scoped source wiring", () => {
     const update = section(teamsRouter, "update: opsWriteProcedure", "delete: adminProcedure");
     const deletion = section(teamsRouter, "delete: adminProcedure", "assignAgent: opsWriteProcedure");
     for (const write of [create, update, deletion]) expect(write).toContain("await db.transaction");
-    expect(create).toContain("await teamCampaignOwner(tx,");
+    expect(create).toContain("await teamOwner(tx,");
+    expect(update).toContain("await teamOwner(tx,");
     expect(update).toContain('.for("update")');
     expect(deletion).toContain('.for("update")');
     expect(deletion).toContain("assertTeamCanBeDeleted(linked.length)");
@@ -427,28 +454,31 @@ describe("Batch 27 workforce schema and scoped source wiring", () => {
     expect(deletion.indexOf("if (team) throw")).toBeLessThan(deletion.indexOf("await tx.delete(clT)"));
     expect(deletion.indexOf("if (team) throw")).toBeLessThan(deletion.indexOf("await tx.update(caT)"));
   });
-  it("uses a required client-filtered campaign selector and sends its ownership", () => {
-    const ui = section(operationsSource, "{/* ── Teams Section ── */}", "{loadingCampaigns ?");
-    expect(ui).toContain('id="team-campaign"');
+  // Batch 41: the Teams list under the old tab is gone; the dialog sits at page level and manages the team.
+  const dialog = () => section(operationsSource, "{/* Batch 41: the team dialog lives at page level", "{/* Tabs */}");
+  it("offers the client's campaigns as a tick list and sends the client with the list", () => {
+    const ui = dialog();
+    expect(operationsSource).not.toContain("{/* ── Teams Section ── */}");
+    expect(ui).not.toContain('id="team-campaign"');
     expect(ui).toContain("campaigns.filter(campaign => campaign.clientId === (editingTeam?.clientId ?? clientFilter))");
-    expect(ui).toContain("!teamForm.campaignId");
-    expect(ui).toContain("campaignId: campaign.id, clientId: campaign.clientId");
+    expect(ui).toContain("clientId: teamClientId, campaignIds: teamForm.campaignIds");
+    expect(ui).not.toContain("!teamForm.campaignId");
   });
-  it("assigns within the campaign and explicitly unassigns with null", () => {
-    const ui = section(operationsSource, "{/* ── Teams Section ── */}", "{loadingCampaigns ?");
+  it("adds agents from any campaign of the client and takes them out with null", () => {
+    const ui = dialog();
     expect(operationsSource).toContain("trpc.teams.assignAgent.useMutation");
     expect(operationsSource).toContain("utils.workforce.list.invalidate()");
-    expect(ui).toContain("agent.campaignId === team.campaignId && agent.teamId !== team.id");
-    expect(ui).toContain("teamId: team.id");
+    expect(ui).toContain("clientCampaignIds.includes(agent.campaignId)");
+    expect(ui).not.toContain("agent.campaignId === team.campaignId");
+    expect(ui).toContain("teamId: editingTeam.id");
     expect(ui).toContain("teamId: null");
   });
-  it("uses an all-reference roster for deletion while excluding demo/former agents only from headcount", () => {
-    const ui = section(operationsSource, "{/* ── Teams Section ── */}", "{loadingCampaigns ?");
+  it("uses an all-reference roster for deletion and offers only current, non-demo agents to add", () => {
+    const ui = dialog();
     expect(operationsSource).toContain("trpc.workforce.list.useQuery({ includeFormer: true }");
-    expect(ui).toContain("const teamAgents = teamRoster.filter(agent => agent.teamId === team.id)");
-    expect(ui).toMatch(/const counted = teamAgents\.filter\(agent => [^;]*!agent\.isDemo[^;]*agent\.agentStatus === "active"/);
-    expect(ui).toContain("teamAgents.length > 0");
-    expect(ui).toContain("{canDeleteTeams &&");
-    expect(ui).toContain("{canWriteTeams &&");
+    expect(ui).toContain("const members = teamRoster.filter(agent => agent.teamId === editingTeam.id)");
+    expect(ui).toMatch(/const eligible = teamRoster\.filter\(agent => [^;]*agent\.agentStatus === "active"[^;]*!agent\.isDemo/);
+    expect(ui).toContain("memberCount > 0");
+    expect(ui).toContain("{editingTeam && canDeleteTeams &&");
   });
 });

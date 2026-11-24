@@ -526,6 +526,8 @@ export const teams = mysqlTable("teams", {
   notes: text("notes"),
   /** Batch 39: the team's own team lead and weekly off days. Given to an agent when they join the team. */
   teamLeader: varchar("teamLeader", { length: 255 }),
+  /** Batch 41: the campaigns this team works on (ids). A team belongs to the client and may cover several. */
+  campaignIds: json("campaignIds").$type<number[]>(),
   offDay1: int("offDay1"),                             // 0-6 (Sun-Sat)
   offDay2: int("offDay2"),                             // 0-6 (Sun-Sat)
   isActive: boolean("isActive").notNull().default(true),

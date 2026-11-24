@@ -151,22 +151,23 @@ describe("teams on the server", () => {
 });
 
 describe("Operations screen", () => {
+  // Batch 41 replaced the per-campaign cards with one box per TEAM; these cover what Batch 39 added and kept.
   const page = readFileSync(new URL("../client/src/pages/Operations.tsx", import.meta.url), "utf8");
   const cards = readFileSync(new URL("../client/src/components/TeamsOverview.tsx", import.meta.url), "utf8");
-  it("shows the campaigns side by side above the team chips, for campaign-based clients", () => {
+  it("shows the boxes side by side above the tabs, for campaign-based clients", () => {
     expect(page).toContain("<TeamsOverview");
-    expect(page.indexOf("<TeamsOverview")).toBeLessThan(page.indexOf('<span className="text-xs font-semibold text-muted-foreground mr-1">Teams</span>'));
+    expect(page.indexOf("<TeamsOverview")).toBeLessThan(page.indexOf("{/* Tabs */}"));
     expect(cards).toContain("md:grid-cols-2 xl:grid-cols-3");
   });
-  it("agents in no team are shown as the default team, by name", () => {
-    expect(cards).toContain('export const DEFAULT_TEAM_NAME = "Tanis (default)"');
+  it("agents in no team are the default team, by name", () => {
+    expect(cards).toContain('export const DEFAULT_TEAM_NAME = "Tanis"');
     expect(page).not.toMatch(/>No team </);
     expect(page.match(/\{DEFAULT_TEAM_NAME\}/g)!.length).toBeGreaterThanOrEqual(2);
   });
-  it("a card row shows team lead, off days, headcount against minimum and a number for each weekday", () => {
-    expect(cards).toContain("TL: {row.lead ?? \"not set\"} · Off: {row.off}");
+  it("a box shows team lead, off days, headcount against minimum and a number for each weekday", () => {
+    expect(cards).toContain('TL: {box.lead ?? "not set"} · Off: {box.off}');
     expect(cards).toContain("plannedPerWeekday(members)");
-    expect(cards).toContain("onPickTeam(active ? \"all\" : row.filter)");
+    expect(cards).toContain('onPickTeam(picked ? "all" : box.filter)');
   });
   it("the two weekday calculations agree", async () => {
     const server = (await import("./teamDefaults")).plannedPerWeekday;

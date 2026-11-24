@@ -2174,6 +2174,15 @@ export async function validateWorkforceTeam(tx: TeamTransaction, teamId: number 
   assertTeamAssignment(team, campaignId, client?.id);
 }
 
+/** Batch 41: is this team under the same client as the campaign? (No locks — a pre-check before validating.) */
+async function workforceTeamFitsCampaign(tx: TeamTransaction, teamId: number, campaignId?: number | null): Promise<boolean> {
+  const { teams, campaigns } = await import("../drizzle/schema");
+  const { teamFitsClient } = await import("./teamAssignments");
+  const [campaign] = campaignId ? await tx.select({ clientId: campaigns.clientId }).from(campaigns).where(eq(campaigns.id, campaignId)).limit(1) : [];
+  const [team] = await tx.select({ clientId: teams.clientId }).from(teams).where(eq(teams.id, teamId)).limit(1);
+  return teamFitsClient(team, campaign?.clientId ?? null);
+}
+
 export async function createWorkforceAgent(data: {
   traineeCode: string; candidateId: number; fullName: string;
   alias?: string; email?: string; phone?: string; campaignId?: number; teamId?: number | null;
@@ -2237,7 +2246,10 @@ export async function updateWorkforceAgent(traineeCode: string, data: Partial<{
     // email is a write, even when it appears unchanged; omitted email stays untouched.
     if (data.email !== undefined) await assertWorkforceEmailNotStaffLogin(tx, previous, data.email);
     if (data.teamId !== undefined || data.campaignId !== undefined) {
-      const teamId = nextTeamId(previous, data);
+      let teamId = nextTeamId(previous, data);
+      // Batch 41: a team covers the whole client, so changing campaign keeps the team. Only a move to ANOTHER
+      // client's campaign drops a team that was not explicitly chosen in this save.
+      if (data.teamId === undefined && teamId != null && !(await workforceTeamFitsCampaign(tx, teamId, data.campaignId ?? previous.campaignId))) teamId = null;
       await validateWorkforceTeam(tx, teamId, data.campaignId ?? previous.campaignId);
       await tx.update(workforceAgents).set({ ...data, teamId }).where(eq(workforceAgents.traineeCode, traineeCode));
     } else {
