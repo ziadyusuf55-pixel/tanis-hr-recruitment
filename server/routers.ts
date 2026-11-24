@@ -5191,12 +5191,28 @@ const employeesRouter = router({
       jobTitle: z.string().max(100).optional(),
       employeeType: z.enum(NON_AGENT_TYPES),
       joinDate: z.string().optional(),
+      /** Batch 42: create the record already linked to this Hub login (same checks as Link a login). */
+      openId: z.string().min(1).optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       const { getDb } = await import("./db");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { workforceAgents } = await import("../drizzle/schema");
+      let linkedLogin: { email: string | null } | null = null;
+      if (input.openId) {
+        // Linking decides whose profile and payslip a login sees — HR, the owner and the system admin only.
+        if (!["owner", "admin", "hr"].includes(String(ctx.user?.role))) {
+          throw new TRPCError({ code: "FORBIDDEN", message: "Only HR or the owner can link a login to an employee record." });
+        }
+        const { assertLoginCanBeLinked } = await import("./db");
+        const { users } = await import("../drizzle/schema");
+        const { eq } = await import("drizzle-orm");
+        const [login] = await db.select({ openId: users.openId, role: users.role, name: users.name, email: users.email }).from(users).where(eq(users.openId, input.openId)).limit(1);
+        if (!login) throw new TRPCError({ code: "NOT_FOUND", message: "That login was not found." });
+        await assertLoginCanBeLinked(login, "", db, { allowOwner: ctx.user?.role === "owner" });
+        linkedLogin = { email: login.email ?? null };
+      }
       // Management records get a synthetic staff code — they have no dialer CRDTS.
       const { allocateManagementCode } = await import("./db");
       const code = await allocateManagementCode(); // Batch 7: MGMT-1, MGMT-2, … (was timestamp digits)
@@ -5211,7 +5227,11 @@ const employeesRouter = router({
         employeeType: input.employeeType,
         joinDate: input.joinDate ?? null,
         agentStatus: "active",
+        ...(input.openId ? { openId: input.openId } : {}),
       } as never);
+      if (input.openId) {
+        await auditEntry(ctx.user, "link_login", "agent", code, JSON.stringify({ employee: input.fullName, loginEmail: linkedLogin?.email ?? null, createdWithRecord: true }));
+      }
       return { ok: true, traineeCode: code } as const;
     }),
 

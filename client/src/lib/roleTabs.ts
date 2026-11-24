@@ -163,3 +163,46 @@ export const EMPLOYEE_TYPE_LABELS: Record<string, string> = {
   office_admin: "Admin (office support)",
   admin: "System admin",
 };
+
+// ── Batch 42 (Settings audit S09): page-by-page access ────────────────────────
+/** The name each page has in the menu. */
+export const PAGE_LABELS: Record<string, string> = {
+  "/": "Dashboard",
+  "/operations": "Agents", "/former-agents": "Former Agents", "/adherence": "Adherence Log", "/quality": "Quality Log",
+  "/coaching-admin": "Coaching", "/client-logouts": "Client Logouts", "/cycle-tracker": "Cycle Tracker", "/ot": "Overtime",
+  "/performance": "Performance", "/management-aux": "Management AUX",
+  "/candidates": "Recruitment", "/performance-reports": "Performance Reports", "/agent-profiles": "Agent Profiles",
+  "/leave-management": "Leave Management", "/academy": "Tanis Academy", "/contracts": "Contracts",
+  "/all-documents": "Documents", "/warnings": "Warnings",
+  "/payroll": "Salary (Payroll)", "/commission": "Commission", "/payment-preferences": "Payment Preferences", "/advances": "Salary Advances",
+  "/time-tracking": "Time Tracking", "/requests": "Requests", "/training": "Training",
+  "/business-development": "Business Development", "/clients": "Clients", "/settings": "Settings", "/my-profile": "My Profile",
+};
+
+/** Everyone keeps My Profile: it is their landing page and where their own payslip is. */
+export const ALWAYS_ON_PAGE = "/my-profile";
+
+function expand(perms: readonly string[]): string[] {
+  return perms.includes("*") ? [...ALL_MODULE_PATHS] : perms.filter(p => p !== "*");
+}
+function finish(list: string[]): string[] {
+  const out = Array.from(new Set(list));
+  if (!out.includes(ALWAYS_ON_PAGE)) out.push(ALWAYS_ON_PAGE);
+  return out;
+}
+/** Tick or untick ONE page. Unticking from full access turns it into "every page except this one". */
+export function togglePage(perms: readonly string[], path: string, on: boolean): string[] {
+  const cur = expand(perms);
+  return finish(on ? [...cur, path] : cur.filter(p => p !== path));
+}
+/** Tick or untick every page of a group. */
+export function toggleGroup(perms: readonly string[], paths: readonly string[], on: boolean): string[] {
+  const cur = expand(perms);
+  return finish(on ? [...cur, ...paths] : cur.filter(p => !paths.includes(p)));
+}
+/** How much of a group someone holds — "some" is shown as a half tick, never as unticked. */
+export function groupState(perms: readonly string[], paths: readonly string[]): "all" | "some" | "none" {
+  if (perms.includes("*")) return "all";
+  const held = paths.filter(p => perms.includes(p)).length;
+  return held === 0 ? "none" : held === paths.length ? "all" : "some";
+}

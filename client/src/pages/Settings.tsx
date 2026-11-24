@@ -2,7 +2,8 @@ import React, { useState, useEffect, useRef } from "react";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { trpc } from "@/lib/trpc";
 import { useAuth } from "@/_core/hooks/useAuth";
-import { ASSIGNABLE_ROLES, ROLE_LABELS, ROLE_SUMMARY, MODULE_GROUPS, ALL_MODULE_PATHS, EMPLOYEE_TYPE_LABELS } from "@/lib/roleTabs";
+import { ASSIGNABLE_ROLES, ROLE_LABELS, ROLE_SUMMARY, EMPLOYEE_TYPE_LABELS } from "@/lib/roleTabs";
+import { PagePicker } from "@/components/PagePicker";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -849,26 +850,9 @@ export default function Settings() {
                       <span>{ROLE_LABELS[role] || role}</span>
                       <span className="text-xs text-muted-foreground">{isWild ? "Full access" : perms.length + " pages"}</span>
                     </summary>
-                    <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                      {MODULE_GROUPS.map((g) => {
-                        const allOn = isWild || (g.paths as readonly string[]).every((p: string) => perms.includes(p));
-                        return (
-                          <label key={g.key} className="flex items-center gap-1.5 text-xs cursor-pointer">
-                            <input type="checkbox" checked={allOn} onChange={(e) => {
-                              let next: string[];
-                              if (isWild) {
-                                next = ALL_MODULE_PATHS.filter((p: string) => !(g.paths as readonly string[]).includes(p));
-                              } else if (e.target.checked) {
-                                next = Array.from(new Set([...perms, ...(g.paths as readonly string[])]));
-                              } else {
-                                next = perms.filter((p: string) => !(g.paths as readonly string[]).includes(p));
-                              }
-                              updateRoleDefaultMutation.mutate({ role, permissions: next, applyToExisting: applyExisting });
-                            }} />
-                            {g.label}
-                          </label>
-                        );
-                      })}
+                    <div className="mt-3">
+                      <PagePicker permissions={perms} disabled={updateRoleDefaultMutation.isPending}
+                        onChange={(next) => updateRoleDefaultMutation.mutate({ role, permissions: next, applyToExisting: applyExisting })} />
                     </div>
                     <div className="flex gap-2 mt-2">
                       <button className="text-[10px] px-2 py-0.5 rounded border hover:bg-muted" onClick={() => updateRoleDefaultMutation.mutate({ role, permissions: ["*"] })}>Full Access</button>
@@ -927,37 +911,13 @@ export default function Settings() {
                 {(user as { role?: string } | null)?.role === "owner" && u.role !== "owner" && u.role !== "user" && u.role !== "viewer" && (
                   <details className="mt-0.5 pl-1">
                     <summary className="text-xs text-primary cursor-pointer select-none">
-                      Module access{" "}
-                      {u.permissions?.includes("*") ? "(full)" : u.permissions ? `(${u.permissions.length} pages)` : "(no access)"}
+                      Customise pages for this person{" "}
+                      {u.permissions?.includes("*") ? "(full access)" : u.permissions ? `(${u.permissions.length} pages)` : "(no access)"}
                     </summary>
-                    <div className="mt-2 grid grid-cols-2 sm:grid-cols-3 gap-1.5">
-                      {MODULE_GROUPS.map((g) => {
-                        const perms: string[] = u.permissions ?? [];
-                        const isWild = perms.includes("*");
-                        const allOn = isWild || (g.paths as readonly string[]).every((p: string) => perms.includes(p));
-                        return (
-                          <label key={g.key} className="flex items-center gap-1.5 text-xs cursor-pointer">
-                            <input type="checkbox" checked={allOn} onChange={(e) => {
-                              let next: string[];
-                              if (isWild) {
-                                next = ALL_MODULE_PATHS.filter((p: string) => !(g.paths as readonly string[]).includes(p));
-                              } else if (e.target.checked) {
-                                next = Array.from(new Set([...perms, ...(g.paths as readonly string[])]));
-                              } else {
-                                next = perms.filter((p: string) => !(g.paths as readonly string[]).includes(p));
-                              }
-                              {
-                                if (next.length > 0) {
-                                  updatePermsMutation.mutate({ openId: u.openId, permissions: next });
-                                } else if (confirm("This will lock out " + (u.name || u.email) + ". Continue?")) {
-                                  updatePermsMutation.mutate({ openId: u.openId, permissions: null });
-                                }
-                              }
-                            }} />
-                            {g.label}
-                          </label>
-                        );
-                      })}
+                    <p className="text-[11px] text-muted-foreground mt-1.5">Only for exceptions. Everyone gets their role's pages from "Role Access Defaults" above — change a page here only when this one person needs more or less than their role.</p>
+                    <div className="mt-2">
+                      <PagePicker permissions={u.permissions ?? []} disabled={updatePermsMutation.isPending}
+                        onChange={(next) => updatePermsMutation.mutate({ openId: u.openId, permissions: next })} />
                     </div>
                     <div className="flex gap-2 mt-2">
                       <button className="text-[10px] px-2 py-0.5 rounded border hover:bg-muted" onClick={() => updatePermsMutation.mutate({ openId: u.openId, permissions: ["*"] })}>Full Access</button>
@@ -981,8 +941,13 @@ export default function Settings() {
 
       <ManagementCard />
 
-      {/* Admin Management */}
-      <Card>
+      {/* Admin Management — Batch 42 (S06): a second, older login system. Kept, but out of the way. */}
+      <details className="rounded-xl border bg-card">
+        <summary className="px-6 py-4 cursor-pointer select-none text-sm font-medium">
+          Advanced: email-and-password admin accounts
+          <span className="block text-xs font-normal text-muted-foreground mt-0.5">A separate, older way to sign in — not the Google logins managed above. Most teams never need it.</span>
+        </summary>
+      <Card className="border-0 shadow-none">
         <CardHeader className="flex flex-row items-center justify-between pb-4">
           <div>
             <CardTitle className="text-base">Admin Accounts</CardTitle>
@@ -1184,11 +1149,13 @@ export default function Settings() {
       {/* Login History */}
       <SessionLogsSection />
 
+      </details>
+
       {/* Security */}
       <Card>
         <CardHeader>
           <CardTitle className="text-base">Security</CardTitle>
-          <CardDescription>Platform security measures currently active.</CardDescription>
+          <CardDescription>Protections built into the Hub. This is a reference list, not a live check — the page does not test them.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
           {[
@@ -1200,7 +1167,7 @@ export default function Settings() {
             { label: "HTTPS enforced", desc: "All traffic is encrypted via TLS" },
           ].map((item) => (
             <div key={item.label} className="flex items-start gap-3">
-              <div className="mt-0.5 h-2 w-2 rounded-full bg-green-500 shrink-0" />
+              <div className="mt-1.5 h-1.5 w-1.5 rounded-full bg-muted-foreground/50 shrink-0" />
               <div>
                 <p className="text-sm font-medium">{item.label}</p>
                 <p className="text-xs text-muted-foreground">{item.desc}</p>
@@ -1225,6 +1192,12 @@ function ManagementCard() {
     onSuccess: () => { utils.employees.list.invalidate(); toast.success("Employee added"); setForm({ fullName: "", email: "", phone: "", jobTitle: "", employeeType: "manager" }); },
     onError: (e) => toast.error(e.message),
   });
+  // Batch 42: one click turns a staff login that has no employee record into one, already linked.
+  const createFor = trpc.employees.addManagement.useMutation({
+    onSuccess: () => { utils.employees.list.invalidate(); toast.success("Employee record created and linked"); },
+    onError: (e) => toast.error(e.message),
+  });
+  const [typeFor, setTypeFor] = useState<Record<string, string>>({});
   const link = trpc.employees.linkLogin.useMutation({
     onSuccess: () => { utils.employees.list.invalidate(); toast.success("Login linked"); },
     onError: (e) => toast.error(e.message),
@@ -1233,8 +1206,10 @@ function ManagementCard() {
     onSuccess: () => { utils.employees.list.invalidate(); toast.success("Login unlinked"); },
     onError: (e) => toast.error(e.message),
   });
-  type Login = { openId: string; name: string | null; email: string | null };
+  type Login = { openId: string; name: string | null; email: string | null; role?: string | null };
   const logins = appUsers as unknown as Login[];
+  const STAFF_ROLES = ["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it"];
+  const ROLE_TO_TYPE: Record<string, string> = { manager: "manager", team_lead: "team_lead", hr: "hr", ops_manager: "ops_manager", finance: "finance", it: "it" };
   const loginLabel = (u: Login) => `${u.name || "No name"} — ${u.email || "no email"}`;
   // A login that already belongs to an employee is not offered again: one login, one employee.
   const takenLogins = new Set((staff as { openId: string | null }[]).map(e => e.openId).filter(Boolean) as string[]);
@@ -1243,6 +1218,9 @@ function ManagementCard() {
 
   type Emp = { traineeCode: string; fullName: string | null; alias: string | null; email: string | null; jobTitle: string | null; employeeType: string; openId: string | null };
   const management = (staff as Emp[]).filter(e => e.employeeType && e.employeeType !== "agent");
+  // Staff logins with no employee record at all — they were missing from this card before Batch 42.
+  const linkedAnywhere = new Set((staff as Emp[]).map(e => e.openId).filter(Boolean) as string[]);
+  const withoutRecord = logins.filter(u => STAFF_ROLES.includes(String(u.role ?? "")) && !linkedAnywhere.has(u.openId));
 
   // Batch 38: "Admin" is the office-support position (no Hub access). A System admin is a Hub role, set above.
   const TYPES = ["manager", "team_lead", "hr", "ops_manager", "finance", "it", "office_admin"];
@@ -1252,7 +1230,7 @@ function ManagementCard() {
       <CardHeader className="pb-4">
         <CardTitle className="text-base">Management</CardTitle>
         <CardDescription className="text-sm mt-0.5">
-          Add managers and team leads as employees, then link their Hub login so they can edit their own profile.
+          Everyone in management. Each person needs an employee record (for their profile and payslip) linked to their Hub login.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
@@ -1334,8 +1312,41 @@ function ManagementCard() {
             ))}
           </div>
         )}
+        {withoutRecord.length > 0 && (
+          <div>
+            <p className="text-sm font-medium">Staff logins with no employee record ({withoutRecord.length})</p>
+            <p className="text-xs text-muted-foreground mb-2">They can sign in, but have no profile or payslip until a record exists. Pick their position and create it — it is linked to their login straight away.</p>
+            <div className="border rounded-lg divide-y">
+              {withoutRecord.map((u) => {
+                const chosen = typeFor[u.openId] ?? ROLE_TO_TYPE[String(u.role ?? "")] ?? "manager";
+                return (
+                  <div key={u.openId} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5">
+                    <div className="min-w-0">
+                      <p className="text-sm font-medium truncate">{u.name || "No name"}</p>
+                      <p className="text-xs text-muted-foreground">{u.email || "no email"} · Hub role: {ROLE_LABELS[String(u.role ?? "")] ?? u.role}</p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <select aria-label={`Position for ${u.name || u.email}`} className="border rounded-md px-2 py-1.5 text-xs bg-background" value={chosen} onChange={(ev) => setTypeFor({ ...typeFor, [u.openId]: ev.target.value })}>
+                        {TYPES.map(t => <option key={t} value={t}>{EMPLOYEE_TYPE_LABELS[t] ?? t}</option>)}
+                      </select>
+                      <Button size="sm" variant="outline" disabled={createFor.isPending || !u.name}
+                        title={u.name ? "" : "This login has no name yet — add them with the form above instead"}
+                        onClick={() => {
+                          if (confirm(`Create an employee record for ${u.name} (${u.email || "no email"}) as ${EMPLOYEE_TYPE_LABELS[chosen] ?? chosen}, linked to this login?`)) {
+                            createFor.mutate({ fullName: u.name!, email: u.email || undefined, employeeType: chosen as "manager", openId: u.openId });
+                          }
+                        }}>
+                        Create employee record
+                      </Button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
         <p className="text-[11px] text-muted-foreground">
-          They must sign in to the Hub once before they appear in the "Link a login" list.
+          Someone must sign in to the Hub once before they appear here or in the "Link a login" list.
         </p>
       </CardContent>
     </Card>

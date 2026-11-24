@@ -229,13 +229,15 @@ describe("Batch 28 frontend wiring — narrow source pins only", () => {
     expect(declaration).toMatch(/\?\.permissions\s*$/);
   });
 
-  it("last module removal confirms before the single null-permissions mutation", () => {
-    const panel = source("pages/Settings.tsx").split("Module access")[1]?.split("Full Access</button>")[0];
-    const checkbox = panel?.match(/onChange=\{\(e\) => \{([\s\S]*?)\}\}\s*\/>/)?.[1];
-    expect(checkbox).toBeDefined();
-    expect(checkbox).toMatch(/if\s*\(next\.length\s*>\s*0\)\s*\{\s*updatePermsMutation\.mutate\(\{\s*openId:\s*u\.openId,\s*permissions:\s*next\s*\}\)/);
-    expect(checkbox).toMatch(/else\s+if\s*\(confirm\([\s\S]*?\)\)\s*\{\s*updatePermsMutation\.mutate\(\{\s*openId:\s*u\.openId,\s*permissions:\s*null\s*\}\)/);
-    expect(checkbox?.match(/permissions:\s*null/g)).toHaveLength(1);
-    expect(checkbox!.indexOf("confirm(")).toBeLessThan(checkbox!.indexOf("permissions: null"));
+  it("ticking pages can never lock someone out; removing access is its own confirmed action", () => {
+    // Batch 42: per-page ticks replaced the group boxes. My Profile is always kept, so unticking the last page no
+    // longer reaches a "no access" state by accident — only the Remove button (with its confirm) does that.
+    const page = source("pages/Settings.tsx");
+    const panel = page.split("Customise pages for this person")[1]?.split("Full Access</button>")[0];
+    expect(panel).toBeDefined();
+    expect(panel).toMatch(/<PagePicker permissions=\{u\.permissions \?\? \[\]\}[\s\S]*?updatePermsMutation\.mutate\(\{ openId: u\.openId, permissions: next \}\)/);
+    expect(panel).not.toMatch(/permissions:\s*null/);
+    expect(page).toMatch(/if \(confirm\(`Revoke access for \$\{u\.name \|\| u\.email\}\?`\)\) removeUserMutation\.mutate/);
   });
+
 });

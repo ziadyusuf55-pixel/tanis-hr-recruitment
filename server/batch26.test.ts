@@ -128,17 +128,15 @@ describe("Batch 26 — role assignments respect owner-controlled permissions", (
 });
 
 describe("Batch 26 — role-default checkbox wiring", () => {
-  it("saves the computed next array unchanged, including when the last module is unchecked", () => {
+  it("saves exactly the list the page picker computed, with the apply-to-existing choice", () => {
     // Narrow source check: mounting the full Settings page would pull in unrelated UI/query providers.
+    // Batch 42: per-page ticks (PagePicker) replaced the group boxes; the picker computes `next`, the card saves it.
     const source = fs.readFileSync(path.join(__dirname, "../client/src/pages/Settings.tsx"), "utf8");
     const roleDefaultsPanel = source.split("Role Access Defaults</CardTitle>")[1]?.split("Full Access</button>")[0];
     expect(roleDefaultsPanel).toBeDefined();
-    const checkbox = roleDefaultsPanel?.match(/onChange=\{\(e\) => \{([\s\S]*?)\}\} \/>/)?.[1];
-    expect(checkbox).toBeDefined();
-    expect(checkbox).toMatch(/next = perms\.filter\(/);
-    // Batch 37: the same computed array is saved, now with the "also update existing people" choice beside it.
-    expect(checkbox).toMatch(/updateRoleDefaultMutation\.mutate\(\{\s*role,\s*permissions:\s*next,\s*applyToExisting:\s*applyExisting\s*\}\)/);
-    expect(checkbox).not.toMatch(/next\.length/);
-    expect(checkbox).not.toMatch(/permissions:\s*\[\s*["']\*["']\s*\]/);
+    expect(roleDefaultsPanel).toMatch(/<PagePicker permissions=\{perms\}[\s\S]*?onChange=\{\(next\) => updateRoleDefaultMutation\.mutate\(\{ role, permissions: next, applyToExisting: applyExisting \}\)\}/);
+    const pickerOnly = roleDefaultsPanel!.split("<PagePicker")[1]!.split("/>")[0]!;
+    expect(pickerOnly).not.toMatch(/next\.length/);
+    expect(pickerOnly).not.toMatch(/permissions:\s*\[\s*["']\*["']\s*\]/);
   });
 });
