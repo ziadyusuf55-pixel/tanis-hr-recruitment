@@ -2280,8 +2280,8 @@ export async function getSeparationsByAgent(agentCode: string) {
  */
 /** Batch 10 (HR-06): the exit checklist for THIS exit — created, or started over if the row left behind by an
  *  earlier (completed) exit is still there. A checklist already in progress is left as it is. */
-async function freshExitChecklist(agentCode: string, exitType: "resignation" | "termination" | "contract_end", lastWorkingDay: string | null, now: number) {
-  const db = await getDb();
+async function freshExitChecklist(agentCode: string, exitType: "resignation" | "termination" | "contract_end", lastWorkingDay: string | null, now: number, exec?: DbExec) {
+  const db = exec ?? await getDb();
   if (!db) return;
   const { exitProcess } = await import("../drizzle/schema");
   const [ep] = await db.select({ id: exitProcess.id, completedAt: exitProcess.completedAt }).from(exitProcess).where(eq(exitProcess.traineeCode, agentCode)).limit(1);
@@ -2293,77 +2293,85 @@ async function freshExitChecklist(agentCode: string, exitType: "resignation" | "
   }
 }
 
-export async function markAgentResignedOnSpot(agentCode: string, reason: string, adminName: string) {
+/**
+ * Batch 40 (audit of 18 Nov 2026, A12) — everything that happens when someone leaves, on ONE connection, so it is
+ * all saved or none of it is. These used to be eight separate saves: a failure part-way left a person "terminated"
+ * with a working portal login, or gone from the roster with no settlement row and their dialer number still live.
+ *
+ * Must be called inside a transaction that already holds the employee's row lock.
+ */
+async function applySeparationCascade(tx: DbExec, a: {
+  agentCode: string; candidateId: number | null; status: "resigned" | "terminated"; now: number;
+  /** "fresh": an immediate exit — start a new checklist. "due": a notice period ending — keep the one opened at approval. */
+  checklist: { mode: "fresh"; exitType: "resignation" | "termination" } | { mode: "due"; exitType: "resignation" | "termination"; lastWorkingDay: string | null };
+}): Promise<void> {
+  const { workforceAgents, agentCredentials, exitProcess } = await import("../drizzle/schema");
+  // Status + session revocation in one write: deleting credentials alone does not end a signed-in session.
+  await tx.update(workforceAgents)
+    .set({ agentStatus: a.status, salarySettled: false, isActive: false, sessionRevokedAt: a.now, updatedAt: new Date() })
+    .where(eq(workforceAgents.traineeCode, a.agentCode));
+  await tx.delete(agentCredentials).where(eq(agentCredentials.traineeCode, a.agentCode));
+  // The candidate id is retired for good.
+  if (a.candidateId) await tx.update(candidates).set({ status: a.status, updatedAt: new Date() }).where(eq(candidates.id, a.candidateId));
+  if (a.checklist.mode === "fresh") {
+    await freshExitChecklist(a.agentCode, a.checklist.exitType, null, a.now, tx);
+  } else {
+    const [existing] = await tx.select({ id: exitProcess.id }).from(exitProcess).where(eq(exitProcess.traineeCode, a.agentCode)).limit(1);
+    if (!existing) {
+      await tx.insert(exitProcess).values({ traineeCode: a.agentCode, exitType: a.checklist.exitType, settlementDone: false, lastWorkingDay: a.checklist.lastWorkingDay, updatedAt: a.now });
+    } else {
+      await tx.update(exitProcess).set({ exitType: a.checklist.exitType, lastWorkingDay: a.checklist.lastWorkingDay, updatedAt: a.now }).where(eq(exitProcess.traineeCode, a.agentCode));
+    }
+  }
+  await archiveAgentCrdts(a.agentCode, tx);
+}
+
+/** The session cache lives in memory, outside the database — clear it only AFTER the exit has been committed. */
+async function forgetAgentSession(agentCode: string): Promise<void> {
+  try { (await import("./_core/agentAuth")).invalidateAgentSessionCache(agentCode); } catch { /* non-fatal */ }
+}
+
+/** An exit decided now (on the spot / termination): guard, record and cascade in one transaction. */
+async function separateNow(agentCode: string, reason: string, adminName: string, kind: "on_spot" | "termination"): Promise<void> {
   const db = await getDb();
   if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database not available" });
-  const { workforceAgents, agentSeparations, agentCredentials, exitProcess } = await import("../drizzle/schema");
-  // Get agent to find candidateId + guard against double separation (an agent
-  // already resigned/terminated/blacklisted must not be re-separated: it would
-  // re-open settlement and stack duplicate separation rows).
-  const agent = await db.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
-    .from(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode)).limit(1);
-  if (!agent[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
-  if (["resigned", "terminated", "blacklisted"].includes(agent[0].agentStatus ?? "")) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: `Agent is already ${agent[0].agentStatus} — nothing to resign.` });
-  }
+  const { workforceAgents, agentSeparations } = await import("../drizzle/schema");
   const now = Date.now();
-  // Batch 10 (DATA-02): a scheduled (notice-period) exit must not fire later and overwrite this one.
-  await db.delete(agentSeparations).where(and(eq(agentSeparations.agentCode, agentCode), isNull(agentSeparations.appliedAt)));
-  // Store separation record
-  await db.insert(agentSeparations).values({
-    agentCode, type: "on_spot", reason,
-    effectiveAt: now, approvedBy: adminName, approvedAt: now, appliedAt: now,
+  const status = kind === "termination" ? "terminated" as const : "resigned" as const;
+  await db.transaction(async (tx0) => {
+    const tx = tx0 as unknown as DbExec;
+    // Lock the employee: two people pressing the button, or the daily notice job, cannot both run the exit.
+    const [agent] = await tx.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
+      .from(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode)).for("update").limit(1);
+    if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+    // Someone who already left is never separated again: it would re-open settlement, overwrite the candidate
+    // label and stack a duplicate separation row.
+    if (["resigned", "terminated", "blacklisted"].includes(agent.agentStatus ?? "")) {
+      throw new TRPCError({ code: "BAD_REQUEST", message: kind === "termination"
+        ? `Agent is already ${agent.agentStatus} — cannot terminate again.`
+        : `Agent is already ${agent.agentStatus} — nothing to resign.` });
+    }
+    // Batch 10 (DATA-02): a scheduled (notice-period) exit must not fire later and overwrite this one.
+    await tx.delete(agentSeparations).where(and(eq(agentSeparations.agentCode, agentCode), isNull(agentSeparations.appliedAt)));
+    await tx.insert(agentSeparations).values({ agentCode, type: kind, reason, effectiveAt: now, approvedBy: adminName, approvedAt: now, appliedAt: now });
+    await applySeparationCascade(tx, {
+      agentCode, candidateId: agent.candidateId ?? null, status, now,
+      checklist: { mode: "fresh", exitType: kind === "termination" ? "termination" : "resignation" },
+    });
   });
-  // Mark agent as resigned — keep in workforceAgents for historical records
-  await db.update(workforceAgents).set({ agentStatus: "resigned", salarySettled: false, isActive: false, updatedAt: new Date() })
-    .where(eq(workforceAgents.traineeCode, agentCode));
-  // Remove only portal credentials — agent stays in DB indefinitely
-  await db.delete(agentCredentials).where(eq(agentCredentials.traineeCode, agentCode));
-  try { await revokeAgentSessions(agentCode); } catch { /* non-fatal */ }
-  // Mark candidate as resigned — ID permanently retired, never reusable
-  await db.update(candidates).set({ status: "resigned", updatedAt: new Date() }).where(eq(candidates.id, agent[0].candidateId));
-  // Auto-create exit_process row so agent appears in Settle & Exit flow
-  await freshExitChecklist(agentCode, "resignation", null, now);
-  await archiveAgentCrdts(agentCode);
+  await forgetAgentSession(agentCode);
+}
+
+export async function markAgentResignedOnSpot(agentCode: string, reason: string, adminName: string) {
+  await separateNow(agentCode, reason, adminName, "on_spot");
 }
 
 /**
- * Terminate agent:
- * 1. Sets agentStatus = 'terminated', isActive = false
- * 2. Stores separation record
+ * Terminate agent: sets the status, stores the separation record, removes portal access, retires the candidate id,
+ * opens the exit checklist and archives the dialer number — all in one transaction (Batch 40).
  */
 export async function terminateAgent(agentCode: string, reason: string, adminName: string) {
-  const db = await getDb();
-  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "Database not available" });
-  const { workforceAgents, agentSeparations, agentCredentials, exitProcess } = await import("../drizzle/schema");
-  const now = Date.now();
-  // Fetch candidateId + guard: terminating an agent who already LEFT would
-  // re-open settlement (salarySettled→false), overwrite the candidate label and
-  // stack a duplicate separation row (same guard approveResignationRequest has).
-  const agent = await db.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
-    .from(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode)).limit(1);
-  if (!agent[0]) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
-  if (["resigned", "terminated", "blacklisted"].includes(agent[0].agentStatus ?? "")) {
-    throw new TRPCError({ code: "BAD_REQUEST", message: `Agent is already ${agent[0].agentStatus} — cannot terminate again.` });
-  }
-  // Batch 10 (DATA-02): a scheduled (notice-period) exit must not fire later and turn "terminated" into "resigned".
-  await db.delete(agentSeparations).where(and(eq(agentSeparations.agentCode, agentCode), isNull(agentSeparations.appliedAt)));
-  // Store separation record
-  await db.insert(agentSeparations).values({
-    agentCode, type: "termination", reason,
-    effectiveAt: now, approvedBy: adminName, approvedAt: now, appliedAt: now,
-  });
-  // Mark agent as terminated — keep in workforceAgents for historical records
-  await db.update(workforceAgents).set({ agentStatus: "terminated", salarySettled: false, isActive: false, updatedAt: new Date() })
-    .where(eq(workforceAgents.traineeCode, agentCode));
-  // Remove only portal credentials — agent stays in DB indefinitely
-  await db.delete(agentCredentials).where(eq(agentCredentials.traineeCode, agentCode));
-  try { await revokeAgentSessions(agentCode); } catch { /* non-fatal */ }
-  // Mark candidate as terminated — ID permanently retired, never reusable
-  await db.update(candidates).set({ status: "terminated", updatedAt: new Date() }).where(eq(candidates.id, agent[0].candidateId));
-  // Auto-create exit_process row so agent appears in Settle & Exit flow
-  await freshExitChecklist(agentCode, "termination", null, now);
-  await archiveAgentCrdts(agentCode);
+  await separateNow(agentCode, reason, adminName, "termination");
 }
 
 /**
@@ -4432,8 +4440,8 @@ const CRDTS_DATA_TABLES = [
  * Idempotent: numbers already suffixed "(n)" are left as-is.
  * Runs in ONE transaction: a crash can no longer leave history half-renamed.
  */
-export async function archiveAgentCrdts(traineeCode: string): Promise<void> {
-  const db = await getDb();
+export async function archiveAgentCrdts(traineeCode: string, exec?: DbExec): Promise<void> {
+  const db = exec ?? await getDb();
   if (!db) return;
   const schema = await import("../drizzle/schema");
   const { workforceAgents } = schema;
@@ -4443,7 +4451,8 @@ export async function archiveAgentCrdts(traineeCode: string): Promise<void> {
   const leaverId = row[0]?.id ?? null;
   if (!raw) return;
   const nums = String(raw).split(",").map(x => x.trim()).filter(Boolean);
-  await db.transaction(async (tx) => {
+  // Batch 40: inside a caller's transaction the work joins it; on its own it still opens one.
+  const run = async (tx: DbExec) => {
     const newNums: string[] = [];
     for (const num of nums) {
       if (/\(\d+\)\s*$/.test(num)) { newNums.push(num); continue; } // already archived
@@ -4475,7 +4484,9 @@ export async function archiveAgentCrdts(traineeCode: string): Promise<void> {
     }
     await tx.update(workforceAgents).set({ crdts: newNums.join(", "), updatedAt: new Date() })
       .where(eq(workforceAgents.traineeCode, traineeCode));
-  });
+  };
+  if (exec) await run(exec);
+  else await (db as DbExec).transaction(async (tx) => run(tx as unknown as DbExec));
 }
 
 const TERMINAL_AGENT_STATUSES = ["resigned", "terminated", "blacklisted"];
@@ -4588,49 +4599,33 @@ export async function processDueSeparations(): Promise<number> {
   ));
   let count = 0;
   for (const sep of due) {
-    // Claim the row: only the caller that flips appliedAt runs the cascade.
-    const claim = await db.update(agentSeparations).set({ appliedAt: now })
-      .where(and(eq(agentSeparations.id, sep.id), isNull(agentSeparations.appliedAt)));
-    const claimed = (claim as unknown as [{ affectedRows?: number }])[0]?.affectedRows
-      ?? (claim as { rowsAffected?: number }).rowsAffected ?? 1;
-    if (!claimed) continue;
+    // Batch 40: the claim and the whole cascade are ONE transaction. If anything fails the claim is rolled back
+    // with it, so the next run retries from a clean state — nothing is left half-applied, and there is no
+    // separate "release the claim" step that could itself fail.
     try {
-      const status = sep.type === "termination" ? "terminated" : "resigned";
-      const ag = await db.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
-        .from(workforceAgents).where(eq(workforceAgents.traineeCode, sep.agentCode)).limit(1);
-      // Batch 10 (DATA-02): someone who already left (terminated / blacklisted / resigned on the spot) is never
-      // re-separated — that turned "terminated" into "resigned" and re-opened a settled salary.
-      if (!ag[0] || ["resigned", "terminated", "blacklisted"].includes(ag[0].agentStatus ?? "")) continue;
-      // salarySettled:false queues the leaver for settlement instead of vanishing.
-      await db.update(workforceAgents)
-        .set({ agentStatus: status, isActive: false, salarySettled: false, updatedAt: new Date() })
-        .where(eq(workforceAgents.traineeCode, sep.agentCode));
-      await db.delete(agentCredentials).where(eq(agentCredentials.traineeCode, sep.agentCode));
-      // Credentials alone don't kill live JWTs — stamp the revocation too.
-      try { await revokeAgentSessions(sep.agentCode); } catch { /* non-fatal */ }
-      if (ag[0]?.candidateId) {
-        await db.update(candidates).set({ status, updatedAt: new Date() }).where(eq(candidates.id, ag[0].candidateId));
-      }
-      // Exit checklist row (settlement queue + archive flow both read it).
-      const [epExist] = await db.select({ id: exitProcess.id }).from(exitProcess)
-        .where(eq(exitProcess.traineeCode, sep.agentCode)).limit(1);
-      const exitType = sep.type === "termination" ? "termination" as const : "resignation" as const;
-      if (!epExist) {
-        await db.insert(exitProcess).values({
-          traineeCode: sep.agentCode, exitType, settlementDone: false,
-          lastWorkingDay: sep.lastWorkingDay ?? null, updatedAt: now,
+      const applied = await db.transaction(async (tx0) => {
+        const tx = tx0 as unknown as DbExec;
+        // Claim the row: only the caller that flips appliedAt runs the cascade.
+        const claim = await tx.update(agentSeparations).set({ appliedAt: now })
+          .where(and(eq(agentSeparations.id, sep.id), isNull(agentSeparations.appliedAt)));
+        const claimed = (claim as unknown as [{ affectedRows?: number }])[0]?.affectedRows
+          ?? (claim as { rowsAffected?: number }).rowsAffected ?? 1;
+        if (!claimed) return false;
+        const [ag] = await tx.select({ candidateId: workforceAgents.candidateId, agentStatus: workforceAgents.agentStatus })
+          .from(workforceAgents).where(eq(workforceAgents.traineeCode, sep.agentCode)).for("update").limit(1);
+        // Batch 10 (DATA-02): someone who already left (terminated / blacklisted / resigned on the spot) is never
+        // re-separated — that turned "terminated" into "resigned" and re-opened a settled salary.
+        if (!ag || ["resigned", "terminated", "blacklisted"].includes(ag.agentStatus ?? "")) return false;
+        const terminated = sep.type === "termination";
+        await applySeparationCascade(tx, {
+          agentCode: sep.agentCode, candidateId: ag.candidateId ?? null, status: terminated ? "terminated" : "resigned", now,
+          checklist: { mode: "due", exitType: terminated ? "termination" : "resignation", lastWorkingDay: sep.lastWorkingDay ?? null },
         });
-      } else {
-        await db.update(exitProcess)
-          .set({ exitType, lastWorkingDay: sep.lastWorkingDay ?? null, updatedAt: now })
-          .where(eq(exitProcess.traineeCode, sep.agentCode));
-      }
-      await archiveAgentCrdts(sep.agentCode);
-      count++;
+        return true;
+      });
+      if (applied) { await forgetAgentSession(sep.agentCode); count++; }
     } catch (err) {
-      // Cascade failed after the claim — release it so the next caller retries.
       console.error("[separations] cascade failed for", sep.agentCode, err);
-      await db.update(agentSeparations).set({ appliedAt: null }).where(eq(agentSeparations.id, sep.id));
     }
   }
   return count;
