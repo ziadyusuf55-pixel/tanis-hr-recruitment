@@ -53,6 +53,7 @@ const CoachingAdmin = lazyPage(() => import("./pages/CoachingAdmin"));
 const CommissionAdmin = lazyPage(() => import("./pages/CommissionAdmin"));
 const BusinessDevelopment = lazyPage(() => import("./pages/BusinessDevelopment"));
 const AgentProfileHR = lazyPage(() => import("./pages/AgentProfileHR"));
+const ManagementProfiles = lazyPage(() => import("./pages/ManagementProfiles"));
 const LeaveManagement = lazyPage(() => import("./pages/LeaveManagement"));
 const Contracts = lazyPage(() => import("./pages/Contracts"));
 const Advances = lazyPage(() => import("./pages/Advances"));
@@ -168,6 +169,7 @@ function Router() {
       <Route path="/commission" component={() => <ProtectedRoute component={CommissionAdmin} />} />
       <Route path="/business-development" component={() => <ProtectedRoute component={BusinessDevelopment} />} />
       <Route path="/agent-profiles" component={() => <ProtectedRoute component={AgentProfileHR} />} />
+      <Route path="/management-profiles" component={() => <ProtectedRoute component={ManagementProfiles} />} />
       <Route path="/contracts" component={() => <ProtectedRoute component={Contracts} />} />
       <Route path="/advances"  component={() => <ProtectedRoute component={Advances} />} />
       <Route path="/leave-management" component={() => <ProtectedRoute component={LeaveManagement} />} />

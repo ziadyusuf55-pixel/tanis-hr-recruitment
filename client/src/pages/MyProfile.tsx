@@ -131,6 +131,9 @@ export default function MyProfile() {
       {/* My payslip — the employee's own payroll row, read-only */}
       <MyPayslipSection />
 
+      {/* Appraisals written about me (Batch 43) */}
+      <MyAppraisalsSection />
+
       {/* Leave requests section */}
       <MyLeaveSection />
     </div>
@@ -215,6 +218,37 @@ function MyPayslipSection() {
           </div>
         </div>
       )}
+    </CardContent></Card>
+  );
+}
+
+function MyAppraisalsSection() {
+  const { data: rows = [], isLoading, isError, refetch } = trpc.appraisals.mine.useQuery();
+  const day = (ms: number) => new Date(Number(ms)).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  return (
+    <Card><CardContent className="p-4 space-y-3">
+      <div>
+        <p className="text-sm font-semibold">My Appraisals</p>
+        <p className="text-xs text-muted-foreground">Written by your management. Only you, HR and management can see them.</p>
+      </div>
+      {isLoading && <p className="text-xs text-muted-foreground text-center py-2">Loading…</p>}
+      {isError && (
+        <div role="alert" className="text-xs text-center py-2 space-y-2">
+          <p className="text-red-600">Your appraisals could not be loaded.</p>
+          <Button size="sm" variant="outline" onClick={() => refetch()}>Try again</Button>
+        </div>
+      )}
+      {!isLoading && !isError && rows.length === 0 && <p className="text-xs text-muted-foreground text-center py-2">No appraisals yet.</p>}
+      {!isError && rows.map((a) => (
+        <div key={a.id} className="rounded-lg border p-3">
+          <div className="flex items-start justify-between gap-2">
+            <p className="text-sm font-medium">{a.title}{a.period ? <span className="text-muted-foreground font-normal"> · {a.period}</span> : null}</p>
+            {a.rating != null && <span className="text-xs font-semibold whitespace-nowrap" style={{ color: BRAND }} aria-label={`Rating ${a.rating} out of 5`}>{a.rating} / 5</span>}
+          </div>
+          <p className="text-sm mt-1 whitespace-pre-wrap">{a.body}</p>
+          <p className="text-[11px] text-muted-foreground mt-2">{a.writtenByName ? `From ${a.writtenByName} · ` : ""}{day(a.createdAt)}</p>
+        </div>
+      ))}
     </CardContent></Card>
   );
 }

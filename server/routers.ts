@@ -4047,6 +4047,90 @@ async function ownWorkforceRowForLogin(openId: string | null | undefined) {
   return rows.length === 1 ? rows[0]! : null;
 }
 
+// ─── Appraisals (Batch 43, owner decision 24 Nov 2026) ───────────────────────
+// Written by the owner, managers and HR about MANAGEMENT staff (anyone who is not an agent). The person reads their
+// own on My Profile; the owner, HR and managers read them on Management Profiles.
+const appraisalsRouter = router({
+  listFor: roleProcedure("hr", "manager")
+    .input(z.object({ workforceAgentId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const { appraisals } = await import("../drizzle/schema");
+      const { eq, desc } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      return db.select().from(appraisals).where(eq(appraisals.workforceAgentId, input.workforceAgentId)).orderBy(desc(appraisals.createdAt));
+    }),
+
+  create: roleProcedure("hr", "manager")
+    .input(z.object({
+      workforceAgentId: z.number().int().positive(),
+      title: z.string().trim().min(1).max(255),
+      period: z.string().trim().max(60).optional(),
+      rating: z.number().int().min(1).max(5).nullable().optional(),
+      body: z.string().trim().min(1).max(10000),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      if (!ctx.user?.openId) throw new TRPCError({ code: "UNAUTHORIZED" });
+      const { getDb } = await import("./db");
+      const { appraisals, workforceAgents } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const [subject] = await db.select({ id: workforceAgents.id, employeeType: workforceAgents.employeeType, openId: workforceAgents.openId, fullName: workforceAgents.fullName })
+        .from(workforceAgents).where(eq(workforceAgents.id, input.workforceAgentId)).limit(1);
+      if (!subject) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found." });
+      if (!subject.employeeType || subject.employeeType === "agent") {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Appraisals are for management staff." });
+      }
+      if (subject.openId && subject.openId === ctx.user.openId) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "You can't write your own appraisal." });
+      }
+      const [res] = await db.insert(appraisals).values({
+        workforceAgentId: subject.id, title: input.title, period: input.period || null, rating: input.rating ?? null, body: input.body,
+        writtenByOpenId: ctx.user.openId, writtenByName: ctx.user.name ?? ctx.user.email ?? null, createdAt: Date.now(),
+      });
+      const id = (res as { insertId?: number }).insertId ?? null;
+      // The text itself is not copied into the audit log — only who wrote one about whom.
+      await auditEntry(ctx.user, "appraisal_create", "agent", String(subject.id), JSON.stringify({ id, employee: subject.fullName ?? null, title: input.title, rating: input.rating ?? null }));
+      return { ok: true, id } as const;
+    }),
+
+  /** The owner, or the person who wrote it. */
+  delete: roleProcedure("hr", "manager")
+    .input(z.object({ id: z.number().int().positive() }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { appraisals } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const [row] = await db.select().from(appraisals).where(eq(appraisals.id, input.id)).limit(1);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Appraisal not found." });
+      if (ctx.user?.role !== "owner" && row.writtenByOpenId !== ctx.user?.openId) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner or the person who wrote it can delete an appraisal." });
+      }
+      await db.delete(appraisals).where(eq(appraisals.id, input.id));
+      await auditEntry(ctx.user, "appraisal_delete", "agent", String(row.workforceAgentId), JSON.stringify({ id: row.id, title: row.title, writtenBy: row.writtenByName }));
+      return { ok: true } as const;
+    }),
+
+  /** A staff login reads ITS OWN appraisals. The employee is taken from the login only. */
+  mine: staffProcedure.query(async ({ ctx }) => {
+    const me = await ownWorkforceRowForLogin(ctx.user?.openId);
+    if (!me) return [];
+    const { getDb } = await import("./db");
+    const { appraisals } = await import("../drizzle/schema");
+    const { eq, desc } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    return db.select({
+      id: appraisals.id, title: appraisals.title, period: appraisals.period, rating: appraisals.rating, body: appraisals.body,
+      writtenByName: appraisals.writtenByName, createdAt: appraisals.createdAt,
+    }).from(appraisals).where(eq(appraisals.workforceAgentId, me.id)).orderBy(desc(appraisals.createdAt));
+  }),
+});
+
 const payrollV2Router = router({
   uploadPayrollV2: roleProcedure("finance", "hr", "manager")
     .input(z.object({
@@ -11666,6 +11750,7 @@ export const appRouter = router({
   apiKeys: apiKeysRouter,
   bd: bdRouter,
   warnings: warningsRouter,
+  appraisals: appraisalsRouter,
   presence: presenceRouter,
   crdtsArchive: crdtsArchiveRouter,
   hr: hrRouter,

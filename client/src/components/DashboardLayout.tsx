@@ -62,6 +62,7 @@ const NAV: NavItem[] = [
     children: [
       { icon: Users,       label: "Recruitment",         path: "/candidates" },
       { icon: UserCog,     label: "Agent Profiles",      path: "/agent-profiles" },
+      { icon: UserCog,     label: "Management Profiles", path: "/management-profiles" },
       { icon: CalendarDays,label: "Leave Management",    path: "/leave-management" },
       { icon: AlertTriangle, label: "Warnings",           path: "/warnings" },
       { icon: Banknote,    label: "Salary",              path: "/payroll" },

@@ -1583,6 +1583,21 @@ export const slackPingLog = mysqlTable("slack_ping_log", {
   messageTs: varchar("messageTs", { length: 100 }),       // Slack message timestamp for threading
 });
 
+// ─── Appraisals (Batch 43) ──────────────────────────────────────────────────
+/** A written appraisal of a management employee by someone above them. The person reads their own on My Profile. */
+export const appraisals = mysqlTable("appraisals", {
+  id:               int("id").autoincrement().primaryKey(),
+  workforceAgentId: int("workforceAgentId").notNull(),            // who it is about (permanent employee id)
+  title:            varchar("title", { length: 255 }).notNull(),
+  period:           varchar("period", { length: 60 }),            // free text, e.g. "Q4 2026"
+  rating:           int("rating"),                                // 1-5, optional
+  body:             text("body").notNull(),
+  writtenByOpenId:  varchar("writtenByOpenId", { length: 255 }).notNull(),
+  writtenByName:    varchar("writtenByName", { length: 255 }),
+  createdAt:        bigint("createdAt", { mode: "number" }).notNull(),
+});
+export type Appraisal = typeof appraisals.$inferSelect;
+
 // ─── Agent Warnings (Disciplinary) ──────────────────────────────────────────
 export const agentWarnings = mysqlTable("agent_warnings", {
   id:           int("id").autoincrement().primaryKey(),
