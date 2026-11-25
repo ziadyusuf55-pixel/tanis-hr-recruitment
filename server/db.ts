@@ -1,4 +1,5 @@
 import { assertTeamAssignment, nextTeamId } from "./teamAssignments";
+import { payBlockedNow as payBlockedNowSync } from "./_core/payScope";
 import { assertWorkforceEmailNotStaffLogin } from "./workforceEmail";
 import { and, asc, desc, eq, getTableColumns, gte, inArray, isNotNull, isNull, lte, notInArray, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
@@ -3282,7 +3283,10 @@ export async function getPayrollStatusPage(month: string) {
 
 // ─── Management salaries (owner decision 18 Nov 2026): visible to HR and the owner only ───
 export type ManagementPayrollIdentity = { ids: Set<number>; codes: Set<string>; crdts: Set<string> };
-export const canSeeManagementPay = (role?: string | null) => role === "hr" || role === "owner";
+export const canSeeManagementPay = (role?: string | null) => {
+  if (payBlockedNowSync()) return false; // Batch 44: an HR login with no payroll page handles no pay at all
+  return role === "hr" || role === "owner";
+};
 export const MANAGEMENT_PAY_FORBIDDEN = "Management salaries are handled by HR and the owner only.";
 /** Workforce ids, staff codes and dialer numbers of everyone who is NOT an ordinary agent (team leads, managers, HR, …).
  *  Batch 31: dialer numbers are included so legacy payroll rows that carry only a CRDTS are recognised too. */

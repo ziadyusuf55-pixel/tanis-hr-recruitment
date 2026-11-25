@@ -83,6 +83,53 @@ function Appraisals({ employee, myOpenId, isOwner }: { employee: Emp; myOpenId: 
   );
 }
 
+/** Batch 44: an HR login either has payroll access or sees no pay anywhere. The owner, or an HR login that has it,
+ *  switches it for another HR login. */
+function HrPayrollAccess() {
+  const utils = trpc.useUtils();
+  const { data, isError } = trpc.auth.listHrPayAccess.useQuery(undefined, { retry: false });
+  const set = trpc.auth.setHrPayAccess.useMutation({
+    onSuccess: (res) => { utils.auth.listHrPayAccess.invalidate(); toast.success(res.hasPayroll ? "Payroll access given" : "Payroll access removed"); },
+    onError: (e) => toast.error(e.message),
+  });
+  if (isError || !data || data.people.length === 0) return null;
+  return (
+    <Card>
+      <CardContent className="p-4 space-y-2">
+        <div>
+          <p className="text-sm font-semibold">HR payroll access</p>
+          <p className="text-xs text-muted-foreground">An HR login with payroll access sees and enters all pay, including management salaries. Without it, that login sees no pay anywhere in the Hub — no payroll pages, no salary figures on profiles, no advances or commission.{data.canManage ? " You can switch it for another HR login." : " The owner or an HR login with payroll access can switch it."}</p>
+        </div>
+        <div className="border rounded-lg divide-y">
+          {data.people.map((p) => (
+            <div key={p.openId} className="flex flex-wrap items-center justify-between gap-2 px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-sm font-medium truncate">{p.name || "No name"}{p.isMe ? " (you)" : ""}</p>
+                <p className="text-xs text-muted-foreground">{p.email || "no email"}</p>
+              </div>
+              <div className="flex items-center gap-2">
+                <span className={`text-[11px] rounded-full px-2 py-0.5 ${p.hasPayroll ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}>{p.hasPayroll ? "Payroll access" : "No payroll access"}</span>
+                {data.canManage && !p.isMe && (
+                  <Button size="sm" variant="outline" disabled={set.isPending}
+                    onClick={() => {
+                      const name = p.name || p.email || "this login";
+                      const msg = p.hasPayroll
+                        ? `Remove payroll access from ${name}? They will see no pay anywhere in the Hub.`
+                        : `Give ${name} payroll access? They will see and enter ALL pay, including management salaries.`;
+                      if (confirm(msg)) set.mutate({ openId: p.openId, allow: !p.hasPayroll });
+                    }}>
+                    {p.hasPayroll ? "Remove access" : "Give access"}
+                  </Button>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+      </CardContent>
+    </Card>
+  );
+}
+
 export default function ManagementProfiles() {
   const { user } = useAuth();
   const me = user as { openId?: string | null; role?: string | null } | null;
@@ -106,6 +153,7 @@ export default function ManagementProfiles() {
         <h1 className="text-2xl font-bold tracking-tight">Management Profiles</h1>
         <p className="text-muted-foreground text-sm mt-1">Everyone who is not an agent: managers, team leads, HR, finance, IT and office staff. Open a person to see their details and appraisals.</p>
       </div>
+      <HrPayrollAccess />
       <div className="flex flex-wrap items-center gap-3">
         <Input aria-label="Search management" className="max-w-xs" placeholder="Search by name, email or position" value={search} onChange={(e) => setSearch(e.target.value)} />
         <label className="flex items-center gap-1.5 text-xs cursor-pointer"><input type="checkbox" checked={showFormer} onChange={(e) => setShowFormer(e.target.checked)} /> Show people who have left</label>

@@ -11,7 +11,7 @@ import { z } from "zod";
 import { parse as parseCookieHeader } from "cookie";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
-import { staffProcedure, protectedProcedure, adminProcedure, roleProcedure, agentProcedure, agentOrStaffProcedure, publicProcedure, router, isStaff, isFullAccess, canSeeMoney } from "./_core/trpc";
+import { staffProcedure, protectedProcedure, adminProcedure, roleProcedure, agentProcedure, agentOrStaffProcedure, publicProcedure, router, isStaff, isFullAccess, canSeeMoney, canSeePay } from "./_core/trpc";
 import {
   bulkAssignClientInput, candidateAssignmentFields,
   hasCandidateAssignmentPatch, requireCandidateAssignmentWriteRole,
@@ -474,6 +474,58 @@ const authRouter = router({
       });
       await auditEntry(ctx.user, "remove_user", "user", input.openId, JSON.stringify({ hadRole: _ruTarget?.role ?? null, email: _ruTarget?.email ?? null }));
       return { ok: true } as const;
+    }),
+
+  // ── Batch 44 (owner decision 25 Nov 2026): payroll access for HR logins ──
+  // An HR login either holds the payroll pages (sees and enters all pay, management included) or holds none of them
+  // (sees no pay anywhere). The owner, or an HR login that HAS payroll access, can switch it for ANOTHER HR login.
+  listHrPayAccess: roleProcedure("hr").query(async ({ ctx }) => {
+    const { isPayBlocked } = await import("./_core/payScope");
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    const { users } = await import("../drizzle/schema");
+    const { eq } = await import("drizzle-orm");
+    const rows = await db.select({ openId: users.openId, name: users.name, email: users.email, role: users.role, permissions: users.permissions }).from(users).where(eq(users.role, "hr"));
+    const canManage = ctx.user?.role === "owner" || (ctx.user?.role === "hr" && !isPayBlocked(ctx.user));
+    return {
+      canManage,
+      people: rows.map(r => ({
+        openId: r.openId, name: r.name, email: r.email,
+        hasPayroll: !isPayBlocked(r), fullAccess: Array.isArray(r.permissions) && (r.permissions as unknown[]).includes("*"),
+        isMe: r.openId === ctx.user?.openId,
+      })),
+    };
+  }),
+  setHrPayAccess: roleProcedure("hr")
+    .input(z.object({ openId: z.string().min(1), allow: z.boolean() }))
+    .mutation(async ({ ctx, input }) => {
+      const { isPayBlocked, MONEY_PAGES } = await import("./_core/payScope");
+      if (ctx.user?.role !== "owner" && !(ctx.user?.role === "hr" && !isPayBlocked(ctx.user))) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner or an HR login that has payroll access can change this." });
+      }
+      if (input.openId === ctx.user?.openId) throw new TRPCError({ code: "FORBIDDEN", message: "You can't change your own payroll access." });
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { users } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const { ALL_MODULE_PATHS, ALWAYS_ON_PAGE } = await import("../client/src/lib/roleTabs");
+      return db.transaction(async (tx) => {
+        const [target] = await tx.select({ openId: users.openId, role: users.role, name: users.name, email: users.email, permissions: users.permissions })
+          .from(users).where(eq(users.openId, input.openId)).for("update").limit(1);
+        if (!target) throw new TRPCError({ code: "NOT_FOUND", message: "That login was not found." });
+        if (target.role !== "hr") throw new TRPCError({ code: "BAD_REQUEST", message: "This switch is for HR logins only." });
+        if (target.permissions === null) throw new TRPCError({ code: "BAD_REQUEST", message: "This login has no access at all. Give it a role first." });
+        const current = Array.isArray(target.permissions) ? (target.permissions as unknown[]).filter((p): p is string => typeof p === "string") : [];
+        const base = current.includes("*") ? [...ALL_MODULE_PATHS] : current;
+        const money = MONEY_PAGES as readonly string[];
+        const next = input.allow
+          ? Array.from(new Set([...base, ...money]))
+          : base.filter(p => !money.includes(p));
+        if (!next.includes(ALWAYS_ON_PAGE)) next.push(ALWAYS_ON_PAGE);
+        await tx.update(users).set({ permissions: next }).where(eq(users.openId, input.openId));
+        await auditEntry(ctx.user, input.allow ? "hr_payroll_access_given" : "hr_payroll_access_removed", "user", input.openId, JSON.stringify({ name: target.name ?? null, email: target.email ?? null }));
+        return { ok: true, hasPayroll: input.allow } as const;
+      });
     }),
 
   listManualPayrollAgents: staffProcedure.query(async ({ ctx }) => {
@@ -1684,7 +1736,7 @@ const agentRouter = router({
       // owner/admin). "Any staff" was too broad: team leads and BD must not be
       // able to pull another employee's pay through the API (owner decision).
       const isOwnRecord = ctx.agent?.candidateId === input.candidateId;
-      const staffMoney = canSeeMoney((ctx.user as { role?: string } | null)?.role) && !staffLockedOut(ctx.user); // A09
+      const staffMoney = canSeePay((ctx.user as { role?: string } | null)?.role) && !staffLockedOut(ctx.user); // A09 · Batch 44
       if (!isOwnRecord && !staffMoney) throw new TRPCError({ code: "UNAUTHORIZED" });
       if (!staffMoney && ctx.agent?.mustChangePassword) throw new TRPCError({ code: "FORBIDDEN", message: "You must change your password before using the portal." });
       const rows = await getPayrollByCandidateId(input.candidateId);
@@ -3100,6 +3152,11 @@ const workforceRouter = router({
           payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments,
         };
       }
+      // Batch 44: a login with no payroll access keeps identity details and documents, but gets no pay and no
+      // bank / wallet details.
+      if (!canSeePay(ctx.user?.role)) {
+        return { agent, documents, paymentMethods: [] as typeof paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments };
+      }
       // Batch 31: a management employee's pay leaves for HR and the owner only.
       if ((agent as { employeeType?: string | null }).employeeType && (agent as { employeeType?: string | null }).employeeType !== "agent"
         && !(await import("./db")).canSeeManagementPay(ctx.user?.role)) {
@@ -3870,6 +3927,7 @@ const separationRouter = router({
   listFormerAgents: staffProcedure
     .query(async ({ ctx }) => {
       const money = canSeeMoney(ctx.user?.role);
+      const pay$ = canSeePay(ctx.user?.role); // Batch 44: identity details follow the role; pay follows payroll access
       const { getDb, canSeeManagementPay: _faCan } = await import("./db");
       const { eq, or, inArray, desc } = await import("drizzle-orm");
       const db = await getDb();
@@ -3907,7 +3965,7 @@ const separationRouter = router({
         return {
           agent: money ? a : redactAgentRow(a as unknown as Record<string, unknown>, ctx.user?.role) as typeof a,
           requests: reqByCode[a.traineeCode] ?? [],
-          payroll: money ? pay : ([] as typeof pay),
+          payroll: pay$ ? pay : ([] as typeof pay),
           performance: crdtsCycles[a.crdts ?? ""] ?? [],
           violations: violByCode[a.traineeCode] ?? [],
           coaching: coachByCode[a.traineeCode] ?? [],
@@ -3915,7 +3973,7 @@ const separationRouter = router({
           // "Total paid" = money that actually LEFT: amountPaid when recorded
           // (full finalPay incl. commission/adjustments, and partials count),
           // falling back to net+commission for legacy paid rows with no amount.
-          totalPaidEgp: money ? pay.reduce((s, p) => {
+          totalPaidEgp: pay$ ? pay.reduce((s, p) => {
             const paid = parseFloat(String(p.amountPaid ?? 0)) || 0;
             if (paid > 0) return s + paid;
             if (p.paymentStatus === "paid") {
@@ -5226,6 +5284,14 @@ const employeesRouter = router({
           performance: perfNoMoney as unknown as typeof perf,
           candidate: (candidate ? redactAgentRow(candidate as Record<string, unknown>, ctx.user?.role) : candidate) as typeof candidate,
           joinDate: wfRow?.joinDate ?? null,
+        };
+      }
+      // Batch 44: a login with no payroll access keeps the profile but gets no pay, commission or revenue figures.
+      if (!canSeePay(ctx.user?.role)) {
+        return {
+          payroll: [] as typeof payroll, commissions: [] as typeof commissionRows, leaderboard: [] as typeof leaderboard,
+          performance: perf.map(r => ({ ...r, revenue: null, profit: null, commissionEgp: null })) as unknown as typeof perf,
+          candidate, joinDate: wfRow?.joinDate ?? null,
         };
       }
       // Batch 31: management pay (salary rows and commission) leaves for HR and the owner only.
@@ -9457,7 +9523,7 @@ const clientsRouter = router({
         String((a as { crdts?: string | null }).crdts ?? "").split(",").map(x => x.trim()).filter(Boolean)
       )));
       let payroll: typeof payrollRecords.$inferSelect[] = [];
-      if (canSeeMoney(ctx.user?.role) && (agentCodes.length > 0 || payrollCrdts.length > 0)) {
+      if (canSeePay(ctx.user?.role) && (agentCodes.length > 0 || payrollCrdts.length > 0)) {
         const { or: orOp } = await import("drizzle-orm");
         const keyMatch = agentCodes.length && payrollCrdts.length
           ? orOp(inArray(payrollRecords.agentCode, agentCodes), inArray(payrollRecords.crdts, payrollCrdts))

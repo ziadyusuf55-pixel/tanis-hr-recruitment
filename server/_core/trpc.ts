@@ -2,6 +2,7 @@ import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import { allowedDuringForcedPasswordChange } from "./policy";
 import { assertModuleAccess, moduleAccessAllowed, modulePermissionsEnforced } from "./modulePermissions";
+import { assertPayAccess, payBlockedNow, runWithPayScope } from "./payScope";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
 
@@ -28,6 +29,14 @@ export const MONEY_ROLES: readonly HubRole[] = ["owner", "admin", "manager", "hr
 export function canSeeMoney(role?: string | null): boolean {
   return MONEY_ROLES.includes((role ?? "") as HubRole);
 }
+/**
+ * Batch 44: may this request see PAY (salaries, payslips, commission amounts, bank details)?
+ * `canSeeMoney` also guards identity details (national ID, address, emergency contact) that an HR login without
+ * payroll access still needs, so it stays role-only. Pay is the role AND not being a pay-blocked login.
+ */
+export function canSeePay(role?: string | null): boolean {
+  return canSeeMoney(role) && !payBlockedNow();
+}
 export const NO_ACCESS_ROLES: readonly HubRole[] = ["user", "viewer"];
 
 export function isFullAccess(role?: string | null): boolean {
@@ -42,7 +51,7 @@ export function isStaff(role?: string | null): boolean {
  *  endpoints that the "Waiting for access" screen needs. */
 const requireUser = t.middleware(async ({ ctx, next }) => {
   if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
-  return next({ ctx: { ...ctx, user: ctx.user } });
+  return runWithPayScope(ctx.user, ((user) => () => next({ ctx: { ...ctx, user } }))(ctx.user));
 });
 
 /** Default for every admin-side endpoint: logged in AND holds an assigned role. */
@@ -56,8 +65,8 @@ const requireStaff = t.middleware(async ({ ctx, next, path }) => {
   if (ctx.user.role !== "owner" && ctx.user.permissions === null) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
   }
-  assertModuleAccess(ctx.user, path); // Batch 33: page permissions are enforced here, not only in the menu
-  return next({ ctx: { ...ctx, user: ctx.user } });
+  assertModuleAccess(ctx.user, path); assertPayAccess(ctx.user, path); // Batch 33 pages, Batch 44 payroll: page permissions are enforced here, not only in the menu
+  return runWithPayScope(ctx.user, ((user) => () => next({ ctx: { ...ctx, user } }))(ctx.user));
 });
 
 /** owner / admin only. */
@@ -67,8 +76,8 @@ const requireAdmin = t.middleware(async ({ ctx, next, path }) => {
   if (ctx.user.role !== "owner" && ctx.user.permissions === null) {
     throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
   }
-  assertModuleAccess(ctx.user, path); // Batch 33
-  return next({ ctx: { ...ctx, user: ctx.user } });
+  assertModuleAccess(ctx.user, path); assertPayAccess(ctx.user, path); // Batch 33 pages, Batch 44 payroll
+  return runWithPayScope(ctx.user, ((user) => () => next({ ctx: { ...ctx, user } }))(ctx.user));
 });
 
 /** Any of the listed roles (owner/admin always pass). */
@@ -82,8 +91,8 @@ export function requireRole(...roles: HubRole[]) {
     if (role !== "owner" && ctx.user.permissions === null) {
       throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });
     }
-    assertModuleAccess(ctx.user, path); // Batch 33
-    return next({ ctx: { ...ctx, user: ctx.user } });
+    assertModuleAccess(ctx.user, path); assertPayAccess(ctx.user, path); // Batch 33 pages, Batch 44 payroll
+    return runWithPayScope(ctx.user, ((user) => () => next({ ctx: { ...ctx, user } }))(ctx.user));
   });
 }
 
@@ -122,7 +131,8 @@ const requireAgentOrStaff = t.middleware(async ({ ctx, next, path }) => {
     }
     return next({ ctx: { ...ctx, user: null } });
   }
-  return next({ ctx });
+  if (staffOk && ctx.user && !ctx.agent) assertPayAccess(ctx.user, path); // Batch 44
+  return runWithPayScope(staffOk ? ctx.user : null, () => next({ ctx }));
 });
 
 // ─── Procedures ───────────────────────────────────────────────────────────────
