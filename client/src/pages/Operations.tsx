@@ -855,10 +855,24 @@ export default function Operations() {
     if (!teamsList.some(team => String(team.id) === teamFilter)) setTeamFilter("all");
   }, [teamsList, teamsLoaded, teamsFetching, teamsError, teamFilter]);
   const selectedTeam = teamFilter !== "all" && teamFilter !== "none" ? (teamsList.find(team => String(team.id) === teamFilter) ?? null) : null;
-  // A selected team fixes the campaign for the plan and the forecast; otherwise the tab's own picker decides.
-  const effPlanCampaignId = selectedTeam?.campaignId ?? planCampaignId;
+  // Batch 46: every team is its own unit. `teamArg` is what the plan and forecast are asked for — a team id, the
+  // default team (Tanis = agents in no team), or nothing when all teams are shown.
+  const teamArg = selectedTeam ? { teamId: selectedTeam.id } : teamFilter === "none" ? { noTeam: true } : {};
+  const pickedTeamName = selectedTeam?.name ?? (teamFilter === "none" ? DEFAULT_TEAM_NAME : null);
+  const teamCampaigns = selectedTeam ? teamCampaignIds(selectedTeam) : [];
+  // The campaign shown for the picked team: its only campaign if it has one; never a campaign left over from
+  // another team; otherwise whatever the tab's own picker says.
+  const campaignForTeam = (chosen: number | null) => {
+    if (!selectedTeam) return chosen;
+    if (selectedTeam.campaignId) return selectedTeam.campaignId;
+    if (teamCampaigns.length === 1) return teamCampaigns[0]!;
+    if (teamCampaigns.length > 1 && chosen != null && !teamCampaigns.includes(chosen)) return null;
+    return chosen;
+  };
+  const teamHasOneCampaign = !!selectedTeam && (!!selectedTeam.campaignId || teamCampaigns.length === 1);
+  const effPlanCampaignId = campaignForTeam(planCampaignId);
   const { data: operationPlan, isLoading: loadingPlan } = trpc.campaigns.getOperationPlan.useQuery(
-    { campaignId: effPlanCampaignId!, weekOffset: planWeekOffset, ...(selectedTeam ? { teamId: selectedTeam.id } : {}) },
+    { campaignId: effPlanCampaignId!, weekOffset: planWeekOffset, ...teamArg },
     { enabled: effPlanCampaignId != null }
   );
   const applyTeamDefaultsMut = trpc.teams.applyDefaults.useMutation({
@@ -904,9 +918,9 @@ export default function Operations() {
   // positions table (isActive && agentStatus === "active") on the same page.
   const headcountAgents = useMemo(() => (agents as WorkforceAgent[]).filter(a => !a.isDemo && a.agentStatus === "active"), [agents]);
   const [forecastCampaignId, setForecastCampaignId] = useState<number | null>(null);
-  const effForecastCampaignId = selectedTeam?.campaignId ?? forecastCampaignId;
+  const effForecastCampaignId = campaignForTeam(forecastCampaignId);
   const { data: forecast = [], isLoading: loadingForecast } = trpc.campaigns.headcountForecast.useQuery(
-    { campaignId: effForecastCampaignId!, ...(selectedTeam ? { teamId: selectedTeam.id } : {}) },
+    { campaignId: effForecastCampaignId!, ...teamArg },
     { enabled: effForecastCampaignId != null }
   );
 
@@ -1940,15 +1954,15 @@ export default function Operations() {
       {activeTab === "forecast" && (
         <div>
           <div className="flex items-center gap-3 mb-4">
-            {selectedTeam && <span className="text-sm font-medium">Team {selectedTeam.name} <span className="text-muted-foreground font-normal">· minimum {selectedTeam.minHeadcount} per day</span></span>}
-            {selectedTeam?.campaignId ? null : (
+            {pickedTeamName && <span className="text-sm font-medium">Team {pickedTeamName}{selectedTeam ? <span className="text-muted-foreground font-normal"> · minimum {selectedTeam.minHeadcount} per day</span> : null}</span>}
+            {teamHasOneCampaign ? null : (
               <select
                 className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
                 value={forecastCampaignId ?? ""}
                 onChange={e => setForecastCampaignId(e.target.value ? Number(e.target.value) : null)}
               >
                 <option value="">Select a campaign...</option>
-                {(campaigns as Campaign[]).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                {(teamCampaigns.length ? visibleCampaigns.filter(c => teamCampaigns.includes(c.id)) : (campaigns as Campaign[])).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
             )}
             {effForecastCampaignId != null && (
@@ -2017,15 +2031,15 @@ export default function Operations() {
       {activeTab === "plan" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
-            {selectedTeam && <span className="text-sm font-medium">Team {selectedTeam.name} <span className="text-muted-foreground font-normal">· minimum {selectedTeam.minHeadcount} per day</span></span>}
-            {selectedTeam?.campaignId ? null : (
+            {pickedTeamName && <span className="text-sm font-medium">Team {pickedTeamName}{selectedTeam ? <span className="text-muted-foreground font-normal"> · minimum {selectedTeam.minHeadcount} per day</span> : null}</span>}
+            {teamHasOneCampaign ? null : (
               <select
                 className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm min-w-[180px]"
                 value={planCampaignId ?? ""}
                 onChange={e => { setPlanCampaignId(e.target.value ? Number(e.target.value) : null); setPlanWeekOffset(0); }}
               >
                 <option value="">{positionMode ? `Select ${selectedClient?.name ?? "client"} group...` : "Select campaign..."}</option>
-                {visibleCampaigns.map(c => <option key={c.id} value={c.id}>{positionMode ? (selectedClient?.name ?? c.name) : c.name}</option>)}
+                {(teamCampaigns.length ? visibleCampaigns.filter(c => teamCampaigns.includes(c.id)) : visibleCampaigns).map(c => <option key={c.id} value={c.id}>{positionMode ? (selectedClient?.name ?? c.name) : c.name}</option>)}
               </select>
             )}
             {effPlanCampaignId != null && (
@@ -2120,7 +2134,7 @@ export default function Operations() {
           campaigns={selectedTeam && teamCampaignIds(selectedTeam).length ? visibleCampaigns.filter(c => teamCampaignIds(selectedTeam).includes(c.id)) : visibleCampaigns}
           positionMode={positionMode}
           clientName={selectedClient?.name ?? null}
-          agents={selectedTeam ? (agents as WorkforceAgent[]).filter(a => a.teamId === selectedTeam.id) : (agents as WorkforceAgent[])}
+          agents={selectedTeam ? (agents as WorkforceAgent[]).filter(a => a.teamId === selectedTeam.id) : teamFilter === "none" ? (agents as WorkforceAgent[]).filter(a => a.teamId == null) : (agents as WorkforceAgent[])}
           breakCampaignId={breakCampaignId}
           setBreakCampaignId={setBreakCampaignId}
           breakAgentCode={breakAgentCode}

@@ -2637,8 +2637,9 @@ export async function updateScheduleChangeRequest(id: number, data: Partial<{
  */
 export async function getHeadcountForecast(campaignId: number, days = 30,
   isOff?: (agent: { traineeCode: string; offDay1: number | null; offDay2: number | null }, date: string, dow: number) => boolean,
-  /** Batch 32: narrow the forecast to one team of this campaign. */
-  teamId?: number | null) {
+  /** Batch 32: narrow the forecast to one team of this campaign.
+   *  Batch 46: "none" = the default team (Tanis) — only agents who are in NO team. */
+  teamId?: number | "none" | null) {
   const db = await getDb();
   if (!db) return [];
   const { workforceAgents, leaveRequests, campaigns } = await import("../drizzle/schema");
@@ -2650,7 +2651,7 @@ export async function getHeadcountForecast(campaignId: number, days = 30,
     .where(and(eq(workforceAgents.campaignId, campaignId), eq(workforceAgents.isActive, true),
       eq(workforceAgents.agentStatus, "active"), // frozen/on-notice-inactive agents are not available capacity
       or(isNull(workforceAgents.isDemo), eq(workforceAgents.isDemo, false)),
-      ...(teamId != null ? [eq(workforceAgents.teamId, teamId)] : [])));
+      ...(teamId === "none" ? [isNull(workforceAgents.teamId)] : teamId != null ? [eq(workforceAgents.teamId, teamId)] : [])));
   const [camp] = await db.select({ workDays: campaigns.workDays }).from(campaigns).where(eq(campaigns.id, campaignId)).limit(1);
   const weekdaysOnly = camp?.workDays === "weekdays";
   const { businessDateKey } = await import("./_core/time");

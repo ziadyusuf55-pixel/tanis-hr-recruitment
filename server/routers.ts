@@ -2347,25 +2347,27 @@ const campaignsRouter = router({
     }),
 
   headcountForecast: staffProcedure
-    .input(z.object({ campaignId: z.number(), days: z.number().int().min(1).max(90).optional(), teamId: z.number().int().positive().optional() }))
+    .input(z.object({ campaignId: z.number(), days: z.number().int().min(1).max(90).optional(), teamId: z.number().int().positive().optional(), noTeam: z.boolean().optional() }))
     .query(async ({ input }) => {
       // Batch 10 (OPS-08): honour one-week swaps exactly like the Operation Plan.
       const __ovF = await loadScheduleOverrideMap();
       // Batch 32: a team id narrows the forecast to that team's agents (the team must be in this campaign).
       return getHeadcountForecast(input.campaignId, input.days ?? 30,
-        (a, date, dow) => isOffWithOverride(a, { date, dayOfWeek: dow }, __ovF), input.teamId ?? null);
+        (a, date, dow) => isOffWithOverride(a, { date, dayOfWeek: dow }, __ovF),
+        // Batch 46: the default team (Tanis) is "agents in no team" — it used to fall through to everyone.
+        input.teamId ?? (input.noTeam ? "none" : null));
     }),
 
 
   // Dynamic operation plan: 7-day grid (Mon-Sun) showing each agent's work/off status
   getOperationPlanMonth: agentOrStaffProcedure
-    .input(z.object({ campaignId: z.number(), year: z.number().int(), month: z.number().int().min(1).max(12), teamId: z.number().int().positive().optional() }))
+    .input(z.object({ campaignId: z.number(), year: z.number().int(), month: z.number().int().min(1).max(12), teamId: z.number().int().positive().optional(), noTeam: z.boolean().optional() }))
     .query(async ({ input }) => {
       const __ov = await loadScheduleOverrideMap(); // Batch 6 item 12: dated swap overrides
       const allAgentsMonth = await listWorkforceAgents(input.campaignId);
       const agents = allAgentsMonth.filter((a: { agentStatus?: string | null; isActive?: boolean | null; isDemo?: boolean | null; teamId?: number | null }) => {
         const st = a.agentStatus;
-        if (input.teamId != null && a.teamId !== input.teamId) return false; // Batch 32: one team only
+        if (!inPickedTeam(a, input)) return false; // Batch 32: one team only · Batch 46: or the default team only
         return !a.isDemo && st !== "resigned" && st !== "terminated" && st !== "blacklisted" && st !== "frozen" && st !== "inactive" && a.isActive !== false;
       });
       const campaign = await getCampaignById(input.campaignId);
@@ -2391,11 +2393,11 @@ const campaignsRouter = router({
       return { campaign, year: input.year, month: input.month, days, grid };
     }),
   getOperationPlan: agentOrStaffProcedure
-    .input(z.object({ campaignId: z.number(), weekOffset: z.number().int().optional(), teamId: z.number().int().positive().optional() }))
+    .input(z.object({ campaignId: z.number(), weekOffset: z.number().int().optional(), teamId: z.number().int().positive().optional(), noTeam: z.boolean().optional() }))
     .query(async ({ input }) => {
       const __ov = await loadScheduleOverrideMap(); // Batch 6 item 12: dated swap overrides
       const allAgents = (await listWorkforceAgents(input.campaignId))
-        .filter((a: { teamId?: number | null }) => input.teamId == null || a.teamId === input.teamId); // Batch 32: one team only
+        .filter((a: { teamId?: number | null }) => inPickedTeam(a, input)); // Batch 32: one team only · Batch 46: or the default team only
       // The Operation Plan is a live shift schedule — anyone who has LEFT the floor
       // (resigned / terminated / blacklisted / frozen) does not belong here, even if
       // their final pay is still being settled. Settlement is tracked in the exit flow.
@@ -4258,6 +4260,14 @@ async function ownHistoryForLogin(openId: string | null | undefined) {
     adherence: violations.filter(v => v.category === "attendance"),
     quality: violations.filter(v => v.category === "quality"),
   };
+}
+
+/** Batch 46: does this agent belong to the team the screen picked? A team id = that team; `noTeam` = the default
+ *  team (Tanis: agents in no team); neither = everyone. Every team's plan and forecast is its own. */
+export function inPickedTeam(agent: { teamId?: number | null }, picked: { teamId?: number | null; noTeam?: boolean | null }): boolean {
+  if (picked.teamId != null) return agent.teamId === picked.teamId;
+  if (picked.noTeam) return agent.teamId == null;
+  return true;
 }
 
 const payrollV2Router = router({

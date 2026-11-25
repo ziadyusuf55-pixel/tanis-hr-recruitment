@@ -135,18 +135,21 @@ describe("team view: forecast and operation plan narrowed to one team", () => {
   it("the forecast query carries the team condition into the roster lookup", () => {
     const dbSrc = readFileSync(join(__dirname, "db.ts"), "utf8");
     const fn = dbSrc.slice(dbSrc.indexOf("export async function getHeadcountForecast"), dbSrc.indexOf("// ─── Agent Comments"));
-    expect(fn).toContain("teamId?: number | null");
-    expect(fn).toContain("...(teamId != null ? [eq(workforceAgents.teamId, teamId)] : [])");
+    // Batch 46: the same lookup also takes "none" — the default team, agents in no team.
+    expect(fn).toContain('teamId?: number | "none" | null');
+    expect(fn).toContain('teamId != null ? [eq(workforceAgents.teamId, teamId)] : []');
     const routers = readFileSync(join(__dirname, "routers.ts"), "utf8");
-    expect(routers).toContain("isOffWithOverride(a, { date, dayOfWeek: dow }, __ovF), input.teamId ?? null);");
+    expect(routers).toContain('input.teamId ?? (input.noTeam ? "none" : null));');
   });
 
   it("the Operations page sends the selected team to both screens and uses the team's own minimum", () => {
     const ops = readFileSync(join(__dirname, "../client/src/pages/Operations.tsx"), "utf8");
-    expect(ops).toContain("{ campaignId: effPlanCampaignId!, weekOffset: planWeekOffset, ...(selectedTeam ? { teamId: selectedTeam.id } : {}) }");
-    expect(ops).toContain("{ campaignId: effForecastCampaignId!, ...(selectedTeam ? { teamId: selectedTeam.id } : {}) }");
+    // Batch 46: `teamArg` carries the selected team, or the default team, to both screens.
+    expect(ops).toContain('const teamArg = selectedTeam ? { teamId: selectedTeam.id } : teamFilter === "none" ? { noTeam: true } : {};');
+    expect(ops).toContain("{ campaignId: effPlanCampaignId!, weekOffset: planWeekOffset, ...teamArg }");
+    expect(ops).toContain("{ campaignId: effForecastCampaignId!, ...teamArg }");
     expect(ops.match(/selectedTeam \? selectedTeam\.minHeadcount : /g)).toHaveLength(2);
-    expect(ops).toContain("agents={selectedTeam ? (agents as WorkforceAgent[]).filter(a => a.teamId === selectedTeam.id) : (agents as WorkforceAgent[])}");
+    expect(ops).toContain("agents={selectedTeam ? (agents as WorkforceAgent[]).filter(a => a.teamId === selectedTeam.id) : teamFilter === \"none\"");
   });
 });
 

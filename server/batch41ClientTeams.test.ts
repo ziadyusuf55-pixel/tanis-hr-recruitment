@@ -98,7 +98,8 @@ describe("the screen", () => {
     expect(page.match(/<Dialog open=\{teamDialog && canWriteTeams\}/g)).toHaveLength(1);
   });
   it("a client-level team still lets you pick which campaign's forecast and plan to view", () => {
-    expect(page.match(/\{selectedTeam\?\.campaignId \? null : \(/g)).toHaveLength(2);
+    // Batch 46: the picker is hidden only when the team has exactly one campaign.
+    expect(page.match(/\{teamHasOneCampaign \? null : \(/g)).toHaveLength(2);
     expect(page).toContain("Select a campaign to view this team's operation plan");
   });
   it("picking a campaign no longer clears the picked team", () => {
