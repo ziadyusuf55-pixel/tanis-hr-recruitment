@@ -185,7 +185,7 @@ export default function Training() {
   // Transfer to Operations
   const [transferDialogOpen, setTransferDialogOpen] = useState(false);
   const [transferCandidate, setTransferCandidate] = useState<BatchCandidate | null>(null);
-  const [transferForm, setTransferForm] = useState({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "", jobTitle: "" });
+  const [transferForm, setTransferForm] = useState({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "", jobTitle: "", teamId: "" });
   const { data: campaigns = [] } = trpc.campaigns.list.useQuery();
   // Batch 9: place by CLIENT (Apello · campaign, Quantum, Canada…) — the same picker as Operations.
   const { data: clients = [] } = trpc.clients.list.useQuery();
@@ -193,6 +193,10 @@ export default function Training() {
   const transferIsPositionBased = !!transferClient?.positionBased;
   const { data: transferPositions = [] } = trpc.clients.positions.useQuery({ clientId: transferClient?.id ?? 0 }, { enabled: transferIsPositionBased });
   const resolveCampaignId = useResolveCampaignId();
+  // Batch 45: the new agent's team is chosen here — Tanis (the default) or one of the client's teams.
+  const { data: transferTeams = [] } = trpc.teams.list.useQuery({ clientId: transferClient?.id ?? 0 }, { enabled: !!transferClient?.id && !transferIsPositionBased });
+  const activeTransferTeams = (transferTeams as Array<{ id: number; name: string; isActive: boolean; teamLeader?: string | null; offDay1?: number | null; offDay2?: number | null }>).filter(t => t.isActive);
+  const pickedTransferTeam = activeTransferTeams.find(t => String(t.id) === transferForm.teamId) ?? null;
   const createWorkforce = trpc.workforce.create.useMutation({
     onSuccess: () => {
       toast.success("Agent transferred to Operations");
@@ -376,7 +380,7 @@ export default function Training() {
                             className="h-7 px-2 text-xs text-emerald-700 hover:text-emerald-800 hover:bg-emerald-50 gap-1"
                             onClick={() => {
                               setTransferCandidate(c);
-                              setTransferForm({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "", jobTitle: "" });
+                              setTransferForm({ alias: "", campaignId: "", shiftHours: "", teamLeader: "", offDay1: "", offDay2: "", jobTitle: "", teamId: "" });
                               setTransferDialogOpen(true);
                             }}
                             title="Transfer to Operations"
@@ -608,7 +612,7 @@ export default function Training() {
                     <label className="text-xs font-medium text-muted-foreground mb-1 block">Client / Campaign</label>
                     <ClientCampaignSelect
                       value={transferForm.campaignId}
-                      onChange={v => setTransferForm(f => ({ ...f, campaignId: v, jobTitle: "" }))}
+                      onChange={v => setTransferForm(f => ({ ...f, campaignId: v, jobTitle: "", teamId: "" }))}
                       clients={clients as PickerClient[]}
                       campaigns={campaigns as PickerCampaign[]}
                     />
@@ -621,6 +625,28 @@ export default function Training() {
                         {(transferPositions as Array<{ id: number; name: string }>).map(p => <option key={p.id} value={p.name}>{p.name}</option>)}
                       </select>
                       {(transferPositions as unknown[]).length === 0 && <p className="text-[11px] text-amber-600 mt-1">No positions defined for {transferClient?.name} yet — add them in Operations → position cards → Manage positions.</p>}
+                    </div>
+                  )}
+                  {!transferIsPositionBased && transferClient?.id && (
+                    <div className="col-span-2">
+                      <label htmlFor="transfer-team" className="text-xs font-medium text-muted-foreground mb-1 block">Team</label>
+                      <select id="transfer-team" className="w-full h-9 rounded-md border border-input bg-background px-3 py-1 text-sm" value={transferForm.teamId}
+                        onChange={e => {
+                          const team = activeTransferTeams.find(t => String(t.id) === e.target.value);
+                          // Picking a team fills in its team lead and off days; they can still be changed below.
+                          setTransferForm(f => ({
+                            ...f, teamId: e.target.value,
+                            teamLeader: team?.teamLeader ? team.teamLeader : f.teamLeader,
+                            offDay1: team?.offDay1 != null ? String(team.offDay1) : f.offDay1,
+                            offDay2: team?.offDay1 != null ? (team.offDay2 != null ? String(team.offDay2) : "") : f.offDay2,
+                          }));
+                        }}>
+                        <option value="">Tanis (default)</option>
+                        {activeTransferTeams.map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                      </select>
+                      {pickedTransferTeam && (pickedTransferTeam.teamLeader || pickedTransferTeam.offDay1 != null) && (
+                        <p className="text-[11px] text-muted-foreground mt-1">Team lead and off days below were filled in from {pickedTransferTeam.name}. Change them if this agent is different.</p>
+                      )}
                     </div>
                   )}
                   <div>
@@ -663,6 +689,7 @@ export default function Training() {
                         fullName: transferCandidate.name,
                         alias: transferForm.alias || undefined,
                         campaignId,
+                        teamId: !transferIsPositionBased && transferForm.teamId ? Number(transferForm.teamId) : undefined,
                         shiftHours: transferForm.shiftHours || undefined,
                         teamLeader: transferIsPositionBased ? undefined : (transferForm.teamLeader || undefined),
                         jobTitle: transferIsPositionBased ? (transferForm.jobTitle || undefined) : undefined,

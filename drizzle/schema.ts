@@ -1595,6 +1595,8 @@ export const appraisals = mysqlTable("appraisals", {
   writtenByOpenId:  varchar("writtenByOpenId", { length: 255 }).notNull(),
   writtenByName:    varchar("writtenByName", { length: 255 }),
   createdAt:        bigint("createdAt", { mode: "number" }).notNull(),
+  /** Batch 45: null = held (the person cannot see it yet); a time = released to them. */
+  releasedAt:       bigint("releasedAt", { mode: "number" }),
 });
 export type Appraisal = typeof appraisals.$inferSelect;
 

@@ -31,7 +31,7 @@ export const EXPLICIT_PAGES: Readonly<Record<string, readonly string[]>> = {
 };
 /** Self-service calls (a person reading their OWN data). Allowed by their own page, but they never widen the
  *  fallback of the group they live in — being allowed to see your own payslip says nothing about Payroll. */
-export const SELF_SERVICE_PROCEDURES: ReadonlySet<string> = new Set(["payrollV2.getMyStaffMonths", "payrollV2.getMyStaffRecord", "appraisals.mine"]);
+export const SELF_SERVICE_PROCEDURES: ReadonlySet<string> = new Set(["payrollV2.getMyStaffMonths", "payrollV2.getMyStaffRecord", "appraisals.mine", "employees.myHistory"]);
 
 const SHARED = new Set(SHARED_PROCEDURES);
 const ROUTER_PAGES = new Map<string, Set<string>>();

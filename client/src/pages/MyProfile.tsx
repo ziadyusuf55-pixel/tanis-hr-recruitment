@@ -136,6 +136,9 @@ export default function MyProfile() {
 
       {/* Leave requests section */}
       <MyLeaveSection />
+
+      {/* My own history: warnings, coaching, adherence, quality (Batch 45) */}
+      <MyHistorySection />
     </div>
   );
 }
@@ -217,6 +220,74 @@ function MyPayslipSection() {
             {paid > 0 && r.paymentStatus !== "paid" && <span>{egp(paid)} paid so far</span>}
           </div>
         </div>
+      )}
+    </CardContent></Card>
+  );
+}
+
+function MyHistorySection() {
+  const { data, isLoading, isError, refetch } = trpc.employees.myHistory.useQuery();
+  const [tab, setTab] = useState<"warnings" | "coaching" | "adherence" | "quality">("warnings");
+  const day = (v: number | string | null | undefined) => {
+    if (v == null || v === "") return "—";
+    const d = typeof v === "number" ? new Date(v) : new Date(String(v).length <= 10 ? `${v}T00:00:00` : String(v));
+    return Number.isNaN(d.getTime()) ? String(v) : d.toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" });
+  };
+  if (isLoading) return null;
+  if (isError) {
+    return (
+      <Card><CardContent className="p-4 text-center space-y-2">
+        <p role="alert" className="text-xs text-red-600">Your history could not be loaded.</p>
+        <Button size="sm" variant="outline" onClick={() => refetch()}>Try again</Button>
+      </CardContent></Card>
+    );
+  }
+  if (!data) return null; // no employee record linked to this login
+  const tabs = [
+    { id: "warnings" as const, label: "Warnings", rows: data.warnings.length },
+    { id: "coaching" as const, label: "Coaching", rows: data.coaching.length },
+    { id: "adherence" as const, label: "Adherence", rows: data.adherence.length },
+    { id: "quality" as const, label: "Quality", rows: data.quality.length },
+  ];
+  const total = tabs.reduce((n, t) => n + t.rows, 0);
+  const empty = <p className="text-xs text-muted-foreground text-center py-3">Nothing recorded.</p>;
+  return (
+    <Card><CardContent className="p-4 space-y-3">
+      <div>
+        <p className="text-sm font-semibold">My History</p>
+        <p className="text-xs text-muted-foreground">Everything recorded on your employee record since you joined{data.employee.promotedAt ? ", including your time as an agent" : ""}. Read-only.</p>
+      </div>
+      {total === 0 ? <p className="text-xs text-muted-foreground text-center py-2">Nothing recorded on your record.</p> : (
+        <>
+          <div className="flex flex-wrap gap-1.5" role="tablist">
+            {tabs.map(t => (
+              <button key={t.id} type="button" role="tab" aria-selected={tab === t.id} onClick={() => setTab(t.id)}
+                className={`text-xs px-2.5 py-1 rounded-full border ${tab === t.id ? "text-white border-transparent" : "hover:bg-muted"}`} style={tab === t.id ? { background: BRAND } : undefined}>
+                {t.label} · {t.rows}
+              </button>
+            ))}
+          </div>
+          <div className="max-h-80 overflow-y-auto space-y-2">
+            {tab === "warnings" && (data.warnings.length === 0 ? empty : data.warnings.map(w => (
+              <div key={w.id} className="rounded-lg border p-2.5">
+                <p className="text-xs font-semibold capitalize">{w.warningType} warning <span className="font-normal text-muted-foreground">· {day(Number(w.issuedAt))}{w.issuedBy ? ` · from ${w.issuedBy}` : ""}</span></p>
+                <p className="text-sm mt-0.5 whitespace-pre-wrap">{w.reason}</p>
+              </div>
+            )))}
+            {tab === "coaching" && (data.coaching.length === 0 ? empty : data.coaching.map(c => (
+              <div key={c.id} className="rounded-lg border p-2.5">
+                <p className="text-xs font-semibold">{c.sessionType || "Coaching session"} <span className="font-normal text-muted-foreground">· {day(c.sessionDate)} · {Number(c.coachingHours ?? 0)}h · {c.status}</span></p>
+                {c.notes && <p className="text-sm mt-0.5 whitespace-pre-wrap">{c.notes}</p>}
+              </div>
+            )))}
+            {(tab === "adherence" || tab === "quality") && ((tab === "adherence" ? data.adherence : data.quality).length === 0 ? empty : (tab === "adherence" ? data.adherence : data.quality).map(v => (
+              <div key={v.id} className="rounded-lg border p-2.5">
+                <p className="text-xs font-semibold">{String(v.type).replace(/_/g, " ")} <span className="font-normal text-muted-foreground">· {day(v.date)}{v.hours != null && Number(v.hours) > 0 ? ` · ${Number(v.hours)}h` : ""} · {v.status}</span></p>
+                {v.description && <p className="text-sm mt-0.5 whitespace-pre-wrap">{v.description}</p>}
+              </div>
+            )))}
+          </div>
+        </>
       )}
     </CardContent></Card>
   );

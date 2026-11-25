@@ -27,6 +27,11 @@ function Appraisals({ employee, myOpenId, isOwner }: { employee: Emp; myOpenId: 
     onSuccess: () => { utils.appraisals.listFor.invalidate({ workforceAgentId: employee.id }); setForm({ title: "", period: "", rating: "", body: "" }); toast.success("Appraisal saved"); },
     onError: (e) => toast.error(e.message),
   });
+  const release = trpc.appraisals.setReleased.useMutation({
+    onSuccess: (_r, vars) => { utils.appraisals.listFor.invalidate({ workforceAgentId: employee.id }); toast.success(vars.released ? "Released — they can read it now" : "Taken back — hidden from them again"); },
+    onError: (e) => toast.error(e.message),
+  });
+  const [releaseNow, setReleaseNow] = useState(false);
   const remove = trpc.appraisals.delete.useMutation({
     onSuccess: () => { utils.appraisals.listFor.invalidate({ workforceAgentId: employee.id }); toast.success("Appraisal deleted"); },
     onError: (e) => toast.error(e.message),
@@ -44,6 +49,13 @@ function Appraisals({ employee, myOpenId, isOwner }: { employee: Emp; myOpenId: 
             <p className="text-sm font-medium">{a.title}{a.period ? <span className="text-muted-foreground font-normal"> · {a.period}</span> : null}</p>
             <div className="flex items-center gap-2">
               {a.rating != null && <span className="text-xs font-semibold whitespace-nowrap">{a.rating} / 5</span>}
+              <span className={`text-[11px] rounded-full px-2 py-0.5 whitespace-nowrap ${a.releasedAt ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}`}>{a.releasedAt ? "Released" : "Held — not visible to them"}</span>
+              {(isOwner || a.writtenByOpenId === myOpenId) && (
+                <button type="button" className="text-xs text-primary hover:underline" disabled={release.isPending}
+                  onClick={() => { if (a.releasedAt ? confirm(`Take "${a.title}" back? ${employee.fullName || "They"} will no longer see it.`) : confirm(`Release "${a.title}" to ${employee.fullName || "this person"}? They will be able to read it on My Profile.`)) release.mutate({ id: a.id, released: !a.releasedAt }); }}>
+                  {a.releasedAt ? "Take back" : "Release"}
+                </button>
+              )}
               {(isOwner || a.writtenByOpenId === myOpenId) && (
                 <button type="button" className="text-xs text-red-500 hover:text-red-700" disabled={remove.isPending}
                   onClick={() => { if (confirm(`Delete the appraisal "${a.title}"?`)) remove.mutate({ id: a.id }); }}>Delete</button>
@@ -72,9 +84,12 @@ function Appraisals({ employee, myOpenId, isOwner }: { employee: Emp; myOpenId: 
           </div>
           <div><label htmlFor={`ap-body-${employee.id}`} className="text-[11px] text-muted-foreground">Appraisal</label>
             <textarea id={`ap-body-${employee.id}`} rows={4} maxLength={10000} className="w-full border rounded-md px-3 py-2 text-sm bg-background" value={form.body} onChange={(e) => setForm({ ...form, body: e.target.value })} /></div>
-          <p className="text-[11px] text-muted-foreground">{employee.fullName || "This person"} will be able to read it on their My Profile page{employee.openId ? "" : " once their login is linked"}.</p>
+          <label className="flex items-start gap-2 text-xs cursor-pointer">
+            <input type="checkbox" className="mt-0.5" checked={releaseNow} onChange={(e) => setReleaseNow(e.target.checked)} />
+            <span>Release it to {employee.fullName || "this person"} straight away. <span className="text-muted-foreground">Left unticked, it is held: saved, but hidden from them until you press Release.</span></span>
+          </label>
           <Button size="sm" disabled={!form.title.trim() || !form.body.trim() || create.isPending}
-            onClick={() => create.mutate({ workforceAgentId: employee.id, title: form.title.trim(), period: form.period.trim() || undefined, rating: form.rating ? Number(form.rating) : null, body: form.body.trim() })}>
+            onClick={() => create.mutate({ workforceAgentId: employee.id, title: form.title.trim(), period: form.period.trim() || undefined, rating: form.rating ? Number(form.rating) : null, body: form.body.trim(), releaseNow })}>
             {create.isPending ? "Saving…" : "Save appraisal"}
           </Button>
         </div>

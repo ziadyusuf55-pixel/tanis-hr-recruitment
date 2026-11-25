@@ -2817,6 +2817,24 @@ const workforceRouter = router({
           }
         }
       }
+      // Batch 45: an agent hired straight into a team takes the team's team lead and off days, unless the form
+      // gave its own.
+      if (input.teamId != null) {
+        const dbt = await getDb();
+        if (dbt) {
+          const { teams } = await import("../drizzle/schema");
+          const { eq } = await import("drizzle-orm");
+          const [team] = await dbt.select({ teamLeader: teams.teamLeader, offDay1: teams.offDay1, offDay2: teams.offDay2 }).from(teams).where(eq(teams.id, input.teamId)).limit(1);
+          if (team) {
+            const fromTeam = (await import("./teamDefaults")).agentChangesFromTeam(team);
+            if (!input.teamLeader && fromTeam.teamLeader) input.teamLeader = fromTeam.teamLeader;
+            if (input.offDay1 === undefined && fromTeam.offDay1 !== undefined) {
+              input.offDay1 = fromTeam.offDay1;
+              if (input.offDay2 === undefined && fromTeam.offDay2 != null) input.offDay2 = fromTeam.offDay2;
+            }
+          }
+        }
+      }
       await createWorkforceAgent(input);
       // Auto-create leave balance for new agent (shared day-one defaults)
       try {
@@ -4127,6 +4145,8 @@ const appraisalsRouter = router({
       period: z.string().trim().max(60).optional(),
       rating: z.number().int().min(1).max(5).nullable().optional(),
       body: z.string().trim().min(1).max(10000),
+      /** Batch 45: an appraisal is held (hidden from the person) until released. Pass true to release at once. */
+      releaseNow: z.boolean().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       if (!ctx.user?.openId) throw new TRPCError({ code: "UNAUTHORIZED" });
@@ -4147,11 +4167,32 @@ const appraisalsRouter = router({
       const [res] = await db.insert(appraisals).values({
         workforceAgentId: subject.id, title: input.title, period: input.period || null, rating: input.rating ?? null, body: input.body,
         writtenByOpenId: ctx.user.openId, writtenByName: ctx.user.name ?? ctx.user.email ?? null, createdAt: Date.now(),
+        releasedAt: input.releaseNow ? Date.now() : null,
       });
       const id = (res as { insertId?: number }).insertId ?? null;
       // The text itself is not copied into the audit log — only who wrote one about whom.
       await auditEntry(ctx.user, "appraisal_create", "agent", String(subject.id), JSON.stringify({ id, employee: subject.fullName ?? null, title: input.title, rating: input.rating ?? null }));
       return { ok: true, id } as const;
+    }),
+
+  /** Batch 45: release a held appraisal to the person (or take a released one back). The owner, or its writer. */
+  setReleased: roleProcedure("hr", "manager")
+    .input(z.object({ id: z.number().int().positive(), released: z.boolean() }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { appraisals } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const [row] = await db.select().from(appraisals).where(eq(appraisals.id, input.id)).limit(1);
+      if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Appraisal not found." });
+      if (ctx.user?.role !== "owner" && row.writtenByOpenId !== ctx.user?.openId) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner or the person who wrote it can release an appraisal." });
+      }
+      if (!!row.releasedAt === input.released) return { ok: true, changed: false } as const;
+      await db.update(appraisals).set({ releasedAt: input.released ? Date.now() : null }).where(eq(appraisals.id, input.id));
+      await auditEntry(ctx.user, input.released ? "appraisal_release" : "appraisal_unrelease", "agent", String(row.workforceAgentId), JSON.stringify({ id: row.id, title: row.title }));
+      return { ok: true, changed: true } as const;
     }),
 
   /** The owner, or the person who wrote it. */
@@ -4182,12 +4223,42 @@ const appraisalsRouter = router({
     const { eq, desc } = await import("drizzle-orm");
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    const { and, isNotNull } = await import("drizzle-orm");
+    // Batch 45: only RELEASED appraisals reach the person.
     return db.select({
       id: appraisals.id, title: appraisals.title, period: appraisals.period, rating: appraisals.rating, body: appraisals.body,
-      writtenByName: appraisals.writtenByName, createdAt: appraisals.createdAt,
-    }).from(appraisals).where(eq(appraisals.workforceAgentId, me.id)).orderBy(desc(appraisals.createdAt));
+      writtenByName: appraisals.writtenByName, createdAt: appraisals.createdAt, releasedAt: appraisals.releasedAt,
+    }).from(appraisals).where(and(eq(appraisals.workforceAgentId, me.id), isNotNull(appraisals.releasedAt))).orderBy(desc(appraisals.createdAt));
   }),
 });
+
+/** Batch 45 (owner decision 25 Nov 2026): someone promoted from agent keeps their record, so their whole history is
+ *  theirs to read on My Profile — warnings, coaching, adherence and quality entries. Read-only, own record only. */
+async function ownHistoryForLogin(openId: string | null | undefined) {
+  const me = await ownWorkforceRowForLogin(openId);
+  if (!me) return null;
+  const { getDb } = await import("./db");
+  const { agentWarnings, coachingSessions, agentViolations } = await import("../drizzle/schema");
+  const { eq, or, desc } = await import("drizzle-orm");
+  const db = await getDb();
+  if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+  // Rows saved before the permanent owner id existed carry only the staff code — match either, never the dialer
+  // number alone (it can be reused by someone else).
+  const [warnings, coaching, violations] = await Promise.all([
+    db.select({ id: agentWarnings.id, warningType: agentWarnings.warningType, reason: agentWarnings.reason, issuedBy: agentWarnings.issuedBy, issuedAt: agentWarnings.issuedAt, acknowledged: agentWarnings.acknowledged })
+      .from(agentWarnings).where(eq(agentWarnings.traineeCode, me.traineeCode)).orderBy(desc(agentWarnings.issuedAt)).limit(200),
+    db.select({ id: coachingSessions.id, sessionDate: coachingSessions.sessionDate, sessionType: coachingSessions.sessionType, coachingHours: coachingSessions.coachingHours, notes: coachingSessions.notes, status: coachingSessions.status })
+      .from(coachingSessions).where(or(eq(coachingSessions.workforceAgentId, me.id), eq(coachingSessions.agentCode, me.traineeCode))).orderBy(desc(coachingSessions.sessionDate)).limit(200),
+    db.select({ id: agentViolations.id, date: agentViolations.date, type: agentViolations.type, category: agentViolations.category, hours: agentViolations.hours, description: agentViolations.description, status: agentViolations.status })
+      .from(agentViolations).where(or(eq(agentViolations.workforceAgentId, me.id), eq(agentViolations.agentCode, me.traineeCode))).orderBy(desc(agentViolations.date)).limit(300),
+  ]);
+  return {
+    employee: { fullName: me.fullName ?? null, traineeCode: me.traineeCode, employeeType: me.employeeType, joinDate: me.joinDate ?? null, promotedAt: (me as { promotedAt?: number | null }).promotedAt ?? null },
+    warnings, coaching,
+    adherence: violations.filter(v => v.category === "attendance"),
+    quality: violations.filter(v => v.category === "quality"),
+  };
+}
 
 const payrollV2Router = router({
   uploadPayrollV2: roleProcedure("finance", "hr", "manager")
@@ -5435,6 +5506,9 @@ const employeesRouter = router({
       await auditEntry(ctx.user, "unlink_login", "agent", input.traineeCode, JSON.stringify({ employee: emp.fullName ?? null, loginEmail: login?.email ?? null }));
       return { ok: true, changed: true } as const;
     }),
+
+  /** Batch 45: the logged-in person's OWN history (warnings, coaching, adherence, quality). */
+  myHistory: staffProcedure.query(({ ctx }) => ownHistoryForLogin(ctx.user?.openId)),
 
   /** The logged-in person's OWN employee record (null if their login isn't linked). */
   myProfile: staffProcedure.query(async ({ ctx }) => {
