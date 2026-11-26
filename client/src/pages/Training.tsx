@@ -1,4 +1,6 @@
 import { ClientCampaignSelect, useResolveCampaignId } from "@/components/ClientCampaignSelect";
+import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
+import { decisionProblem } from "@shared/decisionReasons";
 import { clientForPickerValue, type PickerClient, type PickerCampaign } from "@shared/clientPicker";
 import { useState } from "react";
 import { QueryError } from "@/components/QueryError";
@@ -157,6 +159,7 @@ export default function Training() {
   const [blacklistTraineeId, setBlacklistTraineeId] = useState<number | null>(null);
   const [blacklistTraineeName, setBlacklistTraineeName] = useState("");
   const [blacklistReason, setBlacklistReason] = useState("");
+  const [blacklistCode, setBlacklistCode] = useState(""); // Batch 47: reason from the list, required with notes
 
   const deleteCandidate = trpc.candidates.delete.useMutation({
     onSuccess: () => {
@@ -420,7 +423,7 @@ export default function Training() {
                           variant="ghost"
                           size="sm"
                           className="h-7 w-7 p-0 text-muted-foreground hover:text-orange-600 hover:bg-orange-50"
-                          onClick={() => { setBlacklistTraineeId(c.id); setBlacklistTraineeName(c.name); setBlacklistReason(""); }}
+                          onClick={() => { setBlacklistTraineeId(c.id); setBlacklistTraineeName(c.name); setBlacklistReason(""); setBlacklistCode(""); }}
                           title="Blacklist candidate"
                         >
                           <Ban className="h-3.5 w-3.5" />
@@ -520,10 +523,11 @@ export default function Training() {
                 This will permanently mark <strong>{blacklistTraineeName}</strong> as blacklisted and block them from re-entering the pipeline.
               </AlertDialogDescription>
             </AlertDialogHeader>
-            <div className="px-6 pb-2">
-              <label className="text-sm font-medium mb-1.5 block">Reason <span className="text-red-500">*</span></label>
+            <div className="px-6 pb-2 space-y-3">
+              <DecisionReasonSelect id="training-blacklist-reason" kind="blacklisted" value={blacklistCode} onChange={setBlacklistCode} />
+              <label className="text-sm font-medium mb-1.5 block">Notes <span className="text-red-500">*</span></label>
               <Textarea
-                placeholder="e.g. Unprofessional conduct, no-show multiple times..."
+                placeholder="What happened, when, and who decided"
                 value={blacklistReason}
                 onChange={(e) => setBlacklistReason(e.target.value)}
                 rows={3}
@@ -533,8 +537,8 @@ export default function Training() {
               <AlertDialogCancel>Cancel</AlertDialogCancel>
               <AlertDialogAction
                 className="bg-orange-600 hover:bg-orange-700"
-                disabled={!blacklistReason.trim()}
-                onClick={() => blacklistTraineeId && blacklistCandidate.mutate({ id: blacklistTraineeId, reason: blacklistReason.trim() })}
+                disabled={!!decisionProblem("blacklisted", blacklistCode, blacklistReason)}
+                onClick={() => blacklistTraineeId && blacklistCandidate.mutate({ id: blacklistTraineeId, reason: blacklistReason.trim(), reasonCode: blacklistCode })}
               >
                 Blacklist
               </AlertDialogAction>

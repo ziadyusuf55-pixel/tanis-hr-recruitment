@@ -1600,6 +1600,50 @@ export const appraisals = mysqlTable("appraisals", {
 });
 export type Appraisal = typeof appraisals.$inferSelect;
 
+// ─── Client Feedback (Batch 47) ─────────────────────────────────────────────
+/** What the CLIENT said about one agent in the weekly meeting. One entry per agent per week. */
+export const clientFeedback = mysqlTable("client_feedback", {
+  id:               int("id").autoincrement().primaryKey(),
+  clientId:         int("clientId").notNull(),
+  workforceAgentId: int("workforceAgentId").notNull(),
+  weekOf:           varchar("weekOf", { length: 10 }).notNull(),   // the Monday of that week, YYYY-MM-DD
+  sentiment:        mysqlEnum("sentiment", ["positive", "neutral", "needs_improvement"]).notNull().default("neutral"),
+  feedback:         text("feedback").notNull(),
+  writtenByName:    varchar("writtenByName", { length: 255 }),
+  createdAt:        bigint("createdAt", { mode: "number" }).notNull(),
+  updatedAt:        bigint("updatedAt", { mode: "number" }).notNull(),
+}, (t) => ({ uniqAgentWeek: uniqueIndex("client_feedback_agent_week").on(t.workforceAgentId, t.weekOf) }));
+export type ClientFeedback = typeof clientFeedback.$inferSelect;
+
+// ─── Default team settings (Batch 47) ───────────────────────────────────────
+/** The default team of a client ("Tanis" — everyone not put in another team) has its own minimum headcount, team
+ *  lead and off days, like any other team. One row per client; no row = nothing set. */
+export const defaultTeamSettings = mysqlTable("default_team_settings", {
+  clientId:     int("clientId").primaryKey(),
+  minHeadcount: int("minHeadcount"),
+  teamLeader:   varchar("teamLeader", { length: 255 }),
+  offDay1:      int("offDay1"),
+  offDay2:      int("offDay2"),
+  updatedAt:    bigint("updatedAt", { mode: "number" }).notNull(),
+  updatedBy:    varchar("updatedBy", { length: 255 }),
+});
+export type DefaultTeamSettings = typeof defaultTeamSettings.$inferSelect;
+
+// ─── Leave carry-over (Batch 47) ────────────────────────────────────────────
+/** Annual leave carried from `fromYear` into the next year. Nothing carries until HR approves a number. */
+export const leaveCarryOvers = mysqlTable("leave_carry_overs", {
+  id:               int("id").autoincrement().primaryKey(),
+  traineeCode:      varchar("traineeCode", { length: 100 }).notNull(),
+  fromYear:         int("fromYear").notNull(),
+  days:             int("days").notNull(),
+  unusedAtApproval: int("unusedAtApproval").notNull().default(0),
+  approvedByName:   varchar("approvedByName", { length: 255 }),
+  approvedByOpenId: varchar("approvedByOpenId", { length: 255 }),
+  createdAt:        bigint("createdAt", { mode: "number" }).notNull(),
+  updatedAt:        bigint("updatedAt", { mode: "number" }).notNull(),
+}, (t) => ({ uq: uniqueIndex("uq_leave_carry_over").on(t.traineeCode, t.fromYear) }));
+export type LeaveCarryOver = typeof leaveCarryOvers.$inferSelect;
+
 // ─── Agent Warnings (Disciplinary) ──────────────────────────────────────────
 export const agentWarnings = mysqlTable("agent_warnings", {
   id:           int("id").autoincrement().primaryKey(),

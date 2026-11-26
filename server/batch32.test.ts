@@ -148,7 +148,9 @@ describe("team view: forecast and operation plan narrowed to one team", () => {
     expect(ops).toContain('const teamArg = selectedTeam ? { teamId: selectedTeam.id } : teamFilter === "none" ? { noTeam: true } : {};');
     expect(ops).toContain("{ campaignId: effPlanCampaignId!, weekOffset: planWeekOffset, ...teamArg }");
     expect(ops).toContain("{ campaignId: effForecastCampaignId!, ...teamArg }");
-    expect(ops.match(/selectedTeam \? selectedTeam\.minHeadcount : /g)).toHaveLength(2);
+    // Batch 47: one `pickedTeamMin` — a named team's minimum, or the default team's when it has one.
+    expect(ops).toContain('const pickedTeamMin: number | null = selectedTeam ? selectedTeam.minHeadcount : teamFilter === "none" ? (defaultTeam?.minHeadcount ?? null) : null;');
+    expect(ops.match(/const min = pickedTeamMin \?\? /g)).toHaveLength(2);
     expect(ops).toContain("agents={selectedTeam ? (agents as WorkforceAgent[]).filter(a => a.teamId === selectedTeam.id) : teamFilter === \"none\"");
   });
 });

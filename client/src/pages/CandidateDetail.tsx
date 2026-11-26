@@ -1,4 +1,6 @@
 import { trpc } from "@/lib/trpc";
+import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
+import { decisionProblem, decisionText } from "@shared/decisionReasons";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { CandidateAssignmentFields, EMPTY_CANDIDATE_ASSIGNMENT, type CandidateAssignmentValue } from "@/components/CandidateAssignmentFields";
 import { CandidateAssignmentBadge } from "@/components/CandidateAssignmentBadge";
@@ -344,6 +346,11 @@ export default function CandidateDetail() {
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [rejectOpen, setRejectOpen] = useState(false);
   const [rejectReason, setRejectReason] = useState("");
+  // Batch 47: a reason from the list is required with the notes, for rejecting and for blacklisting.
+  const [rejectCode, setRejectCode] = useState("");
+  const [blacklistOpen, setBlacklistOpen] = useState(false);
+  const [blacklistCode, setBlacklistCode] = useState("");
+  const [blacklistNotes, setBlacklistNotes] = useState("");
   const [isNoShow, setIsNoShow] = useState(false);
   const [interviewForm, setInterviewForm] = useState<InterviewForm>(EMPTY_INTERVIEW);
   const [editForm, setEditForm] = useState<CandidateEditForm>({
@@ -464,33 +471,46 @@ export default function CandidateDetail() {
 
   const handleReject = () => {
     if (!candidate) return;
-    if (!rejectReason.trim()) { toast.error("Please enter a rejection reason"); return; }
+    const problem = decisionProblem("rejected", rejectCode, rejectReason);
+    if (problem) { toast.error(problem); return; }
     updateStatus.mutate({
       id,
       status: "rejected",
       fromStage: candidate.status as PipelineStage,
       detail: rejectReason.trim(),
+      reasonCode: rejectCode,
     });
-    addNote.mutate({ candidateId: id, stage: "rejected", note: `Rejection reason: ${rejectReason.trim()}` });
+    addNote.mutate({ candidateId: id, stage: "rejected", note: `Rejection reason: ${decisionText("rejected", rejectCode, rejectReason)}` });
     setRejectOpen(false);
     setRejectReason("");
+    setRejectCode("");
     setIsNoShow(false);
   };
 
-  const handleBlacklist = () => {
+  // Batch 47: this used to blacklist on one click with no reason. It now opens a dialog that needs both.
+  const handleBlacklist = () => { setBlacklistCode(""); setBlacklistNotes(""); setBlacklistOpen(true); };
+  const confirmBlacklist = () => {
     if (!candidate) return;
+    const problem = decisionProblem("blacklisted", blacklistCode, blacklistNotes);
+    if (problem) { toast.error(problem); return; }
     updateStatus.mutate({
       id,
       status: "blacklisted",
       fromStage: candidate.status as PipelineStage,
-      detail: "Candidate blacklisted",
+      detail: blacklistNotes.trim(),
+      reasonCode: blacklistCode,
+    }, {
+      onSuccess: () => {
+        addNote.mutate({ candidateId: id, stage: "blacklisted", note: `Blacklisted: ${decisionText("blacklisted", blacklistCode, blacklistNotes)}` });
+        toast.success("Candidate blacklisted");
+        setBlacklistOpen(false);
+      },
     });
-    addNote.mutate({ candidateId: id, stage: "blacklisted", note: "Candidate has been blacklisted" });
-    toast.success("Candidate blacklisted");
   };
 
   const handleNoShow = () => {
     setRejectReason("No-show — Did not attend interview");
+    setRejectCode("no_show");
     setIsNoShow(true);
     setRejectOpen(true);
   };
@@ -591,7 +611,7 @@ export default function CandidateDetail() {
                 <>
                   <DropdownMenuSeparator />
                   <DropdownMenuItem
-                    onClick={() => { setIsNoShow(false); setRejectReason(""); setRejectOpen(true); }}
+                    onClick={() => { setIsNoShow(false); setRejectReason(""); setRejectCode(""); setRejectOpen(true); }}
                     className="text-destructive focus:text-destructive cursor-pointer"
                   >
                     <XCircle className="mr-2 h-3.5 w-3.5" /> Reject Candidate
@@ -764,6 +784,8 @@ export default function CandidateDetail() {
                     onClick={() => {
                       if (!active && !done) return;
                       if (active) return;
+                      if (stage === "rejected") { setIsNoShow(false); setRejectReason(""); setRejectCode(""); setRejectOpen(true); return; }
+                      if (stage === "blacklisted") { handleBlacklist(); return; }
                       updateStatus.mutate({ id, status: stage, fromStage: candidate.status as PipelineStage });
                     }}
                     className={`flex flex-col items-center gap-1 px-2 py-1 rounded-lg transition-colors min-w-[72px] ${
@@ -1487,6 +1509,28 @@ export default function CandidateDetail() {
       </Dialog>
 
       {/* Reject / No Show Dialog */}
+      <Dialog open={blacklistOpen} onOpenChange={(open) => { if (!open) setBlacklistOpen(false); }}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Blacklist Candidate</DialogTitle>
+          </DialogHeader>
+          <div className="space-y-3 py-1">
+            <p className="text-sm text-muted-foreground">This permanently marks <strong>{candidate.name}</strong> as blacklisted and blocks them from re-entering the pipeline. A reason and notes are required.</p>
+            <DecisionReasonSelect id="detail-blacklist-reason" kind="blacklisted" value={blacklistCode} onChange={setBlacklistCode} />
+            <div className="space-y-1.5">
+              <Label>Notes <span className="text-destructive">*</span></Label>
+              <Input placeholder="What happened, when, and who decided" value={blacklistNotes} onChange={(e) => setBlacklistNotes(e.target.value)} />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setBlacklistOpen(false)}>Cancel</Button>
+            <Button variant="destructive" onClick={confirmBlacklist} disabled={updateStatus.isPending || !!decisionProblem("blacklisted", blacklistCode, blacklistNotes)}>
+              {updateStatus.isPending ? "Saving..." : "Confirm Blacklist"}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={rejectOpen} onOpenChange={(open) => { if (!open) { setRejectOpen(false); setIsNoShow(false); } }}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>
@@ -1498,27 +1542,11 @@ export default function CandidateDetail() {
                 ? <><strong>{candidate.name}</strong> will be marked as a no-show and rejected from the pipeline.</>
                 : <>Rejecting <strong>{candidate.name}</strong>. A reason is required.</>}
             </p>
-            {!isNoShow && (
-              <div className="grid gap-1.5">
-                {REJECTION_PRESETS.map((preset) => (
-                  <button
-                    key={preset}
-                    onClick={() => setRejectReason(preset)}
-                    className={`text-left text-sm px-3 py-2 rounded-lg border transition-colors ${
-                      rejectReason === preset
-                        ? "border-destructive/60 bg-destructive/5 text-destructive"
-                        : "border-border hover:bg-muted/40"
-                    }`}
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-            )}
+            <DecisionReasonSelect id="detail-reject-reason" kind="rejected" value={rejectCode} onChange={setRejectCode} />
             <div className="space-y-1.5">
-              <Label>Rejection Reason <span className="text-destructive">*</span></Label>
+              <Label>Notes <span className="text-destructive">*</span></Label>
               <Input
-                placeholder="e.g. Did not meet language requirements"
+                placeholder="What happened — e.g. could not hold a conversation in the voice note"
                 value={rejectReason}
                 onChange={(e) => setRejectReason(e.target.value)}
                 autoFocus={isNoShow}
@@ -1531,7 +1559,7 @@ export default function CandidateDetail() {
             <Button
               variant="destructive"
               onClick={handleReject}
-              disabled={updateStatus.isPending || !rejectReason.trim()}
+              disabled={updateStatus.isPending || !!decisionProblem("rejected", rejectCode, rejectReason)}
             >
               {updateStatus.isPending ? "Rejecting..." : isNoShow ? "Confirm No-Show" : "Confirm Rejection"}
             </Button>

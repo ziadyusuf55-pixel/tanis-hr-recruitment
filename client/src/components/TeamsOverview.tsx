@@ -47,7 +47,10 @@ function commonLead(agents: ReadonlyArray<OverviewAgent>): string | null {
   return sorted.length === 1 ? sorted[0]![0] : `${sorted[0]![0]} +${sorted.length - 1}`;
 }
 
-export function TeamsOverview({ campaigns, teams, agents, teamFilter, onPickTeam, canWrite, onAddTeam, onEditTeam }: {
+export function TeamsOverview({ campaigns, teams, agents, teamFilter, onPickTeam, canWrite, onAddTeam, onEditTeam, defaultTeam, onEditDefault }: {
+  /** Batch 47: the default team's own settings (minimum headcount, team lead, off days), when saved. */
+  defaultTeam?: { minHeadcount: number | null; teamLeader: string | null; offDay1: number | null; offDay2: number | null } | null;
+  onEditDefault?: () => void;
   /** The client's campaigns. */
   campaigns: ReadonlyArray<OverviewCampaign>;
   teams: ReadonlyArray<OverviewTeam>;
@@ -64,8 +67,9 @@ export function TeamsOverview({ campaigns, teams, agents, teamFilter, onPickTeam
   const campaignName = (id: number) => campaigns.find(c => c.id === id)?.name ?? null;
   const boxes: Array<{ key: string; filter: string; name: string; lead: string | null; off: string; campaigns: string; count: number; min: number | null; planned: number[]; team: OverviewTeam | null }> = [
     {
-      key: "none", filter: "none", name: DEFAULT_TEAM_NAME, lead: commonLead(inNoTeam), off: "per agent",
-      campaigns: "All campaigns", count: inNoTeam.length, min: null, planned: plannedPerWeekday(inNoTeam), team: null,
+      key: "none", filter: "none", name: DEFAULT_TEAM_NAME, lead: defaultTeam?.teamLeader?.trim() || commonLead(inNoTeam),
+      off: defaultTeam?.offDay1 != null ? offDaysLabel(defaultTeam.offDay1, defaultTeam.offDay2) : "per agent",
+      campaigns: "All campaigns", count: inNoTeam.length, min: defaultTeam?.minHeadcount ?? null, planned: plannedPerWeekday(inNoTeam), team: null,
     },
     ...active.map(team => {
       const members = agents.filter(a => a.teamId === team.id);
@@ -100,9 +104,9 @@ export function TeamsOverview({ campaigns, teams, agents, teamFilter, onPickTeam
                     {box.count} {box.count === 1 ? "agent" : "agents"}{box.min != null ? ` · min ${box.min}/day` : ""}
                   </p>
                 </div>
-                {canWrite && box.team && (
+                {canWrite && (box.team || onEditDefault) && (
                   <button type="button" aria-label={`Edit team ${box.name}`} className="p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-background"
-                    onClick={(e) => { e.stopPropagation(); onEditTeam(box.team!); }}>
+                    onClick={(e) => { e.stopPropagation(); if (box.team) onEditTeam(box.team); else onEditDefault?.(); }}>
                     <Pencil className="h-3.5 w-3.5" />
                   </button>
                 )}

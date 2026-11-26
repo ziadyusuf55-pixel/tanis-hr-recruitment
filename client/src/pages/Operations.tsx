@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { ClientCampaignSelect, useResolveCampaignId } from "@/components/ClientCampaignSelect";
 import { TeamsOverview, DEFAULT_TEAM_NAME, teamCampaignIds, type OverviewTeam } from "@/components/TeamsOverview";
+import { DefaultTeamDialog } from "@/components/DefaultTeamDialog";
 import { clientForPickerValue } from "@shared/clientPicker";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -887,6 +888,11 @@ export default function Operations() {
   const deleteTeamMut = trpc.teams.delete.useMutation({ onSuccess: () => { refetchTeams(); toast.success("Team deleted"); }, onError: (e) => toast.error(getErrorMessage(e)) });
   const assignAgentTeamMut = trpc.teams.assignAgent.useMutation({ onSuccess: (res) => { refetchTeams(); utils.workforce.list.invalidate(); toast.success(res.inherited.length ? "Agent assigned — now follows the team's team lead and off days" : "Agent assigned"); }, onError: (e) => toast.error(getErrorMessage(e)) });
   const [teamDialog, setTeamDialog] = useState(false);
+  // Batch 47: the default team (Tanis) has its own minimum headcount, team lead and off days.
+  const [defaultTeamDialog, setDefaultTeamDialog] = useState(false);
+  const { data: defaultTeam = null } = trpc.teams.defaultSettings.useQuery({ clientId: typeof clientFilter === "number" ? clientFilter : 0 }, { enabled: typeof clientFilter === "number" });
+  /** The minimum headcount of the team the page is showing — a named team's, or the default team's when set. */
+  const pickedTeamMin: number | null = selectedTeam ? selectedTeam.minHeadcount : teamFilter === "none" ? (defaultTeam?.minHeadcount ?? null) : null;
   const { data: teamRoster = [], error: teamRosterError, isLoading: teamRosterLoading } = trpc.workforce.list.useQuery({ includeFormer: true }, { enabled: activeTab === "campaigns" || teamDialog });
   const [editingTeam, setEditingTeam] = useState<{ id: number; name: string; clientId: number | null; campaignId: number | null } | null>(null);
   // Batch 39: a team has its own team lead and weekly off days.
@@ -1497,7 +1503,13 @@ export default function Operations() {
             canWrite={canWriteTeams}
             onAddTeam={openNewTeam}
             onEditTeam={openEditTeam}
+            defaultTeam={defaultTeam}
+            onEditDefault={() => setDefaultTeamDialog(true)}
           />
+          <DefaultTeamDialog open={defaultTeamDialog && canWriteTeams} onOpenChange={setDefaultTeamDialog} clientId={clientFilter} teamName={DEFAULT_TEAM_NAME}
+            current={defaultTeam}
+            memberCount={(agents as WorkforceAgent[]).filter(a => a.isActive && a.agentStatus === "active" && !a.isDemo && (campaigns as Campaign[]).some(c => c.id === a.campaignId && c.clientId === clientFilter) && (a.teamId == null || !teamsList.some(t => t.id === a.teamId && t.isActive))).length}
+            teamLeads={Array.from(new Set([...(tlDirectory as Array<{ name: string; isActive?: boolean | null }>).filter(t => t.isActive !== false).map(t => t.name), ...uniqueTLs]))} />
           {teamFilter !== "all" && (
             <div className="mb-4 -mt-1 rounded-xl border border-primary/30 bg-primary/5 px-4 py-2 flex flex-wrap items-center gap-x-4 gap-y-1">
               <span className="text-sm"><span className="font-semibold">{selectedTeam?.name ?? DEFAULT_TEAM_NAME}</span> <span className="text-xs text-muted-foreground">· Agents, Headcount Forecast, Operation Plan and Break Schedule below show this team only.</span></span>
@@ -1954,7 +1966,7 @@ export default function Operations() {
       {activeTab === "forecast" && (
         <div>
           <div className="flex items-center gap-3 mb-4">
-            {pickedTeamName && <span className="text-sm font-medium">Team {pickedTeamName}{selectedTeam ? <span className="text-muted-foreground font-normal"> · minimum {selectedTeam.minHeadcount} per day</span> : null}</span>}
+            {pickedTeamName && <span className="text-sm font-medium">Team {pickedTeamName}{pickedTeamMin != null ? <span className="text-muted-foreground font-normal"> · minimum {pickedTeamMin} per day</span> : null}</span>}
             {teamHasOneCampaign ? null : (
               <select
                 className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm"
@@ -1995,7 +2007,7 @@ export default function Operations() {
                 <tbody className="divide-y">
                   {(forecast as ForecastDay[]).map(day => {
                     const campaign = (campaigns as Campaign[]).find(c => c.id === effForecastCampaignId);
-                    const min = selectedTeam ? selectedTeam.minHeadcount : (campaign?.minHeadcount ?? 0);
+                    const min = pickedTeamMin ?? (campaign?.minHeadcount ?? 0);
                     const isUnder = day.projected < min;
                     return (
                       <tr key={day.date} className={`hover:bg-muted/20 transition-colors ${isUnder ? "bg-red-50/50" : ""}`}>
@@ -2031,7 +2043,7 @@ export default function Operations() {
       {activeTab === "plan" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-3">
-            {pickedTeamName && <span className="text-sm font-medium">Team {pickedTeamName}{selectedTeam ? <span className="text-muted-foreground font-normal"> · minimum {selectedTeam.minHeadcount} per day</span> : null}</span>}
+            {pickedTeamName && <span className="text-sm font-medium">Team {pickedTeamName}{pickedTeamMin != null ? <span className="text-muted-foreground font-normal"> · minimum {pickedTeamMin} per day</span> : null}</span>}
             {teamHasOneCampaign ? null : (
               <select
                 className="h-9 rounded-md border border-input bg-background px-3 py-1 text-sm min-w-[180px]"
@@ -2113,7 +2125,7 @@ export default function Operations() {
                       <td className="px-4 py-2.5 font-semibold text-sm sticky left-0 bg-muted/40">Daily Count</td>
                       {operationPlan.weekDays.map(day => {
                         const working = operationPlan.grid.filter(a => a.days.find(d => d.date === day.date)?.status === "work").length;
-                        const min = selectedTeam ? selectedTeam.minHeadcount : ((operationPlan.campaign as Campaign | null)?.minHeadcount ?? 0);
+                        const min = pickedTeamMin ?? ((operationPlan.campaign as Campaign | null)?.minHeadcount ?? 0);
                         return (
                           <td key={day.date} className="px-3 py-2.5 text-center">
                             <span className={`font-bold text-sm ${working < min ? "text-red-600" : "text-emerald-600"}`}>{working}</span>

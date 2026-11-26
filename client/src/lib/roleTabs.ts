@@ -15,10 +15,10 @@ export type AppRole =
   | "user" | "viewer";
 
 // ── Path groups ──────────────────────────────────────────────────
-const OPERATIONS = ["/operations", "/former-agents", "/adherence", "/quality", "/coaching-admin", "/client-logouts", "/cycle-tracker", "/ot", "/performance"];
+const OPERATIONS = ["/operations", "/former-agents", "/adherence", "/quality", "/coaching-admin", "/client-logouts", "/cycle-tracker", "/ot", "/performance", "/client-feedback"];
 const MONEY      = ["/payroll", "/commission", "/payment-preferences", "/advances"];
 const HR_NO_MONEY = ["/candidates", "/performance-reports", "/agent-profiles", "/leave-management", "/academy", "/contracts", "/former-agents", "/warnings"];
-const HR_TABS    = [...HR_NO_MONEY, ...MONEY, "/all-documents", "/coaching-admin", "/management-profiles"];
+const HR_TABS    = [...HR_NO_MONEY, ...MONEY, "/all-documents", "/coaching-admin", "/management-profiles", "/appraisals"];
 const EXTRAS     = ["/requests", "/training"];
 const EVERYTHING_BUT_SETTINGS = [
   "/", ...OPERATIONS, ...HR_TABS, ...EXTRAS, "/business-development", "/clients", "/my-profile",
@@ -42,7 +42,7 @@ export const ROLE_PATHS: Record<string, string[]> = {
 export const MODULE_GROUPS = [
   { key: "dashboard",   label: "Dashboard",            paths: ["/"] },
   { key: "operations",  label: "Operations",           paths: [...OPERATIONS, "/management-aux"] },
-  { key: "hr",          label: "HR & Recruitment",     paths: ["/candidates", "/performance-reports", "/agent-profiles", "/leave-management", "/academy", "/contracts", "/all-documents", "/warnings", "/management-profiles"] },
+  { key: "hr",          label: "HR & Recruitment",     paths: ["/candidates", "/performance-reports", "/agent-profiles", "/leave-management", "/academy", "/contracts", "/all-documents", "/warnings", "/management-profiles", "/appraisals"] },
   { key: "payroll",     label: "Payroll & Finance",    paths: MONEY },
   { key: "time",        label: "Time Tracking",        paths: ["/time-tracking"] },
   { key: "requests",    label: "Requests & Training",  paths: ["/requests", "/training"] },
@@ -173,7 +173,8 @@ export const PAGE_LABELS: Record<string, string> = {
   "/performance": "Performance", "/management-aux": "Management AUX",
   "/candidates": "Recruitment", "/performance-reports": "Performance Reports", "/agent-profiles": "Agent Profiles",
   "/leave-management": "Leave Management", "/academy": "Tanis Academy", "/contracts": "Contracts",
-  "/all-documents": "Documents", "/warnings": "Warnings", "/management-profiles": "Management Profiles",
+  "/all-documents": "Documents", "/warnings": "Warnings", "/management-profiles": "Management Profiles", "/appraisals": "Appraisals",
+  "/client-feedback": "Client Feedback",
   "/payroll": "Salary (Payroll)", "/commission": "Commission", "/payment-preferences": "Payment Preferences", "/advances": "Salary Advances",
   "/time-tracking": "Time Tracking", "/requests": "Requests", "/training": "Training",
   "/business-development": "Business Development", "/clients": "Clients", "/settings": "Settings", "/my-profile": "My Profile",

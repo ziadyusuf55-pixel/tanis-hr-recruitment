@@ -44,7 +44,7 @@ export default function LeaveManagement() {
     return <span className="inline-flex items-center px-1.5 py-0.5 rounded-full text-[10px] font-medium ml-1" style={{ color: c.color, background: c.bg }}>{c.label}</span>;
   };
 
-  const [tab, setTab] = useState<"requests" | "balances" | "staff" | "policy">("requests");
+  const [tab, setTab] = useState<"requests" | "balances" | "staff" | "policy" | "carry">("requests");
   // Batch 11 (LEAVE-01): hide former agents by default
   const [showFormer, setShowFormer] = useState(false);
   const FORMER_STATUSES = new Set(["resigned", "terminated", "blacklisted"]);
@@ -106,6 +106,7 @@ export default function LeaveManagement() {
           <button onClick={() => setTab("balances")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "balances" ? "bg-foreground text-background" : "bg-background"}`}>Balances</button>
           <button onClick={() => setTab("staff")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "staff" ? "bg-foreground text-background" : "bg-background"}`}>Staff Leave</button>
           <button onClick={() => setTab("policy")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "policy" ? "bg-foreground text-background" : "bg-background"}`}>Policy</button>
+          <button onClick={() => setTab("carry")} className={`text-sm px-3 py-1.5 rounded-lg border ${tab === "carry" ? "bg-foreground text-background" : "bg-background"}`}>Carry-over</button>
           <label className="flex items-center gap-1.5 text-xs text-muted-foreground ml-2 cursor-pointer select-none">
             <input type="checkbox" checked={showFormer} onChange={e => setShowFormer(e.target.checked)} className="rounded" />
             Show former agents
@@ -227,6 +228,7 @@ export default function LeaveManagement() {
 
       {tab === "staff" && <StaffLeaveSection />}
       {tab === "policy" && <LeavePolicySection />}
+      {tab === "carry" && <CarryOverSection />}
 
       <Dialog open={massOpen} onOpenChange={setMassOpen}>
         <DialogContent>
@@ -394,6 +396,82 @@ function LeavePolicySection() {
           </Button>
         </div>
       </CardContent></Card>
+    </div>
+  );
+}
+
+/** Batch 47 (owner decision 25 Nov 2026): leave carries into the next year with HR approval only. HR sees each
+ *  person's unused annual days and types how many to carry — never more than the leave policy allows. */
+function CarryOverSection() {
+  const utils = trpc.useUtils();
+  const thisYear = new Date().getFullYear();
+  const [fromYear, setFromYear] = useState(new Date().getMonth() >= 9 ? thisYear : thisYear - 1);
+  const { data, isLoading, isError, error, refetch } = trpc.leave.carryOverList.useQuery({ fromYear });
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [search, setSearch] = useState("");
+  const approve = trpc.leave.approveCarryOver.useMutation({
+    onSuccess: (res, vars) => {
+      utils.leave.carryOverList.invalidate(); utils.leave.listBalances.invalidate();
+      setDraft(d => { const next = { ...d }; delete next[vars.traineeCode]; return next; });
+      toast.success(vars.days === 0 ? "Carry-over removed" : res.nextYearReady
+        ? `Approved — ${vars.days} day${vars.days === 1 ? "" : "s"} added to their ${vars.fromYear + 1} annual leave`
+        : `Approved — ${vars.days} day${vars.days === 1 ? "" : "s"} will be added when the ${vars.fromYear + 1} balances are set up`);
+    },
+    onError: (e) => toast.error(e.message),
+  });
+  const rows = (data?.rows ?? []).filter(r => { const q = search.trim().toLowerCase(); return !q || String(r.fullName ?? "").toLowerCase().includes(q) || r.traineeCode.toLowerCase().includes(q); });
+  const waiting = (data?.rows ?? []).filter(r => r.approved == null && r.limit > 0).length;
+  return (
+    <div className="space-y-3">
+      <Card><CardContent className="p-4 space-y-1">
+        <p className="text-sm font-semibold">Carry unused annual leave into the next year</p>
+        <p className="text-xs text-muted-foreground">Nothing carries by itself. For each person, type how many of their unused annual days to carry and press Approve. The most you can carry is their unused days, capped by the leave policy. Casual leave never carries. Approving again replaces the number; 0 removes it.</p>
+      </CardContent></Card>
+      <div className="flex flex-wrap items-center gap-3">
+        <label className="text-sm">From year{" "}
+          <select aria-label="From year" className="h-9 rounded-md border border-input bg-background px-2 text-sm ml-1" value={fromYear} onChange={(e) => { setFromYear(Number(e.target.value)); setDraft({}); }}>
+            {[thisYear, thisYear - 1, thisYear - 2].map(y => <option key={y} value={y}>{y} → {y + 1}</option>)}
+          </select></label>
+        <Input aria-label="Search people" className="max-w-xs" placeholder="Search by name or ID" value={search} onChange={(e) => setSearch(e.target.value)} />
+        {data && <span className="text-sm text-muted-foreground">{waiting} waiting for a decision</span>}
+      </div>
+      {isLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
+      {isError && <div role="alert" className="space-y-2"><p className="text-sm text-red-600">{error?.message || "The carry-over list could not be loaded."}</p><Button size="sm" variant="outline" onClick={() => refetch()}>Try again</Button></div>}
+      {data && rows.length === 0 && <p className="text-sm text-muted-foreground">{data.rows.length === 0 ? `Nobody has unused annual leave recorded for ${fromYear}.` : "Nobody matches."}</p>}
+      {data && rows.length > 0 && (
+        <Card><CardContent className="p-0 overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead><tr className="text-left text-xs text-muted-foreground border-b">
+              <th className="px-4 py-2 font-medium">Employee</th><th className="px-3 py-2 font-medium">Unused in {fromYear}</th>
+              <th className="px-3 py-2 font-medium">Most you can carry</th><th className="px-3 py-2 font-medium">Approved</th><th className="px-3 py-2 font-medium">Days to carry</th>
+            </tr></thead>
+            <tbody>
+              {rows.map(r => {
+                const value = draft[r.traineeCode] ?? (r.approved != null ? String(r.approved) : "");
+                const days = value.trim() === "" ? NaN : Number(value);
+                const valid = Number.isInteger(days) && days >= 0 && days <= r.limit && days !== (r.approved ?? -1) && !(days === 0 && r.approved == null);
+                return (
+                  <tr key={r.traineeCode} className="border-b last:border-0">
+                    <td className="px-4 py-2"><span className="font-medium">{r.fullName || r.traineeCode}</span> <span className="text-xs text-muted-foreground">{r.traineeCode}</span></td>
+                    <td className="px-3 py-2 tabular-nums">{r.unused}</td>
+                    <td className="px-3 py-2 tabular-nums">{r.policyAllows ? r.limit : <span className="text-xs text-amber-700">Policy has carry-over off</span>}</td>
+                    <td className="px-3 py-2">{r.approved != null ? <Badge variant="secondary">{r.approved} day{r.approved === 1 ? "" : "s"}</Badge> : <span className="text-xs text-muted-foreground">Not yet</span>}</td>
+                    <td className="px-3 py-2">
+                      <div className="flex items-center gap-2">
+                        <Input aria-label={`Days to carry for ${r.fullName || r.traineeCode}`} type="number" min={0} max={r.limit} step={1} className="w-20 h-8" disabled={!r.policyAllows && r.approved == null}
+                          value={value} onChange={(e) => setDraft(d => ({ ...d, [r.traineeCode]: e.target.value }))} />
+                        <Button size="sm" disabled={!valid || approve.isPending} onClick={() => approve.mutate({ traineeCode: r.traineeCode, fromYear, days })}>
+                          {r.approved != null ? "Change" : "Approve"}
+                        </Button>
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </CardContent></Card>
+      )}
     </div>
   );
 }

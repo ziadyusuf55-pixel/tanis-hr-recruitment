@@ -872,9 +872,18 @@ const candidatesRouter = router({
         id: z.number(),
         status: PIPELINE_STAGES_ZOD,
         fromStage: PIPELINE_STAGES_ZOD.optional(), // kept optional for backward compat — frontend always sends it
-        detail: z.string().optional(), // e.g. rejection reason
+        detail: z.string().optional(), // the notes (required when rejecting or blacklisting)
+        /** Batch 47: required when the new stage is rejected or blacklisted. */
+        reasonCode: z.string().max(40).optional(),
       }))
       .mutation(async ({ input, ctx }) => {
+        // Batch 47 (owner decision 25 Nov 2026): nobody is rejected or blacklisted without a reason AND notes.
+        if (input.status === "rejected" || input.status === "blacklisted") {
+          const { decisionProblem, decisionText } = await import("../shared/decisionReasons");
+          const problem = decisionProblem(input.status, input.reasonCode, input.detail);
+          if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
+          input.detail = decisionText(input.status, input.reasonCode!, input.detail!);
+        }
         // The REAL previous stage comes from the row — the client's fromStage is
         // display-only (a stale tab used to skip or mis-log the batch cascade).
         // Audit 18 Nov 2026 (A08): blacklisting is HR / manager only everywhere — not through a stage change.
@@ -901,6 +910,16 @@ const candidatesRouter = router({
           }
         }
         await updateCandidateStatus(input.id, input.status);
+        if (input.status === "blacklisted" && input.detail) {
+          // keep the reason on the candidate record itself, like the Blacklist button does
+          const { getDb: _gdb } = await import("./db");
+          const _dbb = await _gdb();
+          if (_dbb) {
+            const { candidates: _cand } = await import("../drizzle/schema");
+            const { eq: _eq } = await import("drizzle-orm");
+            await _dbb.update(_cand).set({ blacklistReason: input.detail }).where(_eq(_cand.id, input.id));
+          }
+        }
         // Cascade: remove from batch when moving away from whatsapp_group_added OR when rejected/blacklisted
         const removeFromBatchStages = ["whatsapp_group_added"];
         const shouldRemove = (fromStage && removeFromBatchStages.includes(fromStage) && !removeFromBatchStages.includes(input.status))
@@ -986,8 +1005,15 @@ const candidatesRouter = router({
         return { success: true };
       }),
     blacklist: roleProcedure("hr", "manager")
-      .input(z.object({ id: z.number(), reason: z.string().min(1) }))
+      .input(z.object({ id: z.number(), reason: z.string().min(1), reasonCode: z.string().max(40).optional() }))
       .mutation(async ({ input, ctx }) => {
+        // Batch 47: a reason from the list AND notes — `reason` carries the notes.
+        {
+          const { decisionProblem, decisionText } = await import("../shared/decisionReasons");
+          const problem = decisionProblem("blacklisted", input.reasonCode, input.reason);
+          if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
+          input.reason = decisionText("blacklisted", input.reasonCode!, input.reason);
+        }
         // Same guard as updateStatus: a live agent is blacklisted from Operations
         // (full cascade: status, credentials, sessions, candidate label) — doing
         // it here would blacklist the ATS label while the agent stays active.
@@ -2836,6 +2862,21 @@ const workforceRouter = router({
             }
           }
         }
+      } else if (input.campaignId != null) {
+        // Batch 47: hired with no team = the client's default team (Tanis), which has its own team lead and off days.
+        const dbt = await getDb();
+        if (dbt) {
+          const { defaultTeamForCampaign } = await import("./defaultTeam");
+          const saved = await defaultTeamForCampaign(dbt, input.campaignId);
+          if (saved) {
+            const fromTeam = (await import("./teamDefaults")).agentChangesFromTeam(saved);
+            if (!input.teamLeader && fromTeam.teamLeader) input.teamLeader = fromTeam.teamLeader;
+            if (input.offDay1 === undefined && fromTeam.offDay1 !== undefined) {
+              input.offDay1 = fromTeam.offDay1;
+              if (input.offDay2 === undefined && fromTeam.offDay2 != null) input.offDay2 = fromTeam.offDay2;
+            }
+          }
+        }
       }
       await createWorkforceAgent(input);
       // Auto-create leave balance for new agent (shared day-one defaults)
@@ -4125,6 +4166,109 @@ async function ownWorkforceRowForLogin(openId: string | null | undefined) {
   return rows.length === 1 ? rows[0]! : null;
 }
 
+// ─── Client feedback (Batch 47, owner decision 25 Nov 2026) ──────────────────
+// What the client said about each agent in the weekly meeting. Entered by operations management; each agent reads
+// their own in the portal. One entry per agent per week (saving again replaces it; saving empty text removes it).
+const feedbackWriteProcedure = roleProcedure("hr", "manager", "ops_manager", "team_lead");
+const WEEK_KEY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+/** The Monday (YYYY-MM-DD) of the week a date falls in — every entry of a week is filed under it. */
+export function mondayOf(dateKey: string): string {
+  const d = new Date(`${dateKey}T00:00:00Z`);
+  const back = (d.getUTCDay() + 6) % 7; // Mon → 0 … Sun → 6
+  d.setUTCDate(d.getUTCDate() - back);
+  return d.toISOString().slice(0, 10);
+}
+const clientFeedbackRouter = router({
+  /** The client's current agents, each with their entry for that week (or none). */
+  week: feedbackWriteProcedure
+    .input(z.object({ clientId: z.number().int().positive(), weekOf: WEEK_KEY }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const { clientFeedback, workforceAgents, campaigns } = await import("../drizzle/schema");
+      const { and, eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const weekOf = mondayOf(input.weekOf);
+      const agents = await db.select({
+        id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, jobTitle: workforceAgents.jobTitle,
+        agentStatus: workforceAgents.agentStatus, isDemo: workforceAgents.isDemo, employeeType: workforceAgents.employeeType, campaignName: campaigns.name,
+      }).from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id)).where(eq(campaigns.clientId, input.clientId));
+      const entries = await db.select().from(clientFeedback).where(and(eq(clientFeedback.clientId, input.clientId), eq(clientFeedback.weekOf, weekOf)));
+      const byAgent = new Map(entries.map(e => [e.workforceAgentId, e]));
+      return {
+        weekOf,
+        agents: agents
+          .filter(a => !a.isDemo && a.employeeType === "agent" && (a.agentStatus === "active" || byAgent.has(a.id)))
+          .sort((a, b) => String(a.fullName ?? "").localeCompare(String(b.fullName ?? "")))
+          .map(a => ({ id: a.id, traineeCode: a.traineeCode, fullName: a.fullName, jobTitle: a.jobTitle, campaignName: a.campaignName, agentStatus: a.agentStatus, entry: byAgent.get(a.id) ?? null })),
+      };
+    }),
+
+  save: feedbackWriteProcedure
+    .input(z.object({
+      clientId: z.number().int().positive(), workforceAgentId: z.number().int().positive(), weekOf: WEEK_KEY,
+      sentiment: z.enum(["positive", "neutral", "needs_improvement"]).default("neutral"),
+      feedback: z.string().trim().max(5000),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { clientFeedback, workforceAgents, campaigns } = await import("../drizzle/schema");
+      const { and, eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const weekOf = mondayOf(input.weekOf);
+      // The agent must belong to this client — feedback is never filed under the wrong account.
+      const [agent] = await db.select({ id: workforceAgents.id, fullName: workforceAgents.fullName, clientId: campaigns.clientId })
+        .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id)).where(eq(workforceAgents.id, input.workforceAgentId)).limit(1);
+      if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found." });
+      if (agent.clientId !== input.clientId) throw new TRPCError({ code: "BAD_REQUEST", message: "This agent does not work for that client." });
+      const where = and(eq(clientFeedback.workforceAgentId, input.workforceAgentId), eq(clientFeedback.weekOf, weekOf));
+      const [existing] = await db.select({ id: clientFeedback.id }).from(clientFeedback).where(where).limit(1);
+      const now = Date.now();
+      if (!input.feedback) {
+        if (existing) {
+          await db.delete(clientFeedback).where(eq(clientFeedback.id, existing.id));
+          await auditEntry(ctx.user, "client_feedback_delete", "agent", String(agent.id), JSON.stringify({ weekOf, agent: agent.fullName ?? null }));
+        }
+        return { ok: true, saved: false } as const;
+      }
+      const writtenByName = ctx.user?.name ?? ctx.user?.email ?? null;
+      if (existing) {
+        await db.update(clientFeedback).set({ sentiment: input.sentiment, feedback: input.feedback, writtenByName, updatedAt: now }).where(eq(clientFeedback.id, existing.id));
+      } else {
+        await db.insert(clientFeedback).values({ clientId: input.clientId, workforceAgentId: input.workforceAgentId, weekOf, sentiment: input.sentiment, feedback: input.feedback, writtenByName, createdAt: now, updatedAt: now });
+      }
+      await auditEntry(ctx.user, existing ? "client_feedback_update" : "client_feedback_create", "agent", String(agent.id), JSON.stringify({ weekOf, agent: agent.fullName ?? null, sentiment: input.sentiment }));
+      return { ok: true, saved: true } as const;
+    }),
+
+  /** Every week recorded for one agent, newest first. */
+  historyFor: feedbackWriteProcedure
+    .input(z.object({ workforceAgentId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const { clientFeedback } = await import("../drizzle/schema");
+      const { eq, desc } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      return db.select().from(clientFeedback).where(eq(clientFeedback.workforceAgentId, input.workforceAgentId)).orderBy(desc(clientFeedback.weekOf)).limit(104);
+    }),
+
+  /** The agent reads their OWN client feedback in the portal. The agent is taken from the portal session only. */
+  mine: agentProcedure
+    .query(async ({ ctx }) => {
+    const { getDb } = await import("./db");
+    const { clientFeedback, workforceAgents } = await import("../drizzle/schema");
+    const { eq, desc } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    const [me] = await db.select({ id: workforceAgents.id }).from(workforceAgents).where(eq(workforceAgents.traineeCode, ctx.agent.traineeCode)).limit(1);
+    if (!me) return [];
+    return db.select({ id: clientFeedback.id, weekOf: clientFeedback.weekOf, sentiment: clientFeedback.sentiment, feedback: clientFeedback.feedback })
+      .from(clientFeedback).where(eq(clientFeedback.workforceAgentId, me.id)).orderBy(desc(clientFeedback.weekOf)).limit(52);
+  }),
+});
+
 // ─── Appraisals (Batch 43, owner decision 24 Nov 2026) ───────────────────────
 // Written by the owner, managers and HR about MANAGEMENT staff (anyone who is not an agent). The person reads their
 // own on My Profile; the owner, HR and managers read them on Management Profiles.
@@ -4139,6 +4283,21 @@ const appraisalsRouter = router({
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       return db.select().from(appraisals).where(eq(appraisals.workforceAgentId, input.workforceAgentId)).orderBy(desc(appraisals.createdAt));
     }),
+
+  /** Batch 47: every appraisal, newest first, with the person's name — for the Appraisals page. */
+  listAll: roleProcedure("hr", "manager").query(async () => {
+    const { getDb } = await import("./db");
+    const { appraisals, workforceAgents } = await import("../drizzle/schema");
+    const { eq, desc } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    return db.select({
+      id: appraisals.id, workforceAgentId: appraisals.workforceAgentId, title: appraisals.title, period: appraisals.period,
+      rating: appraisals.rating, body: appraisals.body, writtenByOpenId: appraisals.writtenByOpenId, writtenByName: appraisals.writtenByName,
+      createdAt: appraisals.createdAt, releasedAt: appraisals.releasedAt,
+      employeeName: workforceAgents.fullName, employeeType: workforceAgents.employeeType, employeeOpenId: workforceAgents.openId,
+    }).from(appraisals).leftJoin(workforceAgents, eq(workforceAgents.id, appraisals.workforceAgentId)).orderBy(desc(appraisals.createdAt)).limit(500);
+  }),
 
   create: roleProcedure("hr", "manager")
     .input(z.object({
@@ -8918,6 +9077,19 @@ const crdtsArchiveRouter = router({
 
 
 // ═══ LEAVE MANAGEMENT — casual (عارضة) / annual (اعتيادية) ═══
+/** Batch 47: approved carry-over days per employee code for one year. Empty until the table exists. */
+async function approvedCarryByCode(db: NonNullable<Awaited<ReturnType<typeof getDb>>>, fromYear: number): Promise<Map<string, number>> {
+  const { leaveCarryOvers } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  try {
+    const rows = await db.select({ traineeCode: leaveCarryOvers.traineeCode, days: leaveCarryOvers.days }).from(leaveCarryOvers).where(eq(leaveCarryOvers.fromYear, fromYear));
+    return new Map(rows.map(r => [r.traineeCode, r.days]));
+  } catch (error) {
+    if ((await import("./defaultTeam")).isMissingTable(error, "leave_carry_overs")) return new Map();
+    throw error;
+  }
+}
+
 const leaveRouter = router({
   mine: agentProcedure.query(async ({ ctx }) => {
     const { getDb } = await import("./db");
@@ -9140,6 +9312,8 @@ const leaveRouter = router({
         campaignId: workforceAgents.campaignId,
       }).from(workforceAgents).where(agentFilter);
 
+      // Batch 47: annual days HR approved to carry from last year are part of this year's allowance.
+      const carried = await approvedCarryByCode(db, year - 1);
       let created = 0, updated = 0, skipped = 0;
       for (const a of agents) {
         if (!a.traineeCode) continue;
@@ -9174,13 +9348,13 @@ const leaveRouter = router({
 
         if (existing) {
           await db.update(leaveBalances).set({
-            casualTotal: proratedCasual, annualTotal: proratedAnnual, updatedAt: Date.now(),
+            casualTotal: proratedCasual, annualTotal: proratedAnnual + (carried.get(a.traineeCode) ?? 0), updatedAt: Date.now(),
           }).where(eq(leaveBalances.id, existing.id));
           updated++;
         } else {
           await db.insert(leaveBalances).values({
             traineeCode: a.traineeCode, year,
-            casualTotal: proratedCasual, annualTotal: proratedAnnual,
+            casualTotal: proratedCasual, annualTotal: proratedAnnual + (carried.get(a.traineeCode) ?? 0),
             casualUsed: 0, annualUsed: 0, updatedAt: Date.now(),
           });
           created++;
@@ -9189,6 +9363,95 @@ const leaveRouter = router({
       await auditEntry(ctx.user, "leave_seed_balances", "leave", String(input.clientId ?? "all"),
         JSON.stringify({ year, annualDays, casualDays, prorateEnabled, created, updated, skipped }));
       return { ok: true, created, updated, skipped };
+    }),
+
+  /** Batch 47: everyone's unused annual leave for a year, the most the policy lets HR carry, and what is approved. */
+  carryOverList: roleProcedure("hr", "manager")
+    .input(z.object({ fromYear: z.number().int().min(2020).max(2099) }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) return { fromYear: input.fromYear, toYear: input.fromYear + 1, rows: [] };
+      const { leaveBalances, leavePolicies, workforceAgents, campaigns } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const { unusedAnnual, carryLimit } = await import("@shared/leaveCarryOver");
+      const [balances, policies, people, camps, carried] = await Promise.all([
+        db.select().from(leaveBalances).where(eq(leaveBalances.year, input.fromYear)),
+        db.select().from(leavePolicies),
+        db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, employeeType: workforceAgents.employeeType, campaignId: workforceAgents.campaignId, agentStatus: workforceAgents.agentStatus, isDemo: workforceAgents.isDemo }).from(workforceAgents),
+        db.select({ id: campaigns.id, clientId: campaigns.clientId }).from(campaigns),
+        approvedCarryByCode(db, input.fromYear),
+      ]);
+      const clientOf = new Map(camps.map(c => [c.id, c.clientId]));
+      const globalPolicy = policies.find(p => p.clientId == null) ?? null;
+      const balanceOf = new Map(balances.map(b => [b.traineeCode, b]));
+      const rows = people
+        .filter(p => p.traineeCode && !p.isDemo && !["resigned", "terminated", "blacklisted"].includes(String(p.agentStatus ?? "")))
+        .map(p => {
+          const clientId = p.campaignId != null ? clientOf.get(p.campaignId) ?? null : null;
+          const policy = (clientId != null ? policies.find(x => x.clientId === clientId) : undefined) ?? globalPolicy;
+          const unused = unusedAnnual(balanceOf.get(p.traineeCode));
+          return {
+            traineeCode: p.traineeCode, fullName: p.fullName, employeeType: p.employeeType,
+            hasBalance: balanceOf.has(p.traineeCode), unused, limit: carryLimit(unused, policy),
+            policyAllows: !!policy?.carryOverEnabled, approved: carried.has(p.traineeCode) ? carried.get(p.traineeCode)! : null,
+          };
+        })
+        .filter(r => r.unused > 0 || r.approved != null)
+        .sort((a, b) => String(a.fullName ?? "").localeCompare(String(b.fullName ?? "")));
+      return { fromYear: input.fromYear, toYear: input.fromYear + 1, rows };
+    }),
+
+  /** Batch 47: HR approves how many unused annual days one person carries into the next year. Nothing carries
+   *  without this. Approving again replaces the number; 0 removes it. The next year's allowance moves with it. */
+  approveCarryOver: roleProcedure("hr", "manager")
+    .input(z.object({ traineeCode: z.string().min(1).max(100), fromYear: z.number().int().min(2020).max(2099), days: z.number().int().min(0).max(365) }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { leaveBalances, leaveCarryOvers, leavePolicies, workforceAgents, campaigns } = await import("../drizzle/schema");
+      const { eq, and, isNull } = await import("drizzle-orm");
+      const { unusedAnnual, carryProblem } = await import("@shared/leaveCarryOver");
+      const [person] = await db.select({ traineeCode: workforceAgents.traineeCode, campaignId: workforceAgents.campaignId, openId: workforceAgents.openId })
+        .from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!person) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
+      if (person.openId && person.openId === ctx.user?.openId && ctx.user?.role !== "owner") {
+        throw new TRPCError({ code: "FORBIDDEN", message: "You cannot approve your own carry-over. Ask another HR or the owner." });
+      }
+      let clientId: number | null = null;
+      if (person.campaignId != null) {
+        const [camp] = await db.select({ clientId: campaigns.clientId }).from(campaigns).where(eq(campaigns.id, person.campaignId)).limit(1);
+        clientId = camp?.clientId ?? null;
+      }
+      const [clientPolicy] = clientId != null ? await db.select().from(leavePolicies).where(eq(leavePolicies.clientId, clientId)).limit(1) : [];
+      const [globalPolicy] = clientPolicy ? [clientPolicy] : await db.select().from(leavePolicies).where(isNull(leavePolicies.clientId)).limit(1);
+      const policy = clientPolicy ?? globalPolicy ?? null;
+      const result = await db.transaction(async tx => {
+        const [from] = await tx.select().from(leaveBalances).where(and(eq(leaveBalances.traineeCode, input.traineeCode), eq(leaveBalances.year, input.fromYear))).for("update").limit(1);
+        const unused = unusedAnnual(from);
+        const problem = carryProblem(input.days, unused, policy);
+        if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
+        const [existing] = await tx.select().from(leaveCarryOvers).where(and(eq(leaveCarryOvers.traineeCode, input.traineeCode), eq(leaveCarryOvers.fromYear, input.fromYear))).for("update").limit(1);
+        const before = existing?.days ?? 0;
+        const delta = input.days - before;
+        // The next year's allowance follows the approval when that year has already been set up. If it has not,
+        // the days are added when its balances are seeded.
+        const [next] = await tx.select().from(leaveBalances).where(and(eq(leaveBalances.traineeCode, input.traineeCode), eq(leaveBalances.year, input.fromYear + 1))).for("update").limit(1);
+        if (next && delta !== 0) {
+          const total = next.annualTotal + delta;
+          if (total < next.annualUsed) throw new TRPCError({ code: "BAD_REQUEST", message: `They have already used ${next.annualUsed} annual days in ${input.fromYear + 1}; lowering the carry-over to ${input.days} would leave them below that.` });
+          await tx.update(leaveBalances).set({ annualTotal: total, updatedAt: Date.now() }).where(eq(leaveBalances.id, next.id));
+        }
+        const now = Date.now();
+        const who = { approvedByName: ctx.user?.name ?? ctx.user?.email ?? null, approvedByOpenId: ctx.user?.openId ?? null };
+        if (input.days === 0) { if (existing) await tx.delete(leaveCarryOvers).where(eq(leaveCarryOvers.id, existing.id)); }
+        else if (existing) await tx.update(leaveCarryOvers).set({ days: input.days, unusedAtApproval: unused, ...who, updatedAt: now }).where(eq(leaveCarryOvers.id, existing.id));
+        else await tx.insert(leaveCarryOvers).values({ traineeCode: input.traineeCode, fromYear: input.fromYear, days: input.days, unusedAtApproval: unused, ...who, createdAt: now, updatedAt: now });
+        return { before, unused, addedToNextYear: next ? delta : 0, nextYearReady: !!next };
+      });
+      await auditEntry(ctx.user, "leave_carry_over_approve", "leave", input.traineeCode, JSON.stringify({ fromYear: input.fromYear, days: input.days, ...result }));
+      return { ok: true, ...result };
     }),
 });
 
@@ -11726,6 +11989,16 @@ const teamsRouter = router({
           const [team] = await db.select({ teamLeader: teams.teamLeader, offDay1: teams.offDay1, offDay2: teams.offDay2 }).from(teams).where(eq(teams.id, input.teamId)).limit(1);
           if (team) inherited = (await import("./teamDefaults")).agentChangesFromTeam(team);
         }
+      } else {
+        // Batch 47: back to the default team (Tanis) — it has its own team lead and off days too, when set.
+        const db = await getDb();
+        if (db) {
+          const { eq } = await import("drizzle-orm");
+          const { workforceAgents } = await import("../drizzle/schema");
+          const [agent] = await db.select({ campaignId: workforceAgents.campaignId }).from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+          const saved = await (await import("./defaultTeam")).defaultTeamForCampaign(db, agent?.campaignId ?? null);
+          if (saved) inherited = (await import("./teamDefaults")).agentChangesFromTeam(saved);
+        }
       }
       await updateWorkforceAgent(input.traineeCode, { teamId: input.teamId, ...inherited });
       await auditEntry(ctx.user, "assign_agent_team", "team", String(input.teamId), JSON.stringify({ traineeCode: input.traineeCode, inherited }));
@@ -11751,6 +12024,66 @@ const teamsRouter = router({
       for (const m of current) await updateWorkforceAgent(m.traineeCode, changes);
       await auditEntry(ctx.user, "apply_team_defaults", "team", String(input.id), JSON.stringify({ changes, agents: current.length }));
       return { ok: true, updated: current.length };
+    }),
+  /** Batch 47: the settings of a client's default team (Tanis). Null when nothing is saved yet. */
+  defaultSettings: staffProcedure
+    .input(z.object({ clientId: z.number().int().positive() }))
+    .query(async ({ input }) => {
+      const db = await getDb();
+      if (!db) return null;
+      return (await import("./defaultTeam")).defaultTeamFor(db, input.clientId);
+    }),
+  /** Batch 47: save them, and optionally give the team lead and off days to everyone already in the default team. */
+  saveDefaultSettings: opsWriteProcedure
+    .input(z.object({
+      clientId: z.number().int().positive(),
+      minHeadcount: z.number().int().min(1).max(100000).nullable(),
+      teamLeader: z.string().trim().max(255).nullable(),
+      offDay1: z.number().int().min(0).max(6).nullable(), offDay2: z.number().int().min(0).max(6).nullable(),
+      applyToAgents: z.boolean().default(false),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { assertTeamOffDays, agentChangesFromTeam } = await import("./teamDefaults");
+      assertTeamOffDays(input.offDay1, input.offDay2);
+      const { eq, and, inArray, isNull } = await import("drizzle-orm");
+      const { clients, campaigns, defaultTeamSettings, teams, workforceAgents } = await import("../drizzle/schema");
+      const [client] = await db.select({ id: clients.id }).from(clients).where(eq(clients.id, input.clientId)).limit(1);
+      if (!client) throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
+      const values = {
+        minHeadcount: input.minHeadcount, teamLeader: input.teamLeader?.trim() || null,
+        offDay1: input.offDay1, offDay2: input.offDay1 == null ? null : input.offDay2,
+        updatedAt: Date.now(), updatedBy: ctx.user?.name ?? ctx.user?.email ?? null,
+      };
+      try {
+        const [existing] = await db.select({ clientId: defaultTeamSettings.clientId }).from(defaultTeamSettings).where(eq(defaultTeamSettings.clientId, input.clientId)).limit(1);
+        if (existing) await db.update(defaultTeamSettings).set(values).where(eq(defaultTeamSettings.clientId, input.clientId));
+        else await db.insert(defaultTeamSettings).values({ clientId: input.clientId, ...values });
+      } catch (error) {
+        if ((await import("./defaultTeam")).isMissingTable(error, "default_team_settings")) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "These settings need a database table that has not been created yet (default_team_settings). Run the Batch 47 database statement first." });
+        }
+        throw error;
+      }
+      let updated = 0;
+      const changes = agentChangesFromTeam(values);
+      if (input.applyToAgents && Object.keys(changes).length > 0) {
+        const camps = await db.select({ id: campaigns.id }).from(campaigns).where(eq(campaigns.clientId, input.clientId));
+        if (camps.length) {
+          // The default team = no team, or a team that has been switched off.
+          const offTeams = await db.select({ id: teams.id }).from(teams).where(and(eq(teams.clientId, input.clientId), eq(teams.isActive, false)));
+          const offIds = new Set(offTeams.map(t => t.id));
+          void isNull;
+          const rows = await db.select({ traineeCode: workforceAgents.traineeCode, teamId: workforceAgents.teamId, agentStatus: workforceAgents.agentStatus, isDemo: workforceAgents.isDemo })
+            .from(workforceAgents).where(inArray(workforceAgents.campaignId, camps.map(c => c.id)));
+          const members = rows.filter(r => (r.teamId == null || offIds.has(r.teamId)) && !r.isDemo && !["resigned", "terminated", "blacklisted"].includes(String(r.agentStatus ?? "")));
+          for (const m of members) await updateWorkforceAgent(m.traineeCode, changes);
+          updated = members.length;
+        }
+      }
+      await auditEntry(ctx.user, "save_default_team_settings", "client", String(input.clientId), JSON.stringify({ ...values, appliedTo: updated }));
+      return { ok: true, updated };
     }),
 });
 
@@ -11901,6 +12234,7 @@ export const appRouter = router({
   bd: bdRouter,
   warnings: warningsRouter,
   appraisals: appraisalsRouter,
+  clientFeedback: clientFeedbackRouter,
   presence: presenceRouter,
   crdtsArchive: crdtsArchiveRouter,
   hr: hrRouter,

@@ -3163,9 +3163,50 @@ function MyWarningsCard({ theme }: { theme: Theme }) {
   );
 }
 
+// Batch 47: what the client said about this agent in the weekly meeting.
+const FEEDBACK_TONE: Record<string, { label: string; color: string }> = {
+  positive: { label: "Positive", color: "#16a34a" },
+  neutral: { label: "Neutral", color: "#64748b" },
+  needs_improvement: { label: "Needs improvement", color: "#d97706" },
+};
+function MyClientFeedbackCard({ theme }: { theme: Theme }) {
+  const { data: rows = [], isLoading, isError, refetch } = trpc.clientFeedback.mine.useQuery();
+  if (isLoading) return null;
+  if (isError) {
+    return (
+      <div className="rounded-xl p-4 border mb-4" style={{ background: theme.cardBg, borderColor: theme.cardBorder }}>
+        <p className="text-sm" style={{ color: theme.text }}>Client feedback could not be loaded.</p>
+        <button className="mt-2 text-xs font-medium px-3 py-1.5 rounded-lg border" style={{ borderColor: theme.cardBorder, color: theme.text }} onClick={() => refetch()}>Try again</button>
+      </div>
+    );
+  }
+  if (rows.length === 0) return null; // only shown once the client has said something about them
+  return (
+    <div className="rounded-xl p-4 border mb-4" style={{ background: theme.cardBg, borderColor: theme.cardBorder }}>
+      <p className="text-sm font-semibold" style={{ color: theme.text }}>Client feedback</p>
+      <p className="text-xs" style={{ color: theme.textMuted }}>What the client said about your work, week by week.</p>
+      <div className="mt-3 space-y-3">
+        {rows.map(r => {
+          const tone = FEEDBACK_TONE[r.sentiment] ?? FEEDBACK_TONE.neutral!;
+          return (
+            <div key={r.id} className="rounded-lg p-3 border" style={{ borderColor: theme.cardBorder }}>
+              <div className="flex items-center gap-2 flex-wrap">
+                <span className="text-xs font-semibold" style={{ color: theme.text }}>Week of {new Date(`${r.weekOf}T00:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
+                <span className="text-[11px] font-medium px-2 py-0.5 rounded-full border" style={{ borderColor: tone.color, color: tone.color }}>{tone.label}</span>
+              </div>
+              <p className="text-sm mt-1 whitespace-pre-wrap" style={{ color: theme.text }}>{r.feedback}</p>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
 function AgentCommentsTab({ theme }: { theme: Theme }) {
   return (
     <>
+      <MyClientFeedbackCard theme={theme} />
       <MyWarningsCard theme={theme} />
       <AgentCommentsList theme={theme} />
     </>

@@ -81,7 +81,7 @@ describe("the screen", () => {
   });
   it("each box shows campaigns, and has Edit; there is an Add team box", () => {
     expect(boxes).toContain("Campaigns: {box.campaigns}");
-    expect(boxes).toContain("onEditTeam(box.team!)");
+    expect(boxes).toContain("if (box.team) onEditTeam(box.team); else onEditDefault?.();"); // Batch 47: Tanis has Edit too
     expect(boxes).toContain("onClick={onAddTeam}");
     expect(boxes).toContain("aria-pressed={picked}");
   });

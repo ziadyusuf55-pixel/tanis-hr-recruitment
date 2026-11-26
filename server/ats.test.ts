@@ -199,7 +199,9 @@ describe("candidates router", () => {
   });
 
   it("updates a candidate's status to rejected", async () => {
-    const result = await caller.candidates.updateStatus({ id: 1, status: "rejected" });
+    // Batch 47: a rejection needs a reason from the list and notes.
+    await expect(caller.candidates.updateStatus({ id: 1, status: "rejected" })).rejects.toThrow(/reason/i);
+    const result = await caller.candidates.updateStatus({ id: 1, status: "rejected", reasonCode: "english_level", detail: "Could not hold a conversation in English" });
     expect(result).toEqual({ success: true });
   });
 
