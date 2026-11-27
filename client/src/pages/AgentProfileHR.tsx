@@ -100,7 +100,8 @@ function Profile({ agent }: { agent: Agent }) {
   const quality = (qualityAll as Viol[]).filter(inPeriod);
   const { data: coaching = [] } = trpc.coaching.listByCycle.useQuery(
     { cycleKey: logPeriod, viewMode: logView },
-    { enabled: !!crdts, select: (rows) => (rows as Array<Record<string,unknown>>).filter(r => r.crdts === crdts || r.agentCode === code) }
+    // Batch 49: agents with no dialer number (Quantum) are matched by staff code.
+    { enabled: !!crdts || !!code, select: (rows) => (rows as Array<Record<string,unknown>>).filter(r => (!!crdts && r.crdts === crdts) || r.agentCode === code) }
   );
   const { data: otRows = [] } = trpc.ot.list.useQuery({ crdts }, { enabled: !!crdts });
   const { data: balances = [] } = trpc.leave.listBalances.useQuery({});
@@ -138,6 +139,7 @@ function Profile({ agent }: { agent: Agent }) {
           <p className="text-xs text-muted-foreground">{code}{crdts ? ` · CRDTS ${crdts}` : ""}{agent.campaignName ? ` · ${agent.campaignName}` : ""}{agent.teamLeader ? ` · TL: ${agent.teamLeader}` : ""}</p>
         </div>
         <div className="flex items-center gap-2">
+          <a href={`/agent-profiles/${encodeURIComponent(code)}`} className="text-xs font-medium text-primary hover:underline">Open full profile →</a>
           <Badge variant={isFormer ? "destructive" : "outline"} className="capitalize">{agent.agentStatus || "active"}</Badge>
           {isFormer && <Badge variant={agent.salarySettled ? "outline" : "destructive"}>{agent.salarySettled ? "settled" : "pending payout"}</Badge>}
         </div>

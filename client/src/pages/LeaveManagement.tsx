@@ -405,7 +405,8 @@ function LeavePolicySection() {
 function CarryOverSection() {
   const utils = trpc.useUtils();
   const thisYear = new Date().getFullYear();
-  const [fromYear, setFromYear] = useState(new Date().getMonth() >= 9 ? thisYear : thisYear - 1);
+  // Batch 49: only a finished year can be carried, so the list starts at last year.
+  const [fromYear, setFromYear] = useState(thisYear - 1);
   const { data, isLoading, isError, error, refetch } = trpc.leave.carryOverList.useQuery({ fromYear });
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [search, setSearch] = useState("");
@@ -425,12 +426,12 @@ function CarryOverSection() {
     <div className="space-y-3">
       <Card><CardContent className="p-4 space-y-1">
         <p className="text-sm font-semibold">Carry unused annual leave into the next year</p>
-        <p className="text-xs text-muted-foreground">Nothing carries by itself. For each person, type how many of their unused annual days to carry and press Approve. The most you can carry is their unused days, capped by the leave policy. Casual leave never carries. Approving again replaces the number; 0 removes it.</p>
+        <p className="text-xs text-muted-foreground">Nothing carries by itself. For each person, type how many of their unused annual days to carry and press Approve. The most you can carry is their unused days, capped by the leave policy. Casual leave never carries. Approving again replaces the number; 0 removes it. A year can be carried only after it has ended — {thisYear} opens on 1 January {thisYear + 1}.</p>
       </CardContent></Card>
       <div className="flex flex-wrap items-center gap-3">
         <label className="text-sm">From year{" "}
           <select aria-label="From year" className="h-9 rounded-md border border-input bg-background px-2 text-sm ml-1" value={fromYear} onChange={(e) => { setFromYear(Number(e.target.value)); setDraft({}); }}>
-            {[thisYear, thisYear - 1, thisYear - 2].map(y => <option key={y} value={y}>{y} → {y + 1}</option>)}
+            {[thisYear - 1, thisYear - 2].map(y => <option key={y} value={y}>{y} → {y + 1}</option>)}
           </select></label>
         <Input aria-label="Search people" className="max-w-xs" placeholder="Search by name or ID" value={search} onChange={(e) => setSearch(e.target.value)} />
         {data && <span className="text-sm text-muted-foreground">{waiting} waiting for a decision</span>}

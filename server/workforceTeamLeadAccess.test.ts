@@ -114,7 +114,8 @@ describe("workforce create/update — team-lead access and existing writers", ()
     expectNoHandlerAccess();
   });
 
-  it.each(workforceWriters)("%s reaches the active-agent lookup and can update the name", async role => {
+  // Batch 49 (owner decision 27 Nov 2026): a team lead changes the team lead, shift and off days only.
+  it.each(workforceWriters.filter(r => r !== "team_lead"))("%s reaches the active-agent lookup and can update the name", async role => {
     await expect(caller(role).workforce.update(updateInput)).resolves.toBeUndefined();
     expect(getWorkforceAgentByCode).toHaveBeenCalledTimes(1);
     expect(getWorkforceAgentByCode).toHaveBeenCalledWith(traineeCode);
@@ -132,26 +133,16 @@ describe("workforce create/update — team-lead access and existing writers", ()
     expect(getDb).toHaveBeenCalled();
   });
 
-  it("team_lead can change campaign with mocked notification and audit boundaries", async () => {
-    await expect(caller("team_lead").workforce.update({ traineeCode, campaignId: 11 })).resolves.toBeUndefined();
-    expect(getWorkforceAgentByCode).toHaveBeenCalledTimes(2);
-    expect(getWorkforceAgentByCode).toHaveBeenNthCalledWith(1, traineeCode);
-    expect(getWorkforceAgentByCode).toHaveBeenNthCalledWith(2, traineeCode);
-    expect(getCampaignById).toHaveBeenCalledWith(11);
+  it("team_lead cannot rename an agent or move them to another campaign", async () => {
+    await expect(caller("team_lead").workforce.update(updateInput)).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining("fullName") });
+    await expect(caller("team_lead").workforce.update({ traineeCode, campaignId: 11 })).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining("campaignId") });
+    expect(updateWorkforceAgent).not.toHaveBeenCalled();
+    expect(writeAudit).not.toHaveBeenCalled();
+  });
+
+  it("team_lead can change the shift, and a form that resends an unchanged name still saves", async () => {
+    await expect(caller("team_lead").workforce.update({ traineeCode, fullName: "Original agent", shiftHours: "9:00 AM - 5:00 PM" })).resolves.toBeUndefined();
     expect(updateWorkforceAgent).toHaveBeenCalledTimes(1);
-    expect(updateWorkforceAgent).toHaveBeenCalledWith(traineeCode, { campaignId: 11 });
-    expect(createAgentNotification).toHaveBeenCalledTimes(1);
-    expect(createAgentNotification).toHaveBeenCalledWith(expect.objectContaining({
-      candidateId: activeAgent.candidateId, type: "campaign_assigned", relatedId: 11,
-    }));
-    expect(writeAudit).toHaveBeenCalledWith(
-      expect.objectContaining({ role: "team_lead" }), "update_agent_profile", "agent", traineeCode, undefined,
-      { before: { campaignId: 10 }, after: { campaignId: 11 } },
-    );
-    expect(getDb).toHaveBeenCalled();
-    expect(createWorkforceAgent).not.toHaveBeenCalled();
-    expect(reserveTraineeCode).not.toHaveBeenCalled();
-    expect(allocateTraineeCode).not.toHaveBeenCalled();
   });
 
   it.each(["T-TEST-FOREIGN", "T-TEST-UNKNOWN"])("team_lead cannot update an unresolved agent %s", async code => {

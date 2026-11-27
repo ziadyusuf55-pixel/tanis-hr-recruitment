@@ -1612,7 +1612,7 @@ export const clientFeedback = mysqlTable("client_feedback", {
   writtenByName:    varchar("writtenByName", { length: 255 }),
   createdAt:        bigint("createdAt", { mode: "number" }).notNull(),
   updatedAt:        bigint("updatedAt", { mode: "number" }).notNull(),
-}, (t) => ({ uniqAgentWeek: uniqueIndex("client_feedback_agent_week").on(t.workforceAgentId, t.weekOf) }));
+}, (t) => ({ uniqAgentWeekClient: uniqueIndex("client_feedback_agent_week_client").on(t.workforceAgentId, t.weekOf, t.clientId) })); // Batch 49: per client
 export type ClientFeedback = typeof clientFeedback.$inferSelect;
 
 // ─── Default team settings (Batch 47) ───────────────────────────────────────

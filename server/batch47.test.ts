@@ -299,11 +299,11 @@ describe("leave carries over with HR approval only", () => {
     tables.set(campaigns, [{ id: 3, clientId: 1 }]);
     tables.set(leavePolicies, [{ clientId: 1, ...on }]);
     tables.set(leaveBalances, [{ id: 9, traineeCode: "T-1", annualTotal: 21, annualUsed: 15 }]);
-    const out = await appRouter.createCaller(staff("hr")).leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 5 });
+    const out = await appRouter.createCaller(staff("hr")).leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 5 });
     expect(out).toMatchObject({ ok: true, before: 0, unused: 6, addedToNextYear: 5, nextYearReady: true });
     expect(writes.find(w => w.table === leaveBalances)!.values).toMatchObject({ annualTotal: 26 });
     expect(writes.find(w => w.table === leaveCarryOvers)).toMatchObject({ op: "insert" });
-    expect(writes.find(w => w.table === leaveCarryOvers)!.values).toMatchObject({ traineeCode: "T-1", fromYear: 2026, days: 5, unusedAtApproval: 6, approvedByName: "The hr" });
+    expect(writes.find(w => w.table === leaveCarryOvers)!.values).toMatchObject({ traineeCode: "T-1", fromYear: 2025, days: 5, unusedAtApproval: 6, approvedByName: "The hr" });
     expect(JSON.stringify(audit.writeAudit.mock.calls)).toContain("leave_carry_over_approve");
   });
 
@@ -312,13 +312,13 @@ describe("leave carries over with HR approval only", () => {
     tables.set(campaigns, [{ id: 3, clientId: 1 }]);
     tables.set(leavePolicies, [{ clientId: 1, ...on }]);
     tables.set(leaveBalances, [{ id: 9, traineeCode: "T-1", annualTotal: 26, annualUsed: 20 }]);
-    tables.set(leaveCarryOvers, [{ id: 2, traineeCode: "T-1", fromYear: 2026, days: 5 }]);
+    tables.set(leaveCarryOvers, [{ id: 2, traineeCode: "T-1", fromYear: 2025, days: 5 }]);
     const hr = appRouter.createCaller(staff("hr"));
-    expect(await hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 3 })).toMatchObject({ before: 5, addedToNextYear: -2 });
+    expect(await hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 3 })).toMatchObject({ before: 5, addedToNextYear: -2 });
     expect(writes.find(w => w.table === leaveBalances)!.values).toMatchObject({ annualTotal: 24 });
     expect(writes.find(w => w.table === leaveCarryOvers)).toMatchObject({ op: "update" });
     writes.length = 0;
-    expect(await hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 0 })).toMatchObject({ addedToNextYear: -5 });
+    expect(await hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 0 })).toMatchObject({ addedToNextYear: -5 });
     expect(writes.find(w => w.table === leaveCarryOvers)).toMatchObject({ op: "delete" });
   });
 
@@ -328,17 +328,17 @@ describe("leave carries over with HR approval only", () => {
     tables.set(leaveBalances, [{ id: 9, traineeCode: "T-1", annualTotal: 21, annualUsed: 15 }]);
     tables.set(leavePolicies, [{ clientId: 1, ...on }]);
     const hr = appRouter.createCaller(staff("hr"));
-    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 6 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 6 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     tables.set(leavePolicies, [{ clientId: 1, carryOverEnabled: false, carryOverMaxDays: 0 }]);
-    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 1 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 1 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     tables.set(leavePolicies, []); // no policy saved at all = off
-    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 1 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 1 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     tables.set(leavePolicies, [{ clientId: 1, ...on }]);
     tables.set(workforceAgents, [{ ...person, openId: "writer" }]);
-    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(hr.leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
     for (const role of ["team_lead", "ops_manager", "finance", "it", "recruiter"]) {
-      await expect(appRouter.createCaller(staff(role)).leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2026, days: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
-      await expect(appRouter.createCaller(staff(role)).leave.carryOverList({ fromYear: 2026 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(appRouter.createCaller(staff(role)).leave.approveCarryOver({ traineeCode: "T-1", fromYear: 2025, days: 1 })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(appRouter.createCaller(staff(role)).leave.carryOverList({ fromYear: 2025 })).rejects.toMatchObject({ code: "FORBIDDEN" });
     }
     expect(writes).toHaveLength(0);
   });

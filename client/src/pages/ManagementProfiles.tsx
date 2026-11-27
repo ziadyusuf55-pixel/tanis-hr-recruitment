@@ -206,7 +206,7 @@ export default function ManagementProfiles() {
                       <div><p className="text-[11px] text-muted-foreground">Phone</p><p>{e.phone || "—"}</p></div>
                       <div><p className="text-[11px] text-muted-foreground">Joined</p><p>{e.joinDate ? (typeof e.joinDate === "number" ? day(e.joinDate) : String(e.joinDate).slice(0, 10)) : "—"}</p></div>
                     </div>
-                    <Link href={`/operations/agents/${encodeURIComponent(e.traineeCode)}`} className="inline-block text-xs text-primary underline">Open full profile (attendance, leave, warnings, documents)</Link>
+                    <Link href={`/agent-profiles/${encodeURIComponent(e.traineeCode)}`} className="inline-block text-xs text-primary underline">Open full profile (attendance, leave, warnings, documents)</Link>
                     <Appraisals employee={e} myOpenId={me?.openId ?? null} isOwner={me?.role === "owner"} />
                   </div>
                 )}

@@ -166,6 +166,8 @@ function Router() {
       <Route path="/operations" component={() => <ProtectedRoute component={Operations} />} />
       <Route path="/former-agents" component={() => <ProtectedRoute component={FormerAgents} />} />
       <Route path="/operations/agents/:code" component={() => <ProtectedRoute component={AgentProfilePage} />} />
+      {/* Batch 49 (owner decision 27 Nov 2026): HR opens the full profile from Agent Profiles, without the rest of Operations. */}
+      <Route path="/agent-profiles/:code" component={() => <ProtectedRoute component={AgentProfilePage} />} />
       <Route path="/payroll" component={() => <ProtectedRoute component={Payroll} />} />
       <Route path="/admin-audit" component={() => <ProtectedRoute component={AdminAudit} />} />
       <Route path="/commission" component={() => <ProtectedRoute component={CommissionAdmin} />} />

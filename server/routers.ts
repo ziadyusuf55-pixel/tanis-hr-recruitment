@@ -1249,8 +1249,11 @@ const dashboardRouter = router({
         const conversionRate = activeTotal > 0 ? Math.round((acceptedCount + whatsappGroupCount) / activeTotal * 100) : 0;
 
         // WhatsApp response rate: whatsapp_sent+ / applied+
-        const respondedToWhatsApp = whatsappCount + noAnswerCount + voiceNoteCount + interviewCount + acceptedCount + whatsappGroupCount + rejectedCount;
-        const whatsappResponseRate = newCandidates > 0 ? Math.round(respondedToWhatsApp / Math.max(newCandidates, 1) * 100) : 0;
+        // Batch 49 (audit N08): numerator and denominator are the SAME period. Adding all-time rejections to a
+        // period's candidates produced figures like 1,050%.
+        const periodRejected = pipelineCounts.find((p) => p.status === "rejected")?.count ?? 0;
+        const respondedToWhatsApp = whatsappCount + noAnswerCount + voiceNoteCount + interviewCount + acceptedCount + whatsappGroupCount + periodRejected;
+        const whatsappResponseRate = newCandidates > 0 ? Math.min(100, Math.round(respondedToWhatsApp / newCandidates * 100)) : 0;
 
         // Voice note pass rate
         const voiceNotePassRate = whatsappCount > 0
@@ -2960,6 +2963,15 @@ const workforceRouter = router({
       // (resigned/terminated/blacklisted) can ONLY come back through workforce.rehire.
       const _before = await getWorkforceAgentByCode(input.traineeCode);
       if (!_before) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+      // Batch 49 (owner decision 27 Nov 2026): a team lead changes the team lead, shift and off days — nothing else.
+      // A form that sends the other fields unchanged is fine; a different value is refused, by name.
+      if (ctx.user?.role === "team_lead") {
+        const text = (v: unknown) => v instanceof Date ? v.toISOString().slice(0, 10) : String(v ?? "").trim();
+        const same = (a: unknown, b: unknown) => text(a) === text(b) || (/^\d{4}-\d{2}-\d{2}/.test(text(a)) && text(a).slice(0, 10) === text(b).slice(0, 10));
+        const blocked = Object.keys(input).filter(k => k !== "traineeCode" && !TEAM_LEAD_EDITABLE.has(k)
+          && (input as Record<string, unknown>)[k] !== undefined && !same((input as Record<string, unknown>)[k], (_before as Record<string, unknown>)[k]));
+        if (blocked.length) throw new TRPCError({ code: "FORBIDDEN", message: `Team leads can change only the team lead, shift and off days. Ask HR to change: ${blocked.join(", ")}.` });
+      }
       const { profileStatusChangeError } = await import("./_core/policy");
       if (input.email !== undefined && input.email !== _before.email) { // A03 — ordinary agent records only; a manager's own record keeps their login email
         const { getDb: _a3Db } = await import("./db");
@@ -3558,6 +3570,9 @@ const paymentMethodsRouter = router({
     }),
 });
 
+/** Batch 49: the only fields a team lead may change on an agent's record. */
+const TEAM_LEAD_EDITABLE = new Set(["teamLeader", "shiftHours", "offDay1", "offDay2"]);
+
 /** One payment method row, for the audit trail. */
 async function paymentMethodById(id: number) {
   const { getDb } = await import("./db");
@@ -3977,11 +3992,18 @@ const breakScheduleRouter = router({
  * candidate. Returns the text saved on the separation record ("<Reason> — <notes>").
  * Also: nobody ends their OWN employment with these buttons (agent-profile audit AP-05).
  */
-async function exitReasonText(user: { openId?: string | null } | null | undefined, agentCode: string, kind: "terminated" | "resigned", reasonCode: string | undefined, notes: string): Promise<string> {
+async function exitReasonText(user: { openId?: string | null; role?: string | null } | null | undefined, agentCode: string, kind: "terminated" | "resigned", reasonCode: string | undefined, notes: string): Promise<string> {
   const { decisionProblem, decisionText } = await import("../shared/decisionReasons");
   const problem = decisionProblem(kind, reasonCode, notes);
   if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
   await assertNotOwnRecord(user, agentCode, kind === "terminated" ? "terminate yourself" : "record your own resignation");
+  // Batch 49 (owner decision 27 Nov 2026): a management employee's exit is for HR and the owner only — the same
+  // people who handle management pay. Managers and operations managers still handle agents.
+  const person = await getWorkforceAgentByCode(agentCode);
+  const type = (person as { employeeType?: string | null } | undefined)?.employeeType ?? "agent";
+  if (person && type !== "agent" && !["hr", "owner", "admin"].includes(user?.role ?? "")) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "Only HR or the owner can end a management employee's employment." });
+  }
   return decisionText(kind, reasonCode!, notes);
 }
 /** The employee record behind `agentCode` must not be the signed-in person's own. */
@@ -4233,6 +4255,35 @@ async function ownWorkforceRowForLogin(openId: string | null | undefined) {
 // ─── Client feedback (Batch 47, owner decision 25 Nov 2026) ──────────────────
 // What the client said about each agent in the weekly meeting. Entered by operations management; each agent reads
 // their own in the portal. One entry per agent per week (saving again replaces it; saving empty text removes it).
+/**
+ * Batch 49 (audit N01): an appraisal that is still held is hidden from the person it is about on EVERY list — an HR
+ * or manager could read a held appraisal of themselves through the management lists. The owner sees everything.
+ */
+async function hideOwnHeldAppraisals<T extends { workforceAgentId: number; releasedAt: number | null }>(user: { openId?: string | null; role?: string | null } | null | undefined, rows: T[]): Promise<T[]> {
+  if (!user || user.role === "owner") return rows;
+  const mine = await ownWorkforceRowForLogin(user.openId);
+  if (!mine) return rows;
+  return rows.filter(r => !(r.workforceAgentId === mine.id && !r.releasedAt));
+}
+
+/**
+ * Batch 49 (audit C01): nobody approves or rejects their OWN leave request. The owner is the exception.
+ */
+async function assertNotOwnLeave(user: { openId?: string | null; role?: string | null } | null | undefined, requestId: number): Promise<void> {
+  if (!user?.openId || user.role === "owner") return;
+  const { getDb } = await import("./db");
+  const { leaveRequests } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  const db = await getDb();
+  if (!db) return;
+  const [request] = await db.select({ traineeCode: leaveRequests.traineeCode }).from(leaveRequests).where(eq(leaveRequests.id, requestId)).limit(1);
+  if (!request) return; // the decision itself reports "not found"
+  const mine = await ownWorkforceRowForLogin(user.openId);
+  if (request.traineeCode === `STAFF-${user.openId}` || (mine && request.traineeCode === mine.traineeCode)) {
+    throw new TRPCError({ code: "FORBIDDEN", message: "You cannot decide your own leave request. Ask another approver or the owner." });
+  }
+}
+
 const feedbackWriteProcedure = roleProcedure("hr", "manager", "ops_manager", "team_lead");
 const WEEK_KEY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
 /** The Monday (YYYY-MM-DD) of the week a date falls in — every entry of a week is filed under it. */
@@ -4286,7 +4337,8 @@ const clientFeedbackRouter = router({
         .from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id)).where(eq(workforceAgents.id, input.workforceAgentId)).limit(1);
       if (!agent) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found." });
       if (agent.clientId !== input.clientId) throw new TRPCError({ code: "BAD_REQUEST", message: "This agent does not work for that client." });
-      const where = and(eq(clientFeedback.workforceAgentId, input.workforceAgentId), eq(clientFeedback.weekOf, weekOf));
+      // Batch 49 (audit N04): one note per CLIENT per week. An agent who moved client mid-week keeps the old client's note.
+      const where = and(eq(clientFeedback.workforceAgentId, input.workforceAgentId), eq(clientFeedback.weekOf, weekOf), eq(clientFeedback.clientId, input.clientId));
       const [existing] = await db.select({ id: clientFeedback.id }).from(clientFeedback).where(where).limit(1);
       const now = Date.now();
       if (!input.feedback) {
@@ -4339,28 +4391,30 @@ const clientFeedbackRouter = router({
 const appraisalsRouter = router({
   listFor: roleProcedure("hr", "manager")
     .input(z.object({ workforceAgentId: z.number().int().positive() }))
-    .query(async ({ input }) => {
+    .query(async ({ ctx, input }) => {
       const { getDb } = await import("./db");
       const { appraisals } = await import("../drizzle/schema");
       const { eq, desc } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-      return db.select().from(appraisals).where(eq(appraisals.workforceAgentId, input.workforceAgentId)).orderBy(desc(appraisals.createdAt));
+      const rows = await db.select().from(appraisals).where(eq(appraisals.workforceAgentId, input.workforceAgentId)).orderBy(desc(appraisals.createdAt));
+      return hideOwnHeldAppraisals(ctx.user, rows);
     }),
 
   /** Batch 47: every appraisal, newest first, with the person's name — for the Appraisals page. */
-  listAll: roleProcedure("hr", "manager").query(async () => {
+  listAll: roleProcedure("hr", "manager").query(async ({ ctx }) => {
     const { getDb } = await import("./db");
     const { appraisals, workforceAgents } = await import("../drizzle/schema");
     const { eq, desc } = await import("drizzle-orm");
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-    return db.select({
+    const rows = await db.select({
       id: appraisals.id, workforceAgentId: appraisals.workforceAgentId, title: appraisals.title, period: appraisals.period,
       rating: appraisals.rating, body: appraisals.body, writtenByOpenId: appraisals.writtenByOpenId, writtenByName: appraisals.writtenByName,
       createdAt: appraisals.createdAt, releasedAt: appraisals.releasedAt,
       employeeName: workforceAgents.fullName, employeeType: workforceAgents.employeeType, employeeOpenId: workforceAgents.openId,
     }).from(appraisals).leftJoin(workforceAgents, eq(workforceAgents.id, appraisals.workforceAgentId)).orderBy(desc(appraisals.createdAt)).limit(500);
+    return hideOwnHeldAppraisals(ctx.user, rows);
   }),
 
   create: roleProcedure("hr", "manager")
@@ -4782,7 +4836,7 @@ const payrollV2Router = router({
     }),
   // Admin: get all payroll records for a specific agent by CRDTS
   getAgentPayrollHistory: roleProcedure("finance", "hr", "manager")
-    .input(z.object({ crdts: z.string() }))
+    .input(z.object({ crdts: z.string(), traineeCode: z.string().max(100).optional() }))
     .query(async ({ input, ctx }) => {
       const { getDb } = await import("./db");
       const { payrollRecords } = await import("../drizzle/schema");
@@ -4791,9 +4845,13 @@ const payrollV2Router = router({
       if (!db) return [];
       // Batch 6 item 13: rows owned by the agent behind this CRDTS, plus unowned legacy rows under it.
       const { workforceIdForCrdtsField, ownedBy, crdtsCandidates } = await import("./db");
-      const ownerId = await workforceIdForCrdtsField(input.crdts);
+      // Batch 49 (owner decision 27 Nov 2026): an employee with no dialer number (position-based clients such as
+      // Quantum) is found by their staff code, so their pay history shows too.
+      const ownerId = (input.crdts ? await workforceIdForCrdtsField(input.crdts) : null)
+        ?? (input.traineeCode ? await workforceIdByCode(db, input.traineeCode) : null);
+      if (!input.crdts && ownerId == null) return [];
       const rows = await db.select().from(payrollRecords)
-        .where(ownedBy(payrollRecords, ownerId, crdtsCandidates(input.crdts).filter(x => !x.includes(","))))
+        .where(ownedBy(payrollRecords, ownerId, input.crdts ? crdtsCandidates(input.crdts).filter(x => !x.includes(",")) : [input.traineeCode ?? ""]))
         .orderBy(asc(payrollRecords.month));
       void eq;
       const { canSeeManagementPay, managementPayrollIdentity, isManagementPayrollRow } = await import("./db");
@@ -8055,16 +8113,20 @@ const hrRouter = router({
       const now = Date.now();
       let updated = 0;
       const skipped: string[] = [];
+      // Batch 49 (audit N07): the number typed here is the BASE allowance. Days HR approved to carry from last year
+      // stay on top of it — a mass reset used to wipe them while the approval still showed.
+      const carried = await approvedCarryByCode(db, input.year - 1);
       for (const a of agents) {
         const ex = (await db.select().from(leaveBalances).where(and(eq(leaveBalances.traineeCode, a.traineeCode), eq(leaveBalances.year, input.year))).limit(1))[0];
+        const annualTotal = input.annualTotal + (carried.get(a.traineeCode) ?? 0);
         // Merge, never clobber: used days survive, and an agent whose used days
         // already exceed the new totals is skipped and reported instead of going negative.
-        if (ex && (ex.casualUsed > input.casualTotal || ex.annualUsed > input.annualTotal)) {
+        if (ex && (ex.casualUsed > input.casualTotal || ex.annualUsed > annualTotal)) {
           skipped.push(a.traineeCode);
           continue;
         }
-        if (ex) await db.update(leaveBalances).set({ casualTotal: input.casualTotal, annualTotal: input.annualTotal, updatedAt: now }).where(eq(leaveBalances.id, ex.id));
-        else await db.insert(leaveBalances).values({ traineeCode: a.traineeCode, year: input.year, casualTotal: input.casualTotal, annualTotal: input.annualTotal, updatedAt: now });
+        if (ex) await db.update(leaveBalances).set({ casualTotal: input.casualTotal, annualTotal, updatedAt: now }).where(eq(leaveBalances.id, ex.id));
+        else await db.insert(leaveBalances).values({ traineeCode: a.traineeCode, year: input.year, casualTotal: input.casualTotal, annualTotal, updatedAt: now });
         updated++;
       }
       await auditEntry(ctx.user, "mass_set_leave_balances", "leave", String(input.year), JSON.stringify({ ...input, agents: updated, skipped: skipped.length }));
@@ -8149,6 +8211,7 @@ const hrRouter = router({
     .mutation(async ({ ctx, input }) => {
       const { decideLeaveRequest } = await import("./db");
       const { LEAVE_DEFAULTS } = await import("@shared/const");
+      await assertNotOwnLeave(ctx.user, input.id);
       try {
         // Same day-one defaults as every other decide path — passing none made
         // this path fail with "No casual leave balance on file" where the others
@@ -9161,6 +9224,11 @@ async function approvedCarryByCode(db: NonNullable<Awaited<ReturnType<typeof get
   }
 }
 
+/** The current calendar year in Cairo. */
+function cairoYear(now = new Date()): number {
+  return Number(new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric" }).format(now));
+}
+
 const leaveRouter = router({
   mine: agentProcedure.query(async ({ ctx }) => {
     const { getDb } = await import("./db");
@@ -9198,6 +9266,7 @@ const leaveRouter = router({
     .mutation(async ({ input, ctx }) => {
       const { decideLeaveRequest } = await import("./db");
       const { LEAVE_DEFAULTS } = await import("@shared/const");
+      await assertNotOwnLeave(ctx.user, input.id);
       try {
         const r = await decideLeaveRequest({ id: input.id, decision: input.status, leaveType: input.leaveType, decidedBy: ctx.user.name ?? ctx.user.email ?? "admin", defaults: LEAVE_DEFAULTS });
         await auditEntry(ctx.user, input.status === "approved" ? "leave_approved" : "leave_rejected", "leave_request", String(input.id), JSON.stringify({ leaveType: input.leaveType, traineeCode: r.traineeCode, days: r.days }));
@@ -9484,6 +9553,11 @@ const leaveRouter = router({
       const { leaveBalances, leaveCarryOvers, leavePolicies, workforceAgents, campaigns } = await import("../drizzle/schema");
       const { eq, and, isNull } = await import("drizzle-orm");
       const { unusedAnnual, carryProblem } = await import("@shared/leaveCarryOver");
+      // Batch 49 (audit N06): only a year that has ENDED can be carried. Approving early let the same days be used
+      // in December and still arrive in January. Removing an approval (0 days) is always allowed.
+      if (input.days > 0 && input.fromYear >= cairoYear()) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: `Carry-over for ${input.fromYear} can be approved from 1 January ${input.fromYear + 1}, when the year's leave is final.` });
+      }
       const [person] = await db.select({ traineeCode: workforceAgents.traineeCode, campaignId: workforceAgents.campaignId, openId: workforceAgents.openId })
         .from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
       if (!person) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });

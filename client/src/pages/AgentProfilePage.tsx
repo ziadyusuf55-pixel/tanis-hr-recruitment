@@ -68,7 +68,9 @@ const WALLET_PROVIDER_LABELS: Record<string, string> = {
 export default function AgentProfilePage() {
   const params = useParams<{ code: string }>();
   const traineeCode = params.code ?? "";
-  const [, navigate] = useLocation();
+  const [location, navigate] = useLocation();
+  // Batch 49: the same profile opens from Operations and from HR's Agent Profiles — "Back" returns to where you came from.
+  const backTo = location.startsWith("/agent-profiles") ? "/agent-profiles" : "/operations";
   const [activeTab, setActiveTab] = useState<Tab>("documents");
 
   // Data
@@ -167,7 +169,7 @@ export default function AgentProfilePage() {
       setSeparationDialog(null);
       setSeparationReason("");
       utils.workforce.list.invalidate();
-      navigate("/operations");
+      navigate(backTo);
     },
     onError: (e) => toast.error(e.message),
   });
@@ -178,7 +180,7 @@ export default function AgentProfilePage() {
       setSeparationDialog(null);
       setSeparationReason("");
       utils.workforce.list.invalidate();
-      navigate("/operations");
+      navigate(backTo);
     },
     onError: (e) => toast.error(e.message),
   });
@@ -217,7 +219,7 @@ export default function AgentProfilePage() {
       toast.success("Agent and candidate record permanently deleted");
       setDeleteDialog(false);
       utils.workforce.list.invalidate();
-      navigate("/operations");
+      navigate(backTo);
     },
     onError: (e) => toast.error(e.message),
   });
@@ -324,7 +326,7 @@ export default function AgentProfilePage() {
         <p className="text-sm text-muted-foreground">{profileError?.message || "Please try again."}</p>
         <div className="flex justify-center gap-2">
           <Button variant="outline" onClick={() => refetch()}>Try again</Button>
-          <Button variant="outline" onClick={() => navigate("/operations")}><ArrowLeft className="h-4 w-4 mr-2" /> Back to Operations</Button>
+          <Button variant="outline" onClick={() => navigate(backTo)}><ArrowLeft className="h-4 w-4 mr-2" /> Back</Button>
         </div>
       </div>
     );
@@ -340,8 +342,8 @@ export default function AgentProfilePage() {
         <p className="text-xs text-muted-foreground">
           This can happen if the agent has no T-code assigned yet, or was recently added. Try editing the agent in Operations to assign a T-code or CRDTS.
         </p>
-        <Button variant="outline" className="mt-4" onClick={() => navigate("/operations")}>
-          <ArrowLeft className="h-4 w-4 mr-2" /> Back to Operations
+        <Button variant="outline" className="mt-4" onClick={() => navigate(backTo)}>
+          <ArrowLeft className="h-4 w-4 mr-2" /> Back
         </Button>
       </div>
     );
@@ -358,8 +360,8 @@ export default function AgentProfilePage() {
   return (
     <div className="p-6 max-w-5xl mx-auto space-y-6">
       {/* Back button */}
-      <Button variant="ghost" size="sm" className="gap-1.5 -ml-2 text-muted-foreground hover:text-foreground" onClick={() => navigate("/operations")}>
-        <ArrowLeft className="h-4 w-4" /> Back to Operations
+      <Button variant="ghost" size="sm" className="gap-1.5 -ml-2 text-muted-foreground hover:text-foreground" onClick={() => navigate(backTo)}>
+        <ArrowLeft className="h-4 w-4" /> Back
       </Button>
 
       {/* Profile Header Card */}
@@ -815,7 +817,7 @@ export default function AgentProfilePage() {
 
       {/* ── History Tab ───────────────────────────────────────────────────────────────────── */}
       {activeTab === "history" && (
-        <AgentHistoryTab crdts={agent.crdts ?? ""} />
+        <AgentHistoryTab crdts={agent.crdts ?? ""} traineeCode={agent.traineeCode ?? ""} />
       )}
 
       {/* ── Recruitment Tab ── */}
@@ -1018,7 +1020,8 @@ export default function AgentProfilePage() {
                 traineeCode,
                 // AP-12: "No TL assigned" and an emptied shift box now clear the value (they used to be ignored).
                 teamLeader: agentIsPositionBased ? undefined : editForm.teamLeader,
-                nestingStatus: editForm.nestingStatus,
+                // Batch 49: sent only when changed — a team lead may not change it, and an untouched form must still save.
+                nestingStatus: editForm.nestingStatus !== (((profile?.agent as { nestingStatus?: string | null } | undefined)?.nestingStatus) ?? "active") ? editForm.nestingStatus : undefined,
                 shiftHours: editForm.shiftHours.trim(),
                 jobTitle: agentIsPositionBased ? editForm.jobTitle : undefined,
               })}
@@ -1058,8 +1061,8 @@ export default function AgentProfilePage() {
                 )}
               </div>
               <div className="flex justify-end">
-                <Button onClick={() => { setPromoteDialog(false); setPromoteResult(null); navigate("/operations"); }}>
-                  Back to Operations
+                <Button onClick={() => { setPromoteDialog(false); setPromoteResult(null); navigate(backTo); }}>
+                  Back
                 </Button>
               </div>
             </div>
@@ -1625,15 +1628,16 @@ function CoachingTab({ crdts, traineeCode, navigate }: { crdts: string; traineeC
 
 // ─── AgentHistoryTab ──────────────────────────────────────────────────────────
 
-function AgentHistoryTab({ crdts }: { crdts: string }) {
+function AgentHistoryTab({ crdts, traineeCode }: { crdts: string; traineeCode: string }) {
   const [histView, setHistView] = useState<"all" | "cycles" | "payroll">("all");
   const { data: cycleHistory = [], isLoading: loadingCycles } = trpc.cycleTracker.getAgentHistory.useQuery(
     { crdts },
     { enabled: !!crdts }
   );
+  // Batch 49: no dialer number (Quantum and other position-based clients) — pay history is found by staff code.
   const { data: payrollHistory = [], isLoading: loadingPayroll } = trpc.payrollV2.getAgentPayrollHistory.useQuery(
-    { crdts },
-    { enabled: !!crdts }
+    { crdts, traineeCode },
+    { enabled: !!crdts || !!traineeCode }
   );
 
   function formatMonth(m: string) {
