@@ -11,7 +11,19 @@ const t = initTRPC.context<TrpcContext>().create({
 });
 
 export const router = t.router;
-export const publicProcedure = t.procedure;
+
+/**
+ * Batch 50: the owner's "Open their hub" session is VIEW ONLY. This runs before every procedure of every kind, so
+ * no mutation — agent, shared or public — can be made while the request carries a view-only portal session.
+ */
+const base = t.procedure.use(async ({ ctx, next, path, type }) => {
+  if (type === "mutation" && ctx.agent?.viewOnlyBy) {
+    const { VIEW_ONLY_ALLOWED, VIEW_ONLY_MESSAGE } = await import("./ownerView");
+    if (!VIEW_ONLY_ALLOWED.has(path)) throw new TRPCError({ code: "FORBIDDEN", message: VIEW_ONLY_MESSAGE });
+  }
+  return next();
+});
+export const publicProcedure = base;
 
 // ─── Role model ───────────────────────────────────────────────────────────────
 // Mirrors client/src/lib/roleTabs.ts. "user" (fresh OAuth login) and "viewer"
@@ -137,14 +149,14 @@ const requireAgentOrStaff = t.middleware(async ({ ctx, next, path }) => {
 
 // ─── Procedures ───────────────────────────────────────────────────────────────
 /** Logged-in Hub user of ANY role (incl. "user"/"viewer"). Rarely what you want. */
-export const protectedProcedure = t.procedure.use(requireUser);
+export const protectedProcedure = base.use(requireUser);
 /** Logged-in Hub user with an assigned role. The default for admin-side endpoints. */
-export const staffProcedure = t.procedure.use(requireStaff);
+export const staffProcedure = base.use(requireStaff);
 /** owner / admin. */
-export const adminProcedure = t.procedure.use(requireAdmin);
+export const adminProcedure = base.use(requireAdmin);
 /** Build a procedure limited to specific roles, e.g. roleProcedure("hr", "manager"). */
-export const roleProcedure = (...roles: HubRole[]) => t.procedure.use(requireRole(...roles));
+export const roleProcedure = (...roles: HubRole[]) => base.use(requireRole(...roles));
 /** Agent portal. ctx.agent is guaranteed non-null inside. */
-export const agentProcedure = t.procedure.use(requireAgentSession);
+export const agentProcedure = base.use(requireAgentSession);
 /** Agent portal OR staff. Use for shared, non-sensitive reads. */
-export const agentOrStaffProcedure = t.procedure.use(requireAgentOrStaff);
+export const agentOrStaffProcedure = base.use(requireAgentOrStaff);

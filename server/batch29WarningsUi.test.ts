@@ -211,7 +211,9 @@ describe("Batch 29 Operations team filtering", () => {
     const agentType = between(operations, "type WorkforceAgent =", "type ForecastDay =");
     expect(agentType).toContain("teamId?: number | null;");
     // Batch 32: "none" selects agents with no team.
-    expect(operations).toContain('const matchesTeam = teamFilter === "all" || (teamFilter === "none" ? a.teamId == null : String(a.teamId ?? "") === teamFilter);');
+    // Batch 50: one shared test — the table, the campaign cards and the totals all follow the picked team.
+    expect(operations).toContain("const matchesTeam = inShownTeam(a);");
+    expect(operations).toContain(': String(a.teamId ?? "") === teamFilter;');
     expect(operations).not.toContain('String((a as Record<string, unknown>).teamId');
   });
 
@@ -228,7 +230,7 @@ describe("Batch 29 Operations team filtering", () => {
 
   it("reuses the client-scoped teams query and offers every active team of the client", () => {
     expect(operations).toContain('typeof clientFilter === "number" ? { clientId: clientFilter } : undefined');
-    expect(operations.match(/trpc\.teams\.list\.useQuery/g)).toHaveLength(1);
+    expect(operations.match(/trpc\.teams\.list\.useQuery/g)).toHaveLength(2); // Batch 50: + the New Campaign dialog's team picker
     // Batch 32: inactive teams are no longer offered.
     // Batch 41: a team belongs to the client and covers all its campaigns, so the campaign filter no longer hides it.
     expect(operations).toContain('teamsList.filter(team => team.isActive).map(team => (');

@@ -49,6 +49,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "agent.generateCredentials": ["/candidates/_"],
   "agent.getPerformance": ["/candidates/_"],
   "agent.hasCredentials": ["/candidates/_"],
+  "agent.openAsOwner": ["/agent-profiles/_","/operations/agents/_"],
   "agent.resetPassword": ["/agent-profiles/_","/candidates/_","/operations","/operations/agents/_","/training"],
   "agent.upsertPerformance": ["/candidates/_"],
   "agentComments.add": ["/agent-profiles/_","/operations/agents/_"],

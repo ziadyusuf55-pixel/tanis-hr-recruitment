@@ -1656,6 +1656,32 @@ const agentRouter = router({
     ctx.res.clearCookie(AGENT_COOKIE, { path: "/" });
     return { success: true };
   }),
+  /**
+   * Batch 50 (owner decision 27 Nov 2026): the OWNER opens an employee's portal to see what they see — view only.
+   * Returns a one-time link, valid for 60 seconds, that starts a 30-minute view-only session on the agent link.
+   * Owner only: not system admins, not HR. No password is involved and none is revealed.
+   */
+  openAsOwner: protectedProcedure
+    .input(z.object({ traineeCode: z.string().min(1).max(100) }))
+    .mutation(async ({ ctx, input }) => {
+      if (ctx.user.role !== "owner") throw new TRPCError({ code: "FORBIDDEN", message: "Only the owner can open an employee's hub." });
+      const person = await getWorkforceAgentByCode(input.traineeCode);
+      if (!person) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
+      const { NO_PORTAL_STATUSES } = await import("./_core/agentAuth");
+      if (person.agentStatus && NO_PORTAL_STATUSES.includes(person.agentStatus)) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: `${person.fullName} is ${person.agentStatus} and has no portal to open.` });
+      }
+      const cred = await getAgentCredentialByTraineeCode(input.traineeCode);
+      if (!cred) throw new TRPCError({ code: "BAD_REQUEST", message: `${person.fullName} has no portal login yet. Generate their portal credentials first.` });
+      const { signViewHandoff, VIEW_HANDOFF_SECONDS, VIEW_SESSION_MINUTES } = await import("./_core/ownerView");
+      const { AGENT_PORTAL_ORIGIN, portalKindForHost } = await import("../shared/portalHost");
+      const token = signViewHandoff({ traineeCode: cred.traineeCode, candidateId: cred.candidateId }, { openId: ctx.user.openId, name: ctx.user.name ?? ctx.user.email });
+      // On the live staff link the portal is on the agent link; anywhere else (preview, local) it is this same site.
+      const host = String(ctx.req.headers["x-forwarded-host"] ?? ctx.req.headers.host ?? "");
+      const origin = portalKindForHost(host) === "admin" ? AGENT_PORTAL_ORIGIN : "";
+      await auditEntry(ctx.user, "owner_view_hub_start", "agent", input.traineeCode, JSON.stringify({ name: person.fullName, linkSeconds: VIEW_HANDOFF_SECONDS, viewMinutes: VIEW_SESSION_MINUTES }));
+      return { url: `${origin}/api/agent/view?token=${encodeURIComponent(token)}`, name: person.fullName, minutes: VIEW_SESSION_MINUTES };
+    }),
   // Change password — agent must be logged in. Requires the CURRENT password (except on the
   // forced first-login change), kills every other session, and keeps this one alive.
   changePassword: agentProcedure
@@ -1753,6 +1779,9 @@ const agentRouter = router({
         batch: batchDetail,
         /** Batch 6 item 8: the portal sends the agent to /agent/change-password while this is true. */
         mustChangePassword: !!ctx.agent.mustChangePassword,
+        /** Batch 50: true while the OWNER is viewing this hub. The portal shows a banner; the server refuses changes. */
+        viewOnly: !!ctx.agent.viewOnlyBy,
+        viewOnlyByName: ctx.agent.viewOnlyBy ? (ctx.agent.viewOnlyByName ?? "Owner") : null,
       };
     }
   }),
@@ -2337,8 +2366,44 @@ const campaignsRouter = router({
       minHeadcount: z.number().int().min(1),
       workDays: z.enum(["all", "weekdays"]),
       notes: z.string().optional(),
+      /** Batch 50: the team the new campaign is given to. Omitted / null = the client's default team (Tanis). */
+      teamId: z.number().int().positive().nullable().optional(),
     }))
-    .mutation(({ input }) => createCampaign(input)),
+    .mutation(async ({ ctx, input }) => {
+      // Batch 50 (owner report 27 Nov 2026): a campaign created from Operations was saved with NO client, so it
+      // vanished from the client's page. It is now created under its client and handed to the chosen team.
+      const { teamId, ...data } = input;
+      const { getDb } = await import("./db");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { campaigns, clients, teams } = await import("../drizzle/schema");
+      const { eq, and, sql: sqlOp } = await import("drizzle-orm");
+      const name = data.name.trim();
+      if (data.clientId != null) {
+        const [client] = await db.select({ id: clients.id }).from(clients).where(eq(clients.id, data.clientId)).limit(1);
+        if (!client) throw new TRPCError({ code: "NOT_FOUND", message: "Client not found" });
+        const [twin] = await db.select({ id: campaigns.id }).from(campaigns).where(and(eq(campaigns.clientId, data.clientId), sqlOp`LOWER(${campaigns.name}) = LOWER(${name})`)).limit(1);
+        if (twin) throw new TRPCError({ code: "CONFLICT", message: `This client already has a campaign named "${name}".` });
+      }
+      let team: { id: number; name: string; clientId: number | null; isActive: boolean | null; campaignIds: unknown } | undefined;
+      if (teamId != null) {
+        if (data.clientId == null) throw new TRPCError({ code: "BAD_REQUEST", message: "Choose the client before giving the campaign to a team." });
+        if (!["owner", "admin", "hr", "manager", "ops_manager"].includes(ctx.user.role)) throw new TRPCError({ code: "FORBIDDEN", message: "Only HR, managers and operations managers can give a campaign to a team." });
+        [team] = await db.select({ id: teams.id, name: teams.name, clientId: teams.clientId, isActive: teams.isActive, campaignIds: teams.campaignIds }).from(teams).where(eq(teams.id, teamId)).limit(1);
+        if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Team not found" });
+        if (team.clientId !== data.clientId) throw new TRPCError({ code: "BAD_REQUEST", message: "That team belongs to another client." });
+        if (!team.isActive) throw new TRPCError({ code: "BAD_REQUEST", message: "That team is switched off." });
+      }
+      const id = await createCampaign({ ...data, name });
+      // A team with no campaign list already covers every campaign of its client; one with a list gets this added.
+      if (team && id != null) {
+        const { cleanCampaignIds } = await import("./teamAssignments");
+        const current = cleanCampaignIds(team.campaignIds);
+        if (current.length > 0) await db.update(teams).set({ campaignIds: [...current, id] }).where(eq(teams.id, team.id));
+      }
+      await auditEntry(ctx.user, "create_campaign", "campaign", String(id ?? name), JSON.stringify({ name, clientId: data.clientId ?? null, teamId: team?.id ?? null, minHeadcount: data.minHeadcount, workDays: data.workDays }));
+      return { id: id ?? null, teamName: team?.name ?? null };
+    }),
 
   update: staffProcedure
     .input(z.object({

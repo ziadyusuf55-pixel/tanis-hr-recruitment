@@ -296,7 +296,8 @@ export default function AgentPortal() {
     { enabled: !!agent }
   );
   useEffect(() => {
-    if (orientationData && !orientationData.shown) {
+    // Batch 50: the owner's view-only session changes nothing — not even "orientation seen".
+    if (orientationData && !orientationData.shown && !(agent as { viewOnly?: boolean } | null | undefined)?.viewOnly) {
       markOrientationMutation.mutate(undefined);
     }
   }, [orientationData]);
@@ -377,6 +378,13 @@ export default function AgentPortal() {
 
   return (
     <div className="min-h-screen transition-colors duration-200" style={{ background: theme.bg, color: theme.text }}>
+      {/* Batch 50: the owner is looking at this employee's hub. Read only — the server refuses every change. */}
+      {(agent as { viewOnly?: boolean }).viewOnly && (
+        <div role="status" className="sticky top-0 z-[60] flex flex-wrap items-center justify-center gap-x-3 gap-y-1 text-xs sm:text-sm py-2 px-3" style={{ background: "#1e3a8a", color: "#fff" }}>
+          <span><strong>Owner view</strong> — you are seeing this hub as {(agent as { name?: string | null }).name || agent.traineeCode} sees it. Read only: nothing can be changed here. Ends by itself in 30 minutes.</span>
+          <button type="button" className="underline font-semibold" onClick={async () => { try { await logoutMutation.mutateAsync(); } finally { window.close(); navigate("/login"); } }}>Exit view</button>
+        </div>
+      )}
       {isError && (
         <div className="sticky top-0 z-50 text-center text-xs py-1.5 px-3" style={{ background: "#b45309", color: "#fff" }}>
           Connection lost — reconnecting… you are still signed in. <button onClick={() => refetchMe()} className="underline ml-1">Retry now</button>

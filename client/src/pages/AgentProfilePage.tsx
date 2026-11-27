@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
 import { useAuth } from "@/_core/hooks/useAuth";
+import { Eye } from "lucide-react";
 import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
 import { decisionProblem } from "@shared/decisionReasons";
 
@@ -105,6 +106,16 @@ export default function AgentProfilePage() {
   const canSeparate = ["owner", "admin", "hr", "manager", "ops_manager"].includes(myRole);
   const canResetPassword = ["owner", "admin", "hr", "manager"].includes(myRole);
   const canDeleteWarning = ["owner", "admin"].includes(myRole);
+  // Batch 50: a one-time link from the server opens the employee's portal in a new tab, read only, for 30 minutes.
+  const openHub = trpc.agent.openAsOwner.useMutation({
+    onSuccess: (res) => {
+      // The link works once and for one minute. A blocked pop-up opens it in this tab instead.
+      const tab = window.open(res.url, "_blank");
+      if (tab) tab.opener = null; else window.location.assign(res.url);
+      toast.success(`Opening ${res.name}'s hub — view only, ${res.minutes} minutes`);
+    },
+    onError: (e) => toast.error(e.message),
+  });
   const [resetPwDialog, setResetPwDialog] = useState(false);
   const [newPwResult, setNewPwResult] = useState<string | null>(null);
 
@@ -445,6 +456,12 @@ export default function AgentProfilePage() {
               <Button variant="outline" size="sm" className="gap-1.5" onClick={openEditInfo}>
                 <Pencil className="h-3.5 w-3.5" /> Edit Info
               </Button>
+              {/* Batch 50 (owner decision 27 Nov 2026): the owner opens this employee's hub, view only. */}
+              {myRole === "owner" && !hasLeft && (
+                <Button variant="outline" size="sm" className="gap-1.5" disabled={openHub.isPending} onClick={() => openHub.mutate({ traineeCode: agent.traineeCode ?? traineeCode })}>
+                  <Eye className="h-3.5 w-3.5" /> {openHub.isPending ? "Opening…" : "Open their hub"}
+                </Button>
+              )}
               {/* Reset Password — AP-08: asks first (it signs the agent out), and never for someone who has left */}
               {canResetPassword && !hasLeft && <Button
                 variant="outline"

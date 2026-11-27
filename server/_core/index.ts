@@ -8,6 +8,7 @@ import { appRouter } from "../routers";
 import { createContext } from "./context";
 import { serveStatic, setupVite } from "./vite";
 import { resolveAgentSession } from "./agentAuth";
+import { registerOwnerViewRoute } from "./ownerView";
 import { installBodyParsers, createDocUploadHandler, createPortalHostGuard, allowedOrigins } from "./httpGuards";
 import { COOKIE_NAME } from "@shared/const";
 import { AGENT_COOKIE } from "./agentAuth";
@@ -276,6 +277,7 @@ async function startServer() {
     agentCookies: [AGENT_COOKIE],
   }));
   // Read-only: which link is this? (deploy check — expect "agent" on hub, "admin" on admin)
+  registerOwnerViewRoute(app); // Batch 50: the owner's one-time "Open their hub" link lands here (agent link only)
   app.get("/api/portal-host", (req, res) => {
     res.json({ kind: (req as { portalKind?: string }).portalKind ?? "both" });
   });

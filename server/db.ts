@@ -1718,7 +1718,10 @@ export async function createCampaign(data: { name: string; clientId?: number | n
   const db = await getDb();
   if (!db) return;
   const { campaigns } = await import("../drizzle/schema");
-  await db.insert(campaigns).values(data);
+  const [result] = await db.insert(campaigns).values(data);
+  // Batch 50: the new id, so the campaign can be handed to a team in the same step.
+  const id = Number((result as { insertId?: number } | undefined)?.insertId);
+  return Number.isInteger(id) && id > 0 ? id : undefined;
 }
 
 /**

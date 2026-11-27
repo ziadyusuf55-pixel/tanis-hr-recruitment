@@ -37,7 +37,7 @@ export function installBodyParsers(app: Express) {
 }
 
 type UploadDeps = {
-  resolveAgent: (req: Request) => Promise<{ traineeCode: string; mustChangePassword?: boolean } | null>;
+  resolveAgent: (req: Request) => Promise<{ traineeCode: string; mustChangePassword?: boolean; viewOnlyBy?: string } | null>;
   authenticateStaff: (req: Request) => Promise<{ openId?: string | null; role?: string | null; permissions?: unknown } | null>;
   storagePut: (key: string, buf: Buffer, mime: string) => Promise<{ url: string }>;
 };
@@ -62,6 +62,8 @@ export function createDocUploadHandler(deps: UploadDeps) {
         if (!assigned || revoked) { req.resume(); return fail(403, "Your account does not have access to upload files."); }
       }
       if (agent?.mustChangePassword) return fail(403, "You must change your password before using the portal.");
+      // Batch 50: the owner's view-only session uploads nothing in the employee's name.
+      if (agent?.viewOnlyBy) { req.resume(); return fail(403, "View only — nothing can be uploaded while viewing an employee's hub."); }
       const ownerKey = agent ? agent.traineeCode : `staff-${staff?.openId ?? "unknown"}`;
 
       const claimed = parseInt(req.headers["content-length"] ?? "0", 10);

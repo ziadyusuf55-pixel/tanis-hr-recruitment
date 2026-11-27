@@ -30,9 +30,13 @@ export function getAgentSessionDeadline(payload: JwtPayload): number | null {
 export function signAgentSessionToken(
   identity: { candidateId: number; traineeCode: string },
   sessionDeadline: number,
+  /** Batch 50: set ONLY by the owner's "Open their hub" — marks the session view-only (server/_core/ownerView.ts). */
+  view?: { viewBy: string; viewByName?: string },
 ): string {
   const payload = {
-    ...identity, type: "agent", sessionVersion: AGENT_SESSION_VERSION, sessionDeadline,
+    candidateId: identity.candidateId, traineeCode: identity.traineeCode,
+    ...(view ? { viewBy: view.viewBy, viewByName: view.viewByName ?? "Owner" } : {}),
+    type: "agent", sessionVersion: AGENT_SESSION_VERSION, sessionDeadline,
     iat: Math.floor(Date.now() / 1000), exp: sessionDeadline / 1000,
   };
   if (!getAgentSessionDeadline(payload)) throw new Error("Agent session has expired or has an invalid deadline");

@@ -526,7 +526,8 @@ type ForecastDay = {
   projected: number;
 };
 
-const EMPTY_CAMPAIGN = { name: "", minHeadcount: "20", workDays: "all" as "all" | "weekdays", notes: "" };
+// Batch 50: a new campaign is created under a client and given to a team ("" = the default team, Tanis).
+const EMPTY_CAMPAIGN = { name: "", minHeadcount: "20", workDays: "all" as "all" | "weekdays", notes: "", clientId: "", teamId: "" };
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function to12h(time24: string): string {
@@ -939,8 +940,19 @@ export default function Operations() {
   const [campaignDialog, setCampaignDialog] = useState(false);
   const [editingCampaign, setEditingCampaign] = useState<Campaign | null>(null);
   const [campaignForm, setCampaignForm] = useState(EMPTY_CAMPAIGN);
+  const newCampaignClientId = campaignForm.clientId ? Number(campaignForm.clientId) : null;
+  const { data: newCampaignTeams = [] } = trpc.teams.list.useQuery(newCampaignClientId != null ? { clientId: newCampaignClientId } : undefined, { enabled: campaignDialog && !editingCampaign && newCampaignClientId != null });
+  /** A new campaign starts from the client and team that are on screen. */
+  const newCampaignDefaults = () => ({ ...EMPTY_CAMPAIGN, clientId: typeof clientFilter === "number" ? String(clientFilter) : "", teamId: selectedTeam ? String(selectedTeam.id) : "" });
   const createCampaign = trpc.campaigns.create.useMutation({
-    onSuccess: () => { utils.campaigns.list.invalidate(); toast.success("Campaign created"); setCampaignDialog(false); setCampaignForm(EMPTY_CAMPAIGN); },
+    onSuccess: (res, vars) => {
+      utils.campaigns.list.invalidate(); utils.teams.list.invalidate();
+      toast.success(`Campaign created — team ${res?.teamName ?? DEFAULT_TEAM_NAME}. Next: add its agents and working hours.`);
+      setCampaignDialog(false); setCampaignForm(EMPTY_CAMPAIGN);
+      // Land on the new campaign, under its client, so it is in front of you.
+      if (vars.clientId != null) setClientFilter(vars.clientId);
+      if (res?.id) setSelectedCampaignId(res.id);
+    },
     onError: (e) => toast.error(getErrorMessage(e)),
   });
   const updateCampaign = trpc.campaigns.update.useMutation({
@@ -1191,6 +1203,15 @@ export default function Operations() {
       })()
     : [];
 
+  /** Batch 50: ONE test for "is this agent in the team that is picked". Tanis (the default team) = no team, or a
+   *  team that has been switched off — the same people its box counts. Used by the table, the cards and the totals. */
+  const activeTeamIds = new Set(teamsList.filter(t => t.isActive).map(t => t.id));
+  const inShownTeam = (a: { teamId?: number | null }) => teamFilter === "all" ? true
+    : teamFilter === "none" ? (a.teamId == null || !activeTeamIds.has(a.teamId))
+    : String(a.teamId ?? "") === teamFilter;
+  /** The campaign cards under a picked team: that team's campaigns only (a team with no list has all of them). */
+  const shownTeamCampaignIds = selectedTeam ? teamCampaignIds(selectedTeam) : [];
+  const cardCampaigns = shownTeamCampaignIds.length ? visibleCampaigns.filter(c => shownTeamCampaignIds.includes(c.id)) : visibleCampaigns;
   const filteredAgents = (agents as WorkforceAgent[]).filter(a => {
     const q = search.toLowerCase();
     const matchesSearch = !q ||
@@ -1200,7 +1221,7 @@ export default function Operations() {
       (a.alias ?? "").toLowerCase().includes(q) ||
       (a.crdts ?? "").toLowerCase().includes(q);
     const matchesTL = tlFilter === "all" || a.teamLeader === tlFilter;
-    const matchesTeam = teamFilter === "all" || (teamFilter === "none" ? a.teamId == null : String(a.teamId ?? "") === teamFilter);
+    const matchesTeam = inShownTeam(a);
     const status = a.agentStatus ?? "active";
     // Operations only shows active, frozen, or inactive agents — resigned/terminated go to Former Agents
     if (status === "resigned" || status === "terminated" || status === "blacklisted") return false;
@@ -1318,7 +1339,9 @@ export default function Operations() {
     if (editingCampaign) {
       updateCampaign.mutate({ id: editingCampaign.id, name: campaignForm.name.trim(), minHeadcount: Number(campaignForm.minHeadcount), workDays: campaignForm.workDays, notes: campaignForm.notes || undefined });
     } else {
-      createCampaign.mutate({ name: campaignForm.name.trim(), minHeadcount: Number(campaignForm.minHeadcount), workDays: campaignForm.workDays, notes: campaignForm.notes || undefined });
+      // Batch 50: without a client the campaign was saved under nobody and disappeared from the page.
+      if (!campaignForm.clientId) { toast.error("Choose the client this campaign belongs to"); return; }
+      createCampaign.mutate({ name: campaignForm.name.trim(), clientId: Number(campaignForm.clientId), teamId: campaignForm.teamId ? Number(campaignForm.teamId) : null, minHeadcount: Number(campaignForm.minHeadcount), workDays: campaignForm.workDays, notes: campaignForm.notes || undefined });
     }
   };
 
@@ -1342,7 +1365,7 @@ export default function Operations() {
             className="gap-1.5"
             onClick={() => {
               setEditingCampaign(null);
-              setCampaignForm(EMPTY_CAMPAIGN);
+              setCampaignForm(newCampaignDefaults());
               setCampaignDialog(true);
             }}
           >
@@ -1463,12 +1486,12 @@ export default function Operations() {
             <span className="text-xs font-medium text-muted-foreground">All Campaigns</span>
           </div>
           <div className="text-2xl font-bold">
-            {headcountAgents.filter(a => a.isActive && (clientFilter === "all" || (a.campaignId != null && visibleCampaignIds.has(a.campaignId)))).length}
+            {headcountAgents.filter(a => a.isActive && inShownTeam(a) && (clientFilter === "all" || (a.campaignId != null && visibleCampaignIds.has(a.campaignId)))).length}
           </div>
           <div className="text-xs text-muted-foreground">active agents</div>
         </div>
-        {visibleCampaigns.map(c => {
-          const count = headcountAgents.filter(a => a.campaignId === c.id && a.isActive).length;
+        {cardCampaigns.map(c => {
+          const count = headcountAgents.filter(a => a.campaignId === c.id && a.isActive && inShownTeam(a)).length;
           return (
             <div
               key={c.id}
@@ -1479,7 +1502,7 @@ export default function Operations() {
                 <span className="text-xs font-medium text-muted-foreground truncate">{c.name}</span>
                 <button
                   className="p-0.5 rounded hover:bg-muted text-muted-foreground/50 hover:text-muted-foreground"
-                  onClick={e => { e.stopPropagation(); setEditingCampaign(c); setCampaignForm({ name: c.name, minHeadcount: c.minHeadcount.toString(), workDays: c.workDays, notes: c.notes ?? "" }); setCampaignDialog(true); }}
+                  onClick={e => { e.stopPropagation(); setEditingCampaign(c); setCampaignForm({ ...EMPTY_CAMPAIGN, name: c.name, minHeadcount: c.minHeadcount.toString(), workDays: c.workDays, notes: c.notes ?? "" }); setCampaignDialog(true); }}
                 >
                   <Settings className="h-3.5 w-3.5" />
                 </button>
@@ -1914,7 +1937,7 @@ export default function Operations() {
             <div className="text-center py-16 text-muted-foreground">
               <Settings className="h-10 w-10 mx-auto mb-3 opacity-25" />
               <p className="font-medium">No campaigns yet</p>
-              <Button className="mt-4 gap-1.5" onClick={() => { setEditingCampaign(null); setCampaignForm(EMPTY_CAMPAIGN); setCampaignDialog(true); }}>
+              <Button className="mt-4 gap-1.5" onClick={() => { setEditingCampaign(null); setCampaignForm(newCampaignDefaults()); setCampaignDialog(true); }}>
                 <Plus className="h-4 w-4" /> Create First Campaign
               </Button>
             </div>
@@ -1947,7 +1970,7 @@ export default function Operations() {
                       variant="ghost"
                       size="sm"
                       className="h-8 w-8 p-0"
-                      onClick={() => { setEditingCampaign(c); setCampaignForm({ name: c.name, minHeadcount: c.minHeadcount.toString(), workDays: c.workDays, notes: c.notes ?? "" }); setCampaignDialog(true); }}
+                      onClick={() => { setEditingCampaign(c); setCampaignForm({ ...EMPTY_CAMPAIGN, name: c.name, minHeadcount: c.minHeadcount.toString(), workDays: c.workDays, notes: c.notes ?? "" }); setCampaignDialog(true); }}
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
@@ -2365,6 +2388,27 @@ export default function Operations() {
               <label className="text-xs font-medium text-muted-foreground mb-1 block">Campaign Name</label>
               <Input placeholder="e.g. CMPN-100" value={campaignForm.name} onChange={e => setCampaignForm(f => ({ ...f, name: e.target.value }))} />
             </div>
+            {!editingCampaign && (
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label htmlFor="new-campaign-client" className="text-xs font-medium text-muted-foreground mb-1 block">Client</label>
+                  <select id="new-campaign-client" className="w-full h-9 rounded-md border border-input bg-background px-2 text-sm" value={campaignForm.clientId}
+                    onChange={e => setCampaignForm(f => ({ ...f, clientId: e.target.value, teamId: "" }))}>
+                    <option value="">Choose a client…</option>
+                    {(clients as ClientItem[]).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="new-campaign-team" className="text-xs font-medium text-muted-foreground mb-1 block">Team that gets it</label>
+                  <select id="new-campaign-team" className="w-full h-9 rounded-md border border-input bg-background px-2 text-sm disabled:opacity-50" value={campaignForm.teamId} disabled={!campaignForm.clientId}
+                    onChange={e => setCampaignForm(f => ({ ...f, teamId: e.target.value }))}>
+                    <option value="">{DEFAULT_TEAM_NAME} (default team)</option>
+                    {newCampaignTeams.filter(t => t.isActive).map(t => <option key={t.id} value={t.id}>{t.name}</option>)}
+                  </select>
+                </div>
+                <p className="col-span-2 text-[11px] text-muted-foreground -mt-1">After saving you land on the new campaign: add its agents (Add Agent, or move them in), then set working hours in the Operation Plan.</p>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="text-xs font-medium text-muted-foreground mb-1 block">Min Headcount / Day</label>

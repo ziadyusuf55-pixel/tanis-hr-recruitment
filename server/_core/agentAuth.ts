@@ -39,6 +39,10 @@ export type AgentSession = {
   sessionDeadline?: number;
   /** Batch 6 item 8: true until the agent sets their own password — enforced in the tRPC middleware. */
   mustChangePassword?: boolean;
+  /** Batch 50: the owner's openId when this is an "Open their hub" session. Such a session is VIEW ONLY: every
+   *  mutation and upload refuses it (server/_core/trpc.ts, httpGuards.ts). Absent on a real agent login. */
+  viewOnlyBy?: string;
+  viewOnlyByName?: string;
 };
 
 type AgentRow = {
@@ -142,7 +146,7 @@ export async function resolveAgentSession(req: Request): Promise<AgentSession | 
     if (locked) return null;
   }
 
-  let payload: jwt.JwtPayload & { candidateId?: number; traineeCode?: string; type?: string };
+  let payload: jwt.JwtPayload & { candidateId?: number; traineeCode?: string; type?: string; viewBy?: string; viewByName?: string };
   try {
     payload = jwt.verify(token, ENV.cookieSecret) as typeof payload;
   } catch {
@@ -205,6 +209,10 @@ export async function resolveAgentSession(req: Request): Promise<AgentSession | 
   if (!agentSessionRemainingMs(sessionDeadline)) {
     stripAgentCookie(req);
     return null;
+  }
+  // Batch 50: an owner's view-only session. It never forces (or allows) a password change.
+  if (typeof payload.viewBy === "string" && payload.viewBy) {
+    return { candidateId: payload.candidateId, traineeCode: payload.traineeCode, issuedAt, sessionDeadline, mustChangePassword: false, viewOnlyBy: payload.viewBy, viewOnlyByName: payload.viewByName ?? "Owner" };
   }
   return { candidateId: payload.candidateId, traineeCode: payload.traineeCode, issuedAt, sessionDeadline, mustChangePassword: lookup.row.mustChangePassword };
 }
