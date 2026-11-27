@@ -28,18 +28,51 @@ export const BLACKLIST_REASONS = [
   { code: "other", label: "Other (explain in notes)" },
 ] as const;
 
-export type DecisionKind = "rejected" | "blacklisted";
+/** Batch 48: a working employee leaves — the same rule. Terminating or recording a resignation needs a reason
+ *  from the list and notes. */
+export const TERMINATE_REASONS = [
+  { code: "performance", label: "Performance" },
+  { code: "attendance", label: "Attendance / lateness" },
+  { code: "abandonment", label: "Job abandonment / no-show" },
+  { code: "misconduct", label: "Misconduct" },
+  { code: "policy", label: "Policy violation" },
+  { code: "quality", label: "Quality / compliance failures" },
+  { code: "fraud", label: "Fraud or dishonesty" },
+  { code: "probation", label: "Did not pass probation" },
+  { code: "client_request", label: "Client asked for removal" },
+  { code: "downsizing", label: "Campaign ended / downsizing" },
+  { code: "other", label: "Other (explain in notes)" },
+] as const;
+
+export const RESIGN_REASONS = [
+  { code: "better_offer", label: "Better offer elsewhere" },
+  { code: "salary", label: "Salary" },
+  { code: "schedule", label: "Schedule or shift" },
+  { code: "studies", label: "Studies" },
+  { code: "personal", label: "Personal or family reasons" },
+  { code: "health", label: "Health" },
+  { code: "relocation", label: "Relocation / commute" },
+  { code: "work_environment", label: "Work environment / management" },
+  { code: "career_change", label: "Career change" },
+  { code: "no_reason", label: "Did not give a reason" },
+  { code: "other", label: "Other (explain in notes)" },
+] as const;
+
+export type DecisionKind = "rejected" | "blacklisted" | "terminated" | "resigned";
 export const MIN_DECISION_NOTES = 5;
 
 export function decisionReasons(kind: DecisionKind) {
-  return kind === "blacklisted" ? BLACKLIST_REASONS : REJECT_REASONS;
+  if (kind === "blacklisted") return BLACKLIST_REASONS;
+  if (kind === "terminated") return TERMINATE_REASONS;
+  if (kind === "resigned") return RESIGN_REASONS;
+  return REJECT_REASONS;
 }
 export function decisionReasonLabel(kind: DecisionKind, code: string | null | undefined): string | null {
   return decisionReasons(kind).find(r => r.code === code)?.label ?? null;
 }
 /** Why a decision cannot be saved yet, or null when it is complete. */
 export function decisionProblem(kind: DecisionKind, code: string | null | undefined, notes: string | null | undefined): string | null {
-  const what = kind === "blacklisted" ? "blacklisting" : "rejection";
+  const what = kind === "blacklisted" ? "blacklisting" : kind === "terminated" ? "termination" : kind === "resigned" ? "resignation" : "rejection";
   if (!decisionReasonLabel(kind, code)) return `Choose a reason for the ${what}.`;
   if ((notes ?? "").trim().length < MIN_DECISION_NOTES) return `Write notes explaining the ${what} (at least ${MIN_DECISION_NOTES} characters).`;
   return null;

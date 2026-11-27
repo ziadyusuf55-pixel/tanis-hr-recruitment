@@ -7,6 +7,8 @@ import { Input } from "@/components/ui/input";
 import { ClientCampaignSelect, useResolveCampaignId } from "@/components/ClientCampaignSelect";
 import { TeamsOverview, DEFAULT_TEAM_NAME, teamCampaignIds, type OverviewTeam } from "@/components/TeamsOverview";
 import { DefaultTeamDialog } from "@/components/DefaultTeamDialog";
+import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
+import { decisionProblem } from "@shared/decisionReasons";
 import { clientForPickerValue } from "@shared/clientPicker";
 import { Badge } from "@/components/ui/badge";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -101,6 +103,7 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
   const [resignDialog, setResignDialog] = useState(false);
   const [terminateDialog, setTerminateDialog] = useState(false);
   const [separationReason, setSeparationReason] = useState("");
+  const [separationCode, setSeparationCode] = useState(""); // Batch 48: reason from the list, required with the notes
   // Reset password / regenerate credentials state
   const [resetPwDialog, setResetPwDialog] = useState(false);
   const [newPwResult, setNewPwResult] = useState<{ traineeCode: string; password: string } | null>(null);
@@ -130,9 +133,9 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
 
   const resignOnSpot = trpc.separation.resignOnSpot.useMutation({
     onSuccess: () => {
-      toast.success("Agent marked as resigned. Portal access revoked and candidate blacklisted.");
+      toast.success("Agent marked as resigned. Portal access revoked.");
       setResignDialog(false);
-      setSeparationReason("");
+      setSeparationReason(""); setSeparationCode("");
       onClose();
     },
     onError: (e: { message: string }) => toast.error(getErrorMessage(e)),
@@ -142,7 +145,7 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
     onSuccess: () => {
       toast.success("Agent terminated. Portal access revoked.");
       setTerminateDialog(false);
-      setSeparationReason("");
+      setSeparationReason(""); setSeparationCode("");
       onClose();
     },
     onError: (e: { message: string }) => toast.error(getErrorMessage(e)),
@@ -202,7 +205,7 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
               variant="outline"
               size="sm"
               className="gap-1.5 text-red-600 border-red-200 hover:bg-red-50"
-              onClick={() => { setSeparationReason(""); setResignDialog(true); }}
+              onClick={() => { setSeparationReason(""); setSeparationCode(""); setResignDialog(true); }}
             >
               <UserX className="h-3.5 w-3.5" /> Mark Resigned (On Spot)
             </Button>
@@ -210,7 +213,7 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
               variant="outline"
               size="sm"
               className="gap-1.5 text-orange-600 border-orange-200 hover:bg-orange-50"
-              onClick={() => { setSeparationReason(""); setTerminateDialog(true); }}
+              onClick={() => { setSeparationReason(""); setSeparationCode(""); setTerminateDialog(true); }}
             >
               <ShieldOff className="h-3.5 w-3.5" /> Terminate Agent
             </Button>
@@ -346,13 +349,14 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
           </DialogTitle>
         </DialogHeader>
         <p className="text-sm text-muted-foreground mb-3">
-          This will immediately mark <strong>{agent.fullName}</strong> as resigned, revoke their portal access, and blacklist their candidate profile. This action cannot be undone.
+          This will immediately mark <strong>{agent.fullName}</strong> as resigned and revoke their portal access. They are not blacklisted — a resigned agent can be rehired later. This cannot be undone from here.
         </p>
         <div className="space-y-2">
-          <label className="text-xs font-medium text-muted-foreground">Reason (required)</label>
+          <DecisionReasonSelect kind="resigned" id="ops-resign-reason" value={separationCode} onChange={setSeparationCode} />
+          <label className="text-xs font-medium text-muted-foreground">Notes (required)</label>
           <textarea
             className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm min-h-[80px] resize-none"
-            placeholder="Enter reason for on-spot resignation..."
+            placeholder="What happened, in a sentence or two…"
             value={separationReason}
             onChange={e => setSeparationReason(e.target.value)}
           />
@@ -361,8 +365,8 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
           <Button variant="outline" onClick={() => setResignDialog(false)}>Cancel</Button>
           <Button
             className="bg-red-600 hover:bg-red-700 text-white"
-            disabled={!separationReason.trim() || resignOnSpot.isPending}
-            onClick={() => resignOnSpot.mutate({ agentCode: agent.traineeCode, reason: separationReason.trim() })}
+            disabled={!!decisionProblem("resigned", separationCode, separationReason) || resignOnSpot.isPending}
+            onClick={() => resignOnSpot.mutate({ agentCode: agent.traineeCode, reason: separationReason.trim(), reasonCode: separationCode })}
           >
             Confirm Resignation
           </Button>
@@ -382,10 +386,11 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
           This will immediately terminate <strong>{agent.fullName}</strong> and revoke their portal access. This action cannot be undone.
         </p>
         <div className="space-y-2">
-          <label className="text-xs font-medium text-muted-foreground">Reason (required)</label>
+          <DecisionReasonSelect kind="terminated" id="ops-terminate-reason" value={separationCode} onChange={setSeparationCode} />
+          <label className="text-xs font-medium text-muted-foreground">Notes (required)</label>
           <textarea
             className="w-full rounded-md border border-input bg-background px-3 py-2 text-sm min-h-[80px] resize-none"
-            placeholder="Enter reason for termination..."
+            placeholder="What happened, in a sentence or two…"
             value={separationReason}
             onChange={e => setSeparationReason(e.target.value)}
           />
@@ -394,8 +399,8 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
           <Button variant="outline" onClick={() => setTerminateDialog(false)}>Cancel</Button>
           <Button
             className="bg-orange-600 hover:bg-orange-700 text-white"
-            disabled={!separationReason.trim() || terminateAgent.isPending}
-            onClick={() => terminateAgent.mutate({ agentCode: agent.traineeCode, reason: separationReason.trim() })}
+            disabled={!!decisionProblem("terminated", separationCode, separationReason) || terminateAgent.isPending}
+            onClick={() => terminateAgent.mutate({ agentCode: agent.traineeCode, reason: separationReason.trim(), reasonCode: separationCode })}
           >
             Confirm Termination
           </Button>

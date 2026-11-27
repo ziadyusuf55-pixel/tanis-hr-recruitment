@@ -236,6 +236,9 @@ function Profile({ agent }: { agent: Agent }) {
           <TimelineItem label="City" value={agent.city || "—"} />
           <TimelineItem label="Work location" value={agent.workLocation || "—"} />
           <TimelineItem label="Shift hours" value={agent.shiftHours || "—"} />
+          {/* Agent-profile audit AP-11: the emergency contact was collected but shown nowhere for a working agent. */}
+          <TimelineItem label="Emergency contact" value={[agent.emergencyContactName, agent.emergencyContactRelation ? `(${agent.emergencyContactRelation})` : ""].filter(Boolean).join(" ") || "—"} />
+          <TimelineItem label="Emergency phone" value={agent.emergencyContactPhone || "—"} />
         </div>
         {agent.address && (
           <div className="mt-3 pt-3 border-t">

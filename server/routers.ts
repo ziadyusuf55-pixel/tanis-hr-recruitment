@@ -2976,7 +2976,7 @@ const workforceRouter = router({
       const { traineeCode, ...rest } = input;
       // Clearing a text field in the dialog sends "" — store NULL, not an empty
       // string (an "" crdts or team leader broke lookups and groupings).
-      const CLEARABLE = ["alias", "phone", "teamLeader", "dialerCredentials", "crdts", "nationalId", "nationalIdExpiry", "contractEndDate", "probationEndDate", "rehireNote", "dateOfBirth", "nationality", "jobTitle", "city", "address", "emergencyContactName", "emergencyContactPhone", "emergencyContactRelation"] as const;
+      const CLEARABLE = ["alias", "phone", "teamLeader", "dialerCredentials", "crdts", "nationalId", "nationalIdExpiry", "contractEndDate", "probationEndDate", "rehireNote", "dateOfBirth", "nationality", "jobTitle", "city", "address", "emergencyContactName", "emergencyContactPhone", "emergencyContactRelation", "shiftHours"] as const;
       for (const k of CLEARABLE) {
         if ((rest as Record<string, unknown>)[k] === "") (rest as Record<string, unknown>)[k] = null;
       }
@@ -2986,7 +2986,7 @@ const workforceRouter = router({
         if ((rest as Record<string, unknown>)[k] === null) delete (rest as Record<string, unknown>)[k];
       }
       // Shift hours: store one canonical form ("9:00 AM - 5:00 PM") so Monthly Hours can always read it.
-      if (rest.shiftHours !== undefined && rest.shiftHours.trim() !== "") {
+      if (typeof rest.shiftHours === "string" && rest.shiftHours.trim() !== "") {
         const { parseShiftHours, normalizeShiftHours } = await import("../shared/shiftHours");
         if (!parseShiftHours(rest.shiftHours)) throw new TRPCError({ code: "BAD_REQUEST", message: `Shift hours "${rest.shiftHours}" not understood — use e.g. "9:00 AM - 5:00 PM" or "4pm - 1am".` });
         rest.shiftHours = normalizeShiftHours(rest.shiftHours);
@@ -3147,7 +3147,7 @@ const workforceRouter = router({
       if (!agent) {
         const { getDb } = await import("./db");
         const { workforceAgents } = await import("../drizzle/schema");
-        const { eq, like } = await import("drizzle-orm");
+        const { eq, sql: sqlOp } = await import("drizzle-orm");
         const db = await getDb();
         if (db) {
           // Try CRDTS match (agent clicked by CRDTS instead of T-code)
@@ -3159,7 +3159,7 @@ const workforceRouter = router({
           // Try case-insensitive / trimmed match (handles encoding differences)
           if (!agent) {
             const [byLike] = await db.select({ traineeCode: workforceAgents.traineeCode })
-              .from(workforceAgents).where(like(workforceAgents.traineeCode, lookup)).limit(1);
+              .from(workforceAgents).where(sqlOp`LOWER(${workforceAgents.traineeCode}) = LOWER(${lookup})`).limit(1); // AP-09: exact, never a % wildcard
             if (byLike?.traineeCode) {
               agent = await getWorkforceAgentByCode(byLike.traineeCode);
             }
@@ -3390,8 +3390,13 @@ const workforceRouter = router({
       if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") {
         throw new TRPCError({ code: "FORBIDDEN", message: "Only admins and owners can promote agents." });
       }
+      // AP-04: the person must exist and still be employed, and the promotion is logged.
+      const before = await getWorkforceAgentByCode(input.traineeCode);
+      if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+      if (isTerminalStatusValue(before.agentStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: `${before.fullName} is ${before.agentStatus} — rehire them first.` });
       const { promoteAgentToHub } = await import("./db");
       const result = await promoteAgentToHub(input.traineeCode, input.hubRole, input.email);
+      await auditEntry(ctx.user, "promote_to_hub", "agent", input.traineeCode, JSON.stringify({ hubRole: input.hubRole, email: input.email ?? null, hubUserFound: result.hubUserFound }), { before: { employeeType: (before as { employeeType?: string | null }).employeeType ?? null } });
       return result;
     }),
 });
@@ -3427,18 +3432,33 @@ const agentCommentsRouter = router({
   add: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({
       traineeCode: z.string(),
-      content: z.string().min(1),
+      content: z.string().trim().min(1).max(5000),
       tag: z.enum(["note", "warning", "resolved"]).default("note"),
     }))
-    .mutation(({ input, ctx }) => addAgentComment({
-      traineeCode: input.traineeCode,
-      adminName: ctx.user.name ?? ctx.user.email ?? "Admin",
-      content: input.content,
-      tag: input.tag,
-    })),
+    .mutation(async ({ input, ctx }) => {
+      const out = await addAgentComment({
+        traineeCode: input.traineeCode,
+        adminName: ctx.user.name ?? ctx.user.email ?? "Admin",
+        content: input.content,
+        tag: input.tag,
+      });
+      await auditEntry(ctx.user, "agent_comment_add", "agent", input.traineeCode, JSON.stringify({ tag: input.tag, content: input.content })); // AP-02
+      return out;
+    }),
   delete: roleProcedure("hr", "manager")
     .input(z.object({ id: z.number() }))
-    .mutation(({ input }) => deleteAgentComment(input.id)),
+    .mutation(async ({ input, ctx }) => {
+      // AP-02: a deleted comment (it may be a warning the agent already acknowledged) leaves its full text in the log.
+      const { getDb } = await import("./db");
+      const { agentComments } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      const [before] = db ? await db.select().from(agentComments).where(eq(agentComments.id, input.id)).limit(1) : [];
+      if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Comment not found" });
+      const out = await deleteAgentComment(input.id);
+      await auditEntry(ctx.user, "agent_comment_delete", "agent", before.traineeCode, undefined, { before });
+      return out;
+    }),
 });
 
 // ─── Payment Methods Router ───────────────────────────────────────────────────
@@ -3489,45 +3509,65 @@ const paymentMethodsRouter = router({
     }),
 
   addComment: roleProcedure("hr", "finance", "manager")
-    .input(z.object({ id: z.number(), comment: z.string() }))
-    .mutation(({ input }) => addPaymentMethodComment(input.id, input.comment)),
+    .input(z.object({ id: z.number(), comment: z.string().max(2000) }))
+    .mutation(async ({ ctx, input }) => {
+      const before = await paymentMethodById(input.id);
+      if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found" });
+      await addPaymentMethodComment(input.id, input.comment);
+      await auditEntry(ctx.user, "payment_method_comment", "agent", before.traineeCode, JSON.stringify({ id: input.id, comment: input.comment }));
+    }),
+  // Agent-profile audit AP-01 (27 Nov 2026): where someone is paid must never change without a trace. Every staff
+  // change to a payment method is logged with what it was before.
   adminUpsert: roleProcedure("hr", "finance", "manager")
     .input(z.object({
       id: z.number().optional(),
-      traineeCode: z.string(),
+      traineeCode: z.string().min(1),
       type: z.enum(["wallet", "bank"]),
       walletProvider: z.enum(["vodafone_cash", "orange_cash"]).optional(),
-      walletPhone: z.string().optional(),
-      walletName: z.string().optional(),
-      bankName: z.string().optional(),
-      bankAccountOrPhone: z.string().optional(),
-      bankFullName: z.string().optional(),
+      walletPhone: z.string().max(64).optional(),
+      walletName: z.string().max(255).optional(),
+      bankName: z.string().max(255).optional(),
+      bankAccountOrPhone: z.string().max(255).optional(),
+      bankFullName: z.string().max(255).optional(),
       isPreferred: z.boolean().optional(),
     }))
-    .mutation(({ input }) => upsertPaymentMethod(input)),
+    .mutation(async ({ ctx, input }) => {
+      if (!(await getWorkforceAgentByCode(input.traineeCode))) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
+      const before = input.id ? await paymentMethodById(input.id) : null;
+      await upsertPaymentMethod(input);
+      await auditEntry(ctx.user, input.id ? "payment_method_update" : "payment_method_add", "agent", input.traineeCode, undefined, { before, after: input });
+    }),
   adminDelete: roleProcedure("hr", "finance", "manager")
     .input(z.object({ id: z.number() }))
-    .mutation(async ({ input }) => {
-      // Safety check: warn if this payment method is referenced in payroll records
-      const { getDb } = await import("./db");
-      const { agentPaymentMethods, payrollRecords } = await import("../drizzle/schema");
-      const { eq } = await import("drizzle-orm");
-      const db = await getDb();
-      if (db) {
-        const [pm] = await db.select({ traineeCode: agentPaymentMethods.traineeCode, type: agentPaymentMethods.type }).from(agentPaymentMethods).where(eq(agentPaymentMethods.id, input.id)).limit(1);
-        if (pm) {
-          const [ref] = await db.select({ id: payrollRecords.id }).from(payrollRecords).where(eq(payrollRecords.crdts, pm.traineeCode)).limit(1);
-          if (ref) {
-            throw new TRPCError({ code: "CONFLICT", message: "This agent has payroll records. Deleting their payment method may affect future payments. Ask the agent to update their payment info instead, or confirm with the owner before proceeding." });
-          }
-        }
-      }
-      return deletePaymentMethod(input.id);
+    .mutation(async ({ ctx, input }) => {
+      // The old guard here compared the payroll table's dialer number with the staff code, so it never matched for
+      // dialer agents and blocked nothing. Deleting is allowed; it is logged with the full record that was removed.
+      const before = await paymentMethodById(input.id);
+      if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found" });
+      await deletePaymentMethod(input.id);
+      await auditEntry(ctx.user, "payment_method_delete", "agent", before.traineeCode, undefined, { before });
     }),
   adminSetPreferred: roleProcedure("hr", "finance", "manager")
     .input(z.object({ id: z.number(), traineeCode: z.string() }))
-    .mutation(({ input }) => setPaymentMethodPreferred(input.id, input.traineeCode)),
+    .mutation(async ({ ctx, input }) => {
+      // The method must be this person's — otherwise the old code cleared their preferred method and set none.
+      const target = await paymentMethodById(input.id);
+      if (!target || target.traineeCode !== input.traineeCode) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found for this employee" });
+      await setPaymentMethodPreferred(input.id, input.traineeCode);
+      await auditEntry(ctx.user, "payment_method_set_preferred", "agent", input.traineeCode, JSON.stringify({ id: input.id }));
+    }),
 });
+
+/** One payment method row, for the audit trail. */
+async function paymentMethodById(id: number) {
+  const { getDb } = await import("./db");
+  const { agentPaymentMethods } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  const db = await getDb();
+  if (!db) return null;
+  const [row] = await db.select().from(agentPaymentMethods).where(eq(agentPaymentMethods.id, id)).limit(1);
+  return row ?? null;
+}
 
 // ─── Documents Router ─────────────────────────────────────────────────────────
 const documentsRouter = router({
@@ -3931,15 +3971,36 @@ const breakScheduleRouter = router({
 });
 
 // ─── Separation Router ────────────────────────────────────────────
+/**
+ * Batch 48 (owner decision 27 Nov 2026): a working employee is never terminated, and a resignation is never
+ * recorded, without a reason from the list AND written notes — the same rule as rejecting or blacklisting a
+ * candidate. Returns the text saved on the separation record ("<Reason> — <notes>").
+ * Also: nobody ends their OWN employment with these buttons (agent-profile audit AP-05).
+ */
+async function exitReasonText(user: { openId?: string | null } | null | undefined, agentCode: string, kind: "terminated" | "resigned", reasonCode: string | undefined, notes: string): Promise<string> {
+  const { decisionProblem, decisionText } = await import("../shared/decisionReasons");
+  const problem = decisionProblem(kind, reasonCode, notes);
+  if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
+  await assertNotOwnRecord(user, agentCode, kind === "terminated" ? "terminate yourself" : "record your own resignation");
+  return decisionText(kind, reasonCode!, notes);
+}
+/** The employee record behind `agentCode` must not be the signed-in person's own. */
+async function assertNotOwnRecord(user: { openId?: string | null } | null | undefined, agentCode: string, what: string): Promise<void> {
+  if (!user?.openId) return;
+  const mine = await ownWorkforceRowForLogin(user.openId);
+  if (mine && mine.traineeCode === agentCode) throw new TRPCError({ code: "FORBIDDEN", message: `You cannot ${what}. Ask HR or the owner.` });
+}
+
 const separationRouter = router({
   // Admin: mark agent as resigned on-spot (status resigned; candidate labeled resigned)
   resignOnSpot: roleProcedure("hr", "manager", "ops_manager")
-    .input(z.object({ agentCode: z.string(), reason: z.string().min(1) }))
+    .input(z.object({ agentCode: z.string(), reason: z.string().min(1), reasonCode: z.string().max(40).optional() }))
     .mutation(async ({ input, ctx }) => {
       if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
       const adminName = ctx.user.name ?? ctx.user.email ?? "Unknown Admin";
+      input.reason = await exitReasonText(ctx.user, input.agentCode, "resigned", input.reasonCode, input.reason);
       await markAgentResignedOnSpot(input.agentCode, input.reason, adminName);
-      await auditEntry(ctx.user, "resign_on_spot", "agent", input.agentCode, JSON.stringify({ reason: input.reason })); // A06
+      await auditEntry(ctx.user, "resign_on_spot", "agent", input.agentCode, JSON.stringify({ reasonCode: input.reasonCode, reason: input.reason })); // A06
       // markAgentResignedOnSpot already handles: status update, credential deletion,
       // session revocation, candidate status, exit process row, CRDTS archiving.
       // Just invalidate the in-memory session cache here.
@@ -3949,12 +4010,13 @@ const separationRouter = router({
 
   // Admin: terminate agent
   terminate: roleProcedure("hr", "manager", "ops_manager")
-    .input(z.object({ agentCode: z.string(), reason: z.string().min(1) }))
+    .input(z.object({ agentCode: z.string(), reason: z.string().min(1), reasonCode: z.string().max(40).optional() }))
     .mutation(async ({ input, ctx }) => {
       if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED" });
       const adminName = ctx.user.name ?? ctx.user.email ?? "Unknown Admin";
+      input.reason = await exitReasonText(ctx.user, input.agentCode, "terminated", input.reasonCode, input.reason);
       await terminateAgent(input.agentCode, input.reason, adminName);
-      await auditEntry(ctx.user, "terminate_agent", "agent", input.agentCode, JSON.stringify({ reason: input.reason })); // A06
+      await auditEntry(ctx.user, "terminate_agent", "agent", input.agentCode, JSON.stringify({ reasonCode: input.reasonCode, reason: input.reason })); // A06
       // terminateAgent already handles: status update, credential deletion,
       // session revocation, candidate status, exit process row, CRDTS archiving.
       // Just invalidate the in-memory session cache here.
@@ -4062,11 +4124,13 @@ const separationRouter = router({
       agentCode: z.string(),
       effectiveDate: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
       reason: z.string().min(1),
+      reasonCode: z.string().max(40).optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       const adminName = ctx.user?.name ?? ctx.user?.email ?? "Unknown Admin";
+      input.reason = await exitReasonText(ctx.user, input.agentCode, "resigned", input.reasonCode, input.reason);
       await scheduleResignation(input.agentCode, input.effectiveDate, input.reason, adminName);
-      await auditEntry(ctx.user, "schedule_resignation", "agent", input.agentCode, JSON.stringify({ effectiveDate: input.effectiveDate, reason: input.reason })); // A06
+      await auditEntry(ctx.user, "schedule_resignation", "agent", input.agentCode, JSON.stringify({ effectiveDate: input.effectiveDate, reasonCode: input.reasonCode, reason: input.reason })); // A06
       return { success: true };
     }),
   /** Withdraw only an identified, unapplied resignation; applied exits require rehire. */
@@ -8983,6 +9047,9 @@ const warningsRouter = router({
       const { agentWarnings } = await import("../drizzle/schema");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+      // AP-06: the warning must be for a real employee, and nobody issues one to themselves.
+      if (!(await getWorkforceAgentByCode(input.traineeCode))) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
+      await assertNotOwnRecord(ctx.user, input.traineeCode, "issue a warning to yourself");
       await db.insert(agentWarnings).values({
         traineeCode: input.traineeCode,
         warningType: input.warningType,
@@ -9005,7 +9072,11 @@ const warningsRouter = router({
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
+      // AP-02: a deleted warning leaves its full text in the audit log.
+      const [before] = await db.select().from(agentWarnings).where(eq(agentWarnings.id, input.id)).limit(1);
+      if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Warning not found" });
       await db.delete(agentWarnings).where(eq(agentWarnings.id, input.id));
+      await auditEntry(ctx.user, "warning_deleted", "agent", before.traineeCode, undefined, { before });
       return { ok: true };
     }),
 });
@@ -9594,6 +9665,10 @@ const exitRouter = router({
       // The target campaign must exist — otherwise the agent is orphaned and loses AUX/time-tracking access.
       const target = await getCampaignById(input.campaignId);
       if (!target) throw new TRPCError({ code: "NOT_FOUND", message: "Target campaign not found" });
+      // AP-07: only someone who exists and is still employed can be transferred.
+      const moving = await getWorkforceAgentByCode(input.traineeCode);
+      if (!moving) throw new TRPCError({ code: "NOT_FOUND", message: "Agent not found" });
+      if (isTerminalStatusValue(moving.agentStatus)) throw new TRPCError({ code: "BAD_REQUEST", message: `${moving.fullName} is ${moving.agentStatus} and cannot be transferred.` });
       // Position-based target client: a position from its managed list is REQUIRED; moving to a campaign-based
       // client clears any old position.
       let targetPositionBased = false;
@@ -9624,7 +9699,15 @@ const exitRouter = router({
         await db.update(agentPresence).set({ campaignId: input.campaignId }).where(eq(agentPresence.traineeCode, input.traineeCode));
       }
       invalidateAgentSessionCache(input.traineeCode);
-      await auditEntry(ctx.user, "transfer_campaign", "agent", input.traineeCode, JSON.stringify({ campaignId: input.campaignId, jobTitle: input.jobTitle }));
+      // AP-07: the move shows in the person's assignment history, like a campaign change made from Operations.
+      if (db && moving.campaignId !== input.campaignId) {
+        try {
+          const { assignmentHistory } = await import("../drizzle/schema");
+          const previous = moving.campaignId ? (await getCampaignById(moving.campaignId))?.name ?? String(moving.campaignId) : null;
+          await db.insert(assignmentHistory).values({ traineeCode: input.traineeCode, changeType: "campaign", previousValue: previous, newValue: target.name ?? String(input.campaignId), changedBy: ctx.user?.name ?? ctx.user?.email ?? "HR", changedAt: Date.now() });
+        } catch (e) { console.error("[AssignmentHistory] transfer not logged:", e); }
+      }
+      await auditEntry(ctx.user, "transfer_campaign", "agent", input.traineeCode, JSON.stringify({ campaignId: input.campaignId, jobTitle: input.jobTitle }), { before: { campaignId: moving.campaignId ?? null } });
       return { ok: true };
     }),
 });

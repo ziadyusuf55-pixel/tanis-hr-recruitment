@@ -24,6 +24,8 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
 import { useAuth } from "@/_core/hooks/useAuth";
+import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
+import { decisionProblem } from "@shared/decisionReasons";
 
 const BRAND = "#8B1A1A";
 
@@ -42,6 +44,9 @@ const TAG_CONFIG = {
 };
 
 const DOC_TYPE_LABELS: Record<string, string> = {
+  criminal_record: "Criminal Record",
+  military_status: "Military Status",
+  insurance_status: "Insurance Status",
   national_id: "National ID",
   certificate: "Certificate",
   cv: "CV / Resume",
@@ -67,7 +72,7 @@ export default function AgentProfilePage() {
   const [activeTab, setActiveTab] = useState<Tab>("documents");
 
   // Data
-  const { data: profile, isLoading, refetch } = trpc.workforce.getAgentFullProfile.useQuery(
+  const { data: profile, isLoading, isError: profileFailed, error: profileError, refetch } = trpc.workforce.getAgentFullProfile.useQuery(
     { traineeCode },
     { enabled: !!traineeCode }
   );
@@ -85,11 +90,19 @@ export default function AgentProfilePage() {
   const [withdrawDialog, setWithdrawDialog] = useState(false);
   const [withdrawReason, setWithdrawReason] = useState("");
   const [separationReason, setSeparationReason] = useState("");
+  const [separationCode, setSeparationCode] = useState(""); // Batch 48: reason from the list, required with the notes
   const [separationEffectiveDate, setSeparationEffectiveDate] = useState("");
   const [deleteDialog, setDeleteDialog] = useState(false);
   // Batch 7: permanent delete is allowed for owner/admin, HR, managers and ops managers (server-enforced).
   const { user: _me } = useAuth();
-  const canForceDelete = ["owner", "admin", "hr", "manager", "ops_manager"].includes((_me as { role?: string } | null)?.role ?? "");
+  const myRole = (_me as { role?: string } | null)?.role ?? "";
+  const canForceDelete = ["owner", "admin", "hr", "manager", "ops_manager"].includes(myRole);
+  // Agent-profile audit AP-03: offer only what this login can actually do (the server refuses the rest anyway).
+  const canPromote = ["owner", "admin"].includes(myRole);
+  const canTransfer = ["owner", "admin", "hr"].includes(myRole);
+  const canSeparate = ["owner", "admin", "hr", "manager", "ops_manager"].includes(myRole);
+  const canResetPassword = ["owner", "admin", "hr", "manager"].includes(myRole);
+  const canDeleteWarning = ["owner", "admin"].includes(myRole);
   const [resetPwDialog, setResetPwDialog] = useState(false);
   const [newPwResult, setNewPwResult] = useState<string | null>(null);
 
@@ -303,6 +316,20 @@ export default function AgentProfilePage() {
     );
   }
 
+  if (profileFailed) {
+    // AP-10: a failed load is not "agent not found".
+    return (
+      <div role="alert" className="p-8 text-center space-y-3">
+        <p className="font-semibold text-foreground">This profile could not be loaded</p>
+        <p className="text-sm text-muted-foreground">{profileError?.message || "Please try again."}</p>
+        <div className="flex justify-center gap-2">
+          <Button variant="outline" onClick={() => refetch()}>Try again</Button>
+          <Button variant="outline" onClick={() => navigate("/operations")}><ArrowLeft className="h-4 w-4 mr-2" /> Back to Operations</Button>
+        </div>
+      </div>
+    );
+  }
+
   if (!profile) {
     return (
       <div className="p-8 text-center space-y-3">
@@ -323,7 +350,9 @@ export default function AgentProfilePage() {
   const { agent, documents, paymentMethods, comments, candidate, payroll, adjustments = [] } = profile as typeof profile & { adjustments?: Array<{ id: number; crdts: string; month: string; type: string; amount: string; label: string | null; createdAt: number; createdBy: string | null }> };
   const campaign = (campaigns as Array<{id: number; name: string}>).find(c => c.id === agent.campaignId);
   const offDays = [agent.offDay1, agent.offDay2].filter(d => d !== null && d !== undefined) as number[];
-  const isActive = agent.agentStatus === "active" || agent.isActive;
+  // AP-08: "still employed" comes from the status. A leaver never gets the employment actions.
+  const hasLeft = ["resigned", "terminated", "blacklisted"].includes(agent.agentStatus ?? "");
+  const isActive = !hasLeft;
   const nestingStatus = (agent as any).nestingStatus as string | undefined;
 
   return (
@@ -361,7 +390,11 @@ export default function AgentProfilePage() {
                   <Badge className="bg-red-100 text-red-700 border-red-200" variant="outline">Resigned</Badge>
                 ) : agent.agentStatus === "terminated" ? (
                   <Badge className="bg-orange-100 text-orange-700 border-orange-200" variant="outline">Terminated</Badge>
-                ) : agent.isActive ? (
+                ) : agent.agentStatus === "blacklisted" ? (
+                  <Badge className="bg-gray-900 text-white border-gray-800" variant="outline">Blacklisted</Badge>
+                ) : agent.agentStatus === "frozen" ? (
+                  <Badge className="bg-sky-100 text-sky-700 border-sky-200" variant="outline">Frozen</Badge>
+                ) : agent.agentStatus === "active" && agent.isActive ? (
                   <Badge className="bg-emerald-100 text-emerald-700 border-emerald-200" variant="outline">Active</Badge>
                 ) : (
                   <Badge variant="secondary">Inactive</Badge>
@@ -410,17 +443,17 @@ export default function AgentProfilePage() {
               <Button variant="outline" size="sm" className="gap-1.5" onClick={openEditInfo}>
                 <Pencil className="h-3.5 w-3.5" /> Edit Info
               </Button>
-              {/* Reset Password */}
-              <Button
+              {/* Reset Password — AP-08: asks first (it signs the agent out), and never for someone who has left */}
+              {canResetPassword && !hasLeft && <Button
                 variant="outline"
                 size="sm"
                 className="gap-1.5 text-amber-700 border-amber-300 hover:bg-amber-50"
-                onClick={() => resetPassword.mutate({ candidateId: agent.candidateId, traineeCode: agent.traineeCode ?? undefined, crdts: agent.crdts ?? undefined })}
+                onClick={() => { if (confirm(`Reset the portal password of ${agent.fullName}? Their current password stops working and they are signed out.`)) resetPassword.mutate({ candidateId: agent.candidateId, traineeCode: agent.traineeCode ?? undefined, crdts: agent.crdts ?? undefined }); }}
                 disabled={resetPassword.isPending}
               >
                 <KeyRound className="h-3.5 w-3.5" />
                 {resetPassword.isPending ? "Resetting…" : "Reset Password"}
-              </Button>
+              </Button>}
               {/* More actions dropdown */}
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -431,7 +464,7 @@ export default function AgentProfilePage() {
                 <DropdownMenuContent align="end" className="w-52">
                   {isActive && (
                     <>
-                      <DropdownMenuItem
+                      {canPromote && <DropdownMenuItem
                         className="gap-2 text-emerald-700 focus:text-emerald-700 focus:bg-emerald-50"
                         onClick={() => {
                           setPromoteEmail(agent.email ?? "");
@@ -441,27 +474,27 @@ export default function AgentProfilePage() {
                         }}
                       >
                         <TrendingUp className="h-4 w-4" /> Promote to Hub
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
+                      </DropdownMenuItem>}
+                      {canTransfer && <DropdownMenuItem
                         className="gap-2 text-blue-700 focus:text-blue-700 focus:bg-blue-50"
                         onClick={openTransferDialog}
                       >
                         <ArrowRightLeft className="h-4 w-4" /> Transfer to Client / Position
-                      </DropdownMenuItem>
-                      <DropdownMenuSeparator />
-                      <DropdownMenuItem
+                      </DropdownMenuItem>}
+                      {(canPromote || canTransfer) && canSeparate && <DropdownMenuSeparator />}
+                      {canSeparate && <DropdownMenuItem
                         className="gap-2 text-amber-700 focus:text-amber-700 focus:bg-amber-50"
-                        onClick={() => { setSeparationReason(""); setSeparationDialog("resign"); }}
+                        onClick={() => { setSeparationReason(""); setSeparationCode(""); setSeparationEffectiveDate(""); setSeparationDialog("resign"); }}
                       >
                         <LogOut className="h-4 w-4" /> Mark as Resigned
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
+                      </DropdownMenuItem>}
+                      {canSeparate && <DropdownMenuItem
                         className="gap-2 text-red-700 focus:text-red-700 focus:bg-red-50"
-                        onClick={() => { setSeparationReason(""); setSeparationDialog("terminate"); }}
+                        onClick={() => { setSeparationReason(""); setSeparationCode(""); setSeparationDialog("terminate"); }}
                       >
                         <XCircle className="h-4 w-4" /> Terminate Agent
-                      </DropdownMenuItem>
-                      {pendingSep && (pendingSep.type === "resignation_request" ? (
+                      </DropdownMenuItem>}
+                      {canSeparate && pendingSep && (pendingSep.type === "resignation_request" ? (
                         <DropdownMenuItem
                           className="gap-2 text-emerald-700 focus:text-emerald-700 focus:bg-emerald-50"
                           onClick={() => { setWithdrawReason(""); setWithdrawDialog(true); }}
@@ -471,7 +504,7 @@ export default function AgentProfilePage() {
                       ) : (
                         <DropdownMenuItem
                           className="gap-2 text-amber-700 focus:text-amber-700 focus:bg-amber-50"
-                          onClick={() => cancelScheduledMut.mutate({ agentCode: traineeCode })}
+                          onClick={() => { if (confirm(`Cancel the scheduled separation of ${agent.fullName}? They stay employed.`)) cancelScheduledMut.mutate({ agentCode: traineeCode }); }}
                         >
                           <LogOut className="h-4 w-4" /> Cancel scheduled separation
                         </DropdownMenuItem>
@@ -515,6 +548,10 @@ export default function AgentProfilePage() {
               ["Military Status", agent.militaryStatus ? agent.militaryStatus.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase()) : ""],
               // Job Title removed
               ["City", agent.city],
+              // AP-11: collected from every agent, but only ever shown after they had left.
+              ["Address", (agent as { address?: string | null }).address],
+              ["Emergency Contact", [(agent as { emergencyContactName?: string | null }).emergencyContactName, (agent as { emergencyContactRelation?: string | null }).emergencyContactRelation ? `(${(agent as { emergencyContactRelation?: string | null }).emergencyContactRelation})` : ""].filter(Boolean).join(" ")],
+              ["Emergency Phone", (agent as { emergencyContactPhone?: string | null }).emergencyContactPhone],
             ] as [string, string | null | undefined][]).map(([label, value]) => (
               <div key={label}>
                 <p className="text-[11px] uppercase tracking-wider text-muted-foreground mb-0.5">{label}</p>
@@ -575,7 +612,7 @@ export default function AgentProfilePage() {
                 <div key={i} className="flex items-center gap-2 mb-1">
                   <span className="h-2 w-2 rounded-full bg-emerald-500" />
                   <p className="text-sm font-medium">
-                    {pm.type === "wallet" ? `${pm.walletProvider ?? "Wallet"} · ${pm.walletPhone ?? ""}` : `Bank · ${pm.bankName ?? ""}`}
+                    {pm.type === "wallet" ? `${WALLET_PROVIDER_LABELS[String(pm.walletProvider ?? "")] ?? "Wallet"} · ${pm.walletPhone ?? ""}` : `Bank · ${pm.bankName ?? ""}`}
                     {pm.isPreferred ? <span className="ml-1.5 text-[10px] text-muted-foreground">(preferred)</span> : null}
                   </p>
                 </div>
@@ -586,7 +623,7 @@ export default function AgentProfilePage() {
       </div>
 
       {/* Tab Navigation */}
-      <div className="flex gap-1 border-b">
+      <div className="flex gap-1 border-b overflow-x-auto">
         {([
           { id: "recruitment", label: "Recruitment", icon: Briefcase, count: 0 },
           { id: "payroll",     label: "Payroll", icon: Wallet, count: payroll.length },
@@ -601,7 +638,7 @@ export default function AgentProfilePage() {
           <button
             key={tab.id}
             onClick={() => setActiveTab(tab.id)}
-            className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors -mb-px ${
+            className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors -mb-px whitespace-nowrap flex-shrink-0 ${
               activeTab === tab.id
                 ? "border-[#8B1A1A] text-[#8B1A1A]"
                 : "border-transparent text-muted-foreground hover:text-foreground"
@@ -624,15 +661,15 @@ export default function AgentProfilePage() {
           <div className="flex items-center justify-between mb-3">
             <p className="text-xs text-muted-foreground">{documents.length} document{documents.length !== 1 ? "s" : ""}</p>
             <Button size="sm" variant="outline" className="gap-1.5 text-xs h-8"
-              onClick={() => { window.location.href = `/documents?agent=${agent.traineeCode}`; }}>
-              <FileText className="h-3 w-3" /> Upload Document
+              onClick={() => navigate("/all-documents")}>
+              <FileText className="h-3 w-3" /> Upload in Documents
             </Button>
           </div>
           {documents.length === 0 ? (
             <div className="text-center py-12 text-muted-foreground">
               <FileText className="h-10 w-10 mx-auto mb-3 opacity-30" />
               <p className="text-sm">No documents uploaded yet.</p>
-              <p className="text-xs mt-1">Use the Upload button above to add documents for this agent.</p>
+              <p className="text-xs mt-1">Upload them for this agent from the Documents page, or the agent uploads them in the portal.</p>
             </div>
           ) : (
             documents.map(doc => (
@@ -642,7 +679,11 @@ export default function AgentProfilePage() {
                     <FileText className="h-5 w-5 text-muted-foreground" />
                   </div>
                   <div className="flex-1 min-w-0">
-                    <p className="text-sm font-medium">{DOC_TYPE_LABELS[doc.docType] ?? doc.docType}</p>
+                    <p className="text-sm font-medium flex items-center gap-2 flex-wrap">{DOC_TYPE_LABELS[doc.docType] ?? doc.docType}
+                      {(doc as { status?: string | null }).status && (
+                        <span className={`text-[10px] font-medium rounded-full px-2 py-0.5 capitalize ${(doc as { status?: string }).status === "approved" ? "bg-emerald-100 text-emerald-700" : (doc as { status?: string }).status === "rejected" ? "bg-red-100 text-red-700" : "bg-amber-100 text-amber-800"}`}>{(doc as { status?: string }).status === "pending" ? "Pending review" : (doc as { status?: string }).status}</span>
+                      )}
+                    </p>
                     {doc.adminComment && <p className="text-xs text-muted-foreground mt-0.5">{doc.adminComment}</p>}
                     <p className="text-xs text-muted-foreground mt-0.5">
                       {new Date(doc.uploadedAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
@@ -705,7 +746,7 @@ export default function AgentProfilePage() {
                     <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEditPayment(pm)}>
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
-                    <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" onClick={() => deletePayment.mutate({ id: pm.id })}>
+                    <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" onClick={() => { if (confirm("Delete this payment method? Payroll will have one less place to pay this person.")) deletePayment.mutate({ id: pm.id }); }}>
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -750,7 +791,7 @@ export default function AgentProfilePage() {
                         <p className="text-sm">{c.content}</p>
                       </div>
                       <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive flex-shrink-0"
-                        onClick={() => deleteComment.mutate({ id: c.id })}>
+                        onClick={() => { if (confirm("Delete this comment? It is removed from the agent's record.")) deleteComment.mutate({ id: c.id }); }}>
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
                     </div>
@@ -769,7 +810,7 @@ export default function AgentProfilePage() {
 
       {/* ── Warnings Tab ─────────────────────────────────────────────────── */}
       {activeTab === "warnings" && (
-        <WarningsTab traineeCode={agent.traineeCode ?? ""} agentName={agent.alias || agent.fullName || agent.traineeCode || ""} />
+        <WarningsTab traineeCode={agent.traineeCode ?? ""} agentName={agent.alias || agent.fullName || agent.traineeCode || ""} canDelete={canDeleteWarning} />
       )}
 
       {/* ── History Tab ───────────────────────────────────────────────────────────────────── */}
@@ -975,9 +1016,10 @@ export default function AgentProfilePage() {
               style={{ background: BRAND }}
               onClick={() => updateAgent.mutate({
                 traineeCode,
-                teamLeader: agentIsPositionBased ? undefined : (editForm.teamLeader || undefined),
+                // AP-12: "No TL assigned" and an emptied shift box now clear the value (they used to be ignored).
+                teamLeader: agentIsPositionBased ? undefined : editForm.teamLeader,
                 nestingStatus: editForm.nestingStatus,
-                shiftHours: editForm.shiftHours || undefined,
+                shiftHours: editForm.shiftHours.trim(),
                 jobTitle: agentIsPositionBased ? editForm.jobTitle : undefined,
               })}
             >
@@ -1099,12 +1141,13 @@ export default function AgentProfilePage() {
                 : `This will mark ${agent.fullName} (${traineeCode}) as resigned. Their ID will be permanently retired and cannot be reassigned.`
               }
             </div>
+            <DecisionReasonSelect kind={separationDialog === "terminate" ? "terminated" : "resigned"} id="profile-exit-reason" value={separationCode} onChange={setSeparationCode} />
             <div>
               <label className="text-xs font-medium text-muted-foreground mb-1.5 block">
-                Reason <span className="text-destructive">*</span>
+                Notes <span className="text-destructive">*</span>
               </label>
               <Textarea
-                placeholder={separationDialog === "terminate" ? "Reason for termination…" : "Reason for resignation…"}
+                placeholder="What happened, in a sentence or two…"
                 rows={3}
                 value={separationReason}
                 onChange={e => setSeparationReason(e.target.value)}
@@ -1125,18 +1168,18 @@ export default function AgentProfilePage() {
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setSeparationDialog(null)}>Cancel</Button>
             <Button
-              disabled={!separationReason.trim() || resignOnSpot.isPending || terminateAgent.isPending || scheduleResignationMut.isPending}
+              disabled={!!decisionProblem(separationDialog === "terminate" ? "terminated" : "resigned", separationCode, separationReason) || resignOnSpot.isPending || terminateAgent.isPending || scheduleResignationMut.isPending}
               className={separationDialog === "terminate" ? "bg-red-600 hover:bg-red-700 text-white" : "bg-amber-600 hover:bg-amber-700 text-white"}
               onClick={() => {
-                if (!separationReason.trim()) return;
+                if (decisionProblem(separationDialog === "terminate" ? "terminated" : "resigned", separationCode, separationReason)) return;
                 if (separationDialog === "resign") {
                   if (separationEffectiveDate) {
-                    scheduleResignationMut.mutate({ agentCode: traineeCode, effectiveDate: separationEffectiveDate, reason: separationReason.trim() });
+                    scheduleResignationMut.mutate({ agentCode: traineeCode, effectiveDate: separationEffectiveDate, reason: separationReason.trim(), reasonCode: separationCode });
                   } else {
-                    resignOnSpot.mutate({ agentCode: traineeCode, reason: separationReason.trim() });
+                    resignOnSpot.mutate({ agentCode: traineeCode, reason: separationReason.trim(), reasonCode: separationCode });
                   }
                 } else {
-                  terminateAgent.mutate({ agentCode: traineeCode, reason: separationReason.trim() });
+                  terminateAgent.mutate({ agentCode: traineeCode, reason: separationReason.trim(), reasonCode: separationCode });
                 }
               }}
             >
@@ -1765,11 +1808,12 @@ function AgentHistoryTab({ crdts }: { crdts: string }) {
 }
 
 // ─── Warnings Tab ─────────────────────────────────────────────────────────────
-function WarningsTab({ traineeCode, agentName }: { traineeCode: string; agentName: string }) {
+type WarningKind = "verbal" | "written" | "final" | "investigation" | "deduction";
+function WarningsTab({ traineeCode, agentName, canDelete }: { traineeCode: string; agentName: string; canDelete: boolean }) {
   const utils = trpc.useUtils();
   const { data: warnings = [], isLoading } = trpc.warnings.list.useQuery({ traineeCode });
   const [showForm, setShowForm] = useState(false);
-  const [type, setType] = useState<"verbal"|"written"|"final">("verbal");
+  const [type, setType] = useState<WarningKind>("verbal");
   const [reason, setReason] = useState("");
   const [note, setNote] = useState("");
 
@@ -1782,13 +1826,18 @@ function WarningsTab({ traineeCode, agentName }: { traineeCode: string; agentNam
     onError: (e) => toast.error(e.message),
   });
 
-  const TYPE_CONFIG = {
+  // AP-13: the Warnings page also issues investigations and deductions. This tab knew three types only and
+  // crashed on the other two — every type has a label now, and an unknown one falls back instead of breaking.
+  const TYPE_CONFIG: Record<string, { label: string; color: string }> = {
     verbal:  { label: "Verbal Warning",  color: "bg-yellow-100 text-yellow-800 border-yellow-300" },
     written: { label: "Written Warning", color: "bg-orange-100 text-orange-800 border-orange-300" },
     final:   { label: "Final Warning",   color: "bg-red-100 text-red-800 border-red-300" },
+    investigation: { label: "Investigation", color: "bg-blue-100 text-blue-800 border-blue-300" },
+    deduction: { label: "Deduction", color: "bg-purple-100 text-purple-800 border-purple-300" },
   };
+  const typeOf = (t: string) => TYPE_CONFIG[t] ?? { label: t || "Warning", color: "bg-muted text-foreground border-border" };
 
-  type Warning = { id: number; warningType: "verbal"|"written"|"final"; reason: string; issuedBy: string | null; issuedAt: number; note: string | null };
+  type Warning = { id: number; warningType: string; reason: string; issuedBy: string | null; issuedAt: number; note: string | null };
 
   return (
     <div className="space-y-4">
@@ -1808,11 +1857,13 @@ function WarningsTab({ traineeCode, agentName }: { traineeCode: string; agentNam
           <p className="text-sm font-semibold text-red-800">Issue Warning to {agentName}</p>
           <div>
             <label className="text-xs font-medium text-muted-foreground block mb-1">Warning Type *</label>
-            <select value={type} onChange={e => setType(e.target.value as "verbal"|"written"|"final")}
+            <select value={type} onChange={e => setType(e.target.value as WarningKind)}
               className="w-full h-9 rounded-lg border px-2 text-sm bg-background">
               <option value="verbal">Verbal Warning</option>
               <option value="written">Written Warning</option>
               <option value="final">Final Warning</option>
+              <option value="investigation">Investigation</option>
+              <option value="deduction">Deduction</option>
             </select>
           </div>
           <div>
@@ -1848,16 +1899,16 @@ function WarningsTab({ traineeCode, agentName }: { traineeCode: string; agentNam
           <div key={w.id} className="rounded-xl border p-4 space-y-2">
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2 flex-wrap">
-                <span className={`text-xs font-semibold px-2.5 py-1 rounded-full border ${TYPE_CONFIG[w.warningType].color}`}>
-                  #{i + 1} {TYPE_CONFIG[w.warningType].label}
+                <span className={`text-xs font-semibold px-2.5 py-1 rounded-full border ${typeOf(w.warningType).color}`}>
+                  #{(warnings as Warning[]).length - i} {typeOf(w.warningType).label}
                 </span>
                 <span className="text-xs text-muted-foreground">{new Date(w.issuedAt).toLocaleDateString("en-EG", { dateStyle: "medium" })}</span>
                 {w.issuedBy && <span className="text-xs text-muted-foreground">by {w.issuedBy}</span>}
               </div>
-              <button onClick={() => { if (confirm("Delete this warning?")) del.mutate({ id: w.id }); }}
+              {canDelete && <button aria-label="Delete this warning" onClick={() => { if (confirm("Delete this warning?")) del.mutate({ id: w.id }); }}
                 className="text-muted-foreground hover:text-red-500 transition-colors shrink-0">
                 <Trash2 className="w-3.5 h-3.5" />
-              </button>
+              </button>}
             </div>
             <p className="text-sm">{w.reason}</p>
             {w.note && <p className="text-xs text-muted-foreground italic">Note: {w.note}</p>}
