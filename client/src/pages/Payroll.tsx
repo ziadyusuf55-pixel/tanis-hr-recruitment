@@ -42,6 +42,9 @@ type ParsedRow = {
   attendanceDetail?: string;
 };
 
+/** Batch 51: the default team's name on the Payroll page (the same team Operations calls Tanis). */
+const PAYROLL_DEFAULT_TEAM = "Tanis";
+
 type StatusRecord = {
   id: number;
   crdts: string | null;
@@ -178,6 +181,10 @@ export default function PayrollPage() {
   // Client filter data
   const { data: campaignsList = [] } = trpc.campaigns.list.useQuery();
   const { data: clientsList = [] } = trpc.clients.list.useQuery();
+  // Batch 51 (owner request 27 Nov 2026): one salary upload covers every team — the page tells them apart.
+  const { data: teamsList = [] } = trpc.teams.list.useQuery();
+  // Leavers included: someone paid their last salary after leaving still belongs to the team they were in.
+  const { data: everyone = [] } = trpc.workforce.list.useQuery({ includeFormer: true });
   const statusBadge = (status: string | null | undefined) => {
     if (!status || status === "active") return null;
     const cfg: Record<string, { label: string; color: string; bg: string }> = {
@@ -234,6 +241,8 @@ export default function PayrollPage() {
   // Status tab
   const [statusMonth, setStatusMonth] = useState<string>(() => payrollWorkingMonth()); // Batch 10 (FIN-22): same default on every tab
   const [payrollClientFilter, setPayrollClientFilter] = useState<number | "all">("all");
+  /** "all" = every team · "none" = the default team (Tanis) · "unmatched" = rows with no employee record · a team id. */
+  const [payrollTeamFilter, setPayrollTeamFilter] = useState<number | "all" | "none" | "unmatched">("all");
   const [expandedRow, setExpandedRow] = useState<number | null>(null);
   const [editingRow, setEditingRow] = useState<number | null>(null);
   const [editingPaidAt, setEditingPaidAt] = useState<number | null>(null);
@@ -441,7 +450,9 @@ export default function PayrollPage() {
   };
 
   function exportStatusCSV() {
-    const rows = (statusRecords as StatusRecord[]).map(r => ({
+    // Batch 51: the file follows the team picked on screen and names each person's team.
+    const rows = records.map(r => ({
+      Team: sanitizeCell(teamLabel(teamKeyOf(r))),
       CRDTS: sanitizeCell(r.crdts),
       "Agent Code": sanitizeCell(r.agentCode),
       Alias: sanitizeCell(r.alias),
@@ -465,7 +476,7 @@ export default function PayrollPage() {
     const ws = XLSX.utils.json_to_sheet(rows);
     const wb2 = XLSX.utils.book_new();
     XLSX.utils.book_append_sheet(wb2, ws, "Payroll Status");
-    XLSX.writeFile(wb2, `payroll_status_${statusMonth}.xlsx`);
+    XLSX.writeFile(wb2, `payroll_status_${statusMonth}${shownTeam === "all" ? "" : "_" + teamLabel(shownTeam).replace(/[^A-Za-z0-9]+/g, "-")}.xlsx`);
   }
 
   // Build traineeCode → clientId lookup for client filter
@@ -483,12 +494,42 @@ export default function PayrollPage() {
   })();
 
   const allRecords = statusRecords as StatusRecord[];
-  const records = payrollClientFilter === "all"
+  const clientRecords = payrollClientFilter === "all"
     ? allRecords
     : allRecords.filter(r => {
         const clientId = r.traineeCode ? tcToClientId.get(r.traineeCode) : undefined;
         return clientId === payrollClientFilter;
       });
+
+  // Batch 51: which team each salary row belongs to — the employee's team today. No team (or a team that has been
+  // switched off) is the default team, Tanis. A row that matches no employee record is shown apart, never guessed.
+  type PayTeam = { id: number; name: string; clientId?: number | null; isActive?: boolean | null };
+  const activeTeams = (teamsList as PayTeam[]).filter(t => t.isActive);
+  const teamNameById = new Map(activeTeams.map(t => [t.id, t.name]));
+  const tcToTeamId = new Map((everyone as Array<{ traineeCode: string; teamId?: number | null }>).filter(a => a.traineeCode).map(a => [a.traineeCode, a.teamId ?? null]));
+  const teamKeyOf = (r: StatusRecord): number | "none" | "unmatched" => {
+    if (!r.traineeCode || !tcToTeamId.has(r.traineeCode)) return "unmatched";
+    const id = tcToTeamId.get(r.traineeCode);
+    return id != null && teamNameById.has(id) ? id : "none";
+  };
+  const teamLabel = (key: number | "none" | "unmatched") => key === "none" ? PAYROLL_DEFAULT_TEAM : key === "unmatched" ? "No employee record" : (teamNameById.get(key) ?? PAYROLL_DEFAULT_TEAM);
+  const teamBreakdown = (() => {
+    const by = new Map<number | "none" | "unmatched", { key: number | "none" | "unmatched"; people: number; total: number; paid: number }>();
+    for (const r of clientRecords) {
+      const key = teamKeyOf(r);
+      const row = by.get(key) ?? { key, people: 0, total: 0, paid: 0 };
+      const total = finalPay(r, r.adjustments ?? []);
+      const paidAmount = n((r as Record<string, unknown>).amountPaid as string | undefined);
+      row.people += 1; row.total += total; row.paid += paidAmount > 0 ? paidAmount : r.paymentStatus === "paid" ? total : 0;
+      by.set(key, row);
+    }
+    const order = (k: number | "none" | "unmatched") => k === "none" ? 0 : k === "unmatched" ? 2 : 1;
+    return Array.from(by.values()).sort((a, b) => order(a.key) - order(b.key) || teamLabel(a.key).localeCompare(teamLabel(b.key)));
+  })();
+  const hasTeams = teamBreakdown.some(t => typeof t.key === "number");
+  // A team picked earlier that has no rows under the current client / month falls back to "all".
+  const shownTeam = payrollTeamFilter !== "all" && teamBreakdown.some(t => t.key === payrollTeamFilter) ? payrollTeamFilter : "all";
+  const records = shownTeam === "all" ? clientRecords : clientRecords.filter(r => teamKeyOf(r) === shownTeam);
 
   // Net manual adjustment for a record: + bonuses − deductions.
   const adjNet = (r: StatusRecord) => sumAdjustments(r.adjustments ?? []);
@@ -625,6 +666,45 @@ export default function PayrollPage() {
             </div>
           )}
 
+          {/* Batch 51: teams told apart — pick one to see only its salaries; the totals below follow the pick. */}
+          {hasTeams && (
+            <div className="rounded-xl border bg-card p-3 space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs font-semibold text-muted-foreground mr-1">Team</span>
+                <button type="button" aria-pressed={shownTeam === "all"} onClick={() => setPayrollTeamFilter("all")}
+                  className={`px-3 py-1 rounded-full text-xs font-medium border transition-all ${shownTeam === "all" ? "bg-primary text-primary-foreground border-primary" : "border-border text-muted-foreground hover:text-foreground"}`}>
+                  All teams · {clientRecords.length}
+                </button>
+                {teamBreakdown.map(t => (
+                  <button key={String(t.key)} type="button" aria-pressed={shownTeam === t.key} onClick={() => setPayrollTeamFilter(t.key)}
+                    className={`px-3 py-1 rounded-full text-xs font-medium border transition-all ${shownTeam === t.key ? "bg-primary text-primary-foreground border-primary" : t.key === "unmatched" ? "border-amber-300 text-amber-700 hover:bg-amber-50" : "border-border text-muted-foreground hover:text-foreground"}`}>
+                    {teamLabel(t.key)} · {t.people}
+                  </button>
+                ))}
+              </div>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs">
+                  <thead><tr className="text-left text-muted-foreground border-b">
+                    <th className="py-1.5 pr-3 font-medium">Team</th><th className="py-1.5 px-3 font-medium text-right">People</th>
+                    <th className="py-1.5 px-3 font-medium text-right">Total to pay</th><th className="py-1.5 px-3 font-medium text-right">Paid</th><th className="py-1.5 pl-3 font-medium text-right">Still to pay</th>
+                  </tr></thead>
+                  <tbody>
+                    {teamBreakdown.map(t => (
+                      <tr key={String(t.key)} className={`border-b last:border-0 cursor-pointer hover:bg-muted/40 ${shownTeam === t.key ? "bg-primary/5 font-semibold" : ""}`} onClick={() => setPayrollTeamFilter(shownTeam === t.key ? "all" : t.key)}>
+                        <td className="py-1.5 pr-3">{teamLabel(t.key)}</td>
+                        <td className="py-1.5 px-3 text-right tabular-nums">{t.people}</td>
+                        <td className="py-1.5 px-3 text-right tabular-nums">{fmtEGP(t.total)}</td>
+                        <td className="py-1.5 px-3 text-right tabular-nums text-emerald-600">{fmtEGP(t.paid)}</td>
+                        <td className="py-1.5 pl-3 text-right tabular-nums">{fmtEGP(Math.max(0, t.total - t.paid))}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <p className="text-[11px] text-muted-foreground">A person's team is the one they are in today (Operations → team boxes). {PAYROLL_DEFAULT_TEAM} is everyone not placed in another team.{teamBreakdown.some(t => t.key === "unmatched") ? " \"No employee record\" rows came from the file but match nobody in the Hub — check their ID." : ""}</p>
+            </div>
+          )}
+
           {/* Month picker */}
           <div className="flex items-center justify-between flex-wrap gap-3">
             <div className="flex items-center gap-3">
@@ -738,7 +818,9 @@ export default function PayrollPage() {
                               </button>
                             </td>
                             <td className="px-4 py-3 font-mono font-medium">{r.crdts ?? "—"}</td>
-                            <td className="px-4 py-3">{r.fullName ?? "—"}</td>
+                            <td className="px-4 py-3">{r.fullName ?? "—"}
+                              {hasTeams && <span className={`ml-2 text-[10px] font-medium rounded-full px-1.5 py-0.5 whitespace-nowrap ${teamKeyOf(r) === "unmatched" ? "bg-amber-100 text-amber-800" : "bg-muted text-muted-foreground"}`}>{teamLabel(teamKeyOf(r))}</span>}
+                            </td>
                             <td className="px-4 py-3">
                               <div className="flex items-center gap-1.5 flex-wrap">
                                 <span>{r.alias?.replace(/\s*\(\d+\)$/, "") || (() => { const a = (allForDisplay as Array<Record<string,unknown>>).find(x => x.crdts === r.crdts || x.traineeCode === r.agentCode); return a ? String(a.alias ?? a.fullName ?? "") : ""; })() || r.agentCode || "—"}</span>

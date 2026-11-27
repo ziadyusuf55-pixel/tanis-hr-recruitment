@@ -276,7 +276,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "teams.create": ["/operations"],
   "teams.defaultSettings": ["/operations"],
   "teams.delete": ["/operations"],
-  "teams.list": ["/operations","/training"],
+  "teams.list": ["/operations","/payroll","/training"],
   "teams.saveDefaultSettings": ["/operations"],
   "teams.update": ["/operations"],
   "timeTracking.adminClockOut": ["/time-tracking"],
