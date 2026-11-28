@@ -46,6 +46,11 @@ type ParsedRow = {
 const PAYROLL_DEFAULT_TEAM = "Tanis";
 
 type StatusRecord = {
+  /** Batch 52: the alias and dialer number of the person the row belongs to, and whether the row was saved with a
+   *  number that person no longer holds. Shown instead of guessing from the row's own CRDTS. */
+  ownerAlias?: string | null;
+  ownerCrdts?: string | null;
+  staleCrdts?: boolean;
   id: number;
   crdts: string | null;
   alias: string | null;
@@ -666,6 +671,20 @@ export default function PayrollPage() {
             </div>
           )}
 
+          {/* Batch 52 (owner rule 28 Nov 2026): anything unusual is said out loud, not left for someone to notice. */}
+          {(() => {
+            const stale = clientRecords.filter(r => r.staleCrdts);
+            const nobody = clientRecords.filter(r => (r as { unknownAgent?: boolean }).unknownAgent);
+            if (!stale.length && !nobody.length) return null;
+            return (
+              <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 text-amber-900 p-3 text-xs space-y-1">
+                <p className="font-semibold text-sm">Check before paying</p>
+                {nobody.length > 0 && <p>{nobody.length} row{nobody.length === 1 ? "" : "s"} match{nobody.length === 1 ? "es" : ""} no employee in the Hub ({nobody.slice(0, 5).map(r => r.crdts || r.agentCode || `#${r.id}`).join(", ")}{nobody.length > 5 ? "…" : ""}). Nobody is named on them — check the ID in the file.</p>}
+                {stale.length > 0 && <p>{stale.length} row{stale.length === 1 ? " was" : "s were"} saved under a CRDTS the person no longer holds ({stale.slice(0, 5).map(r => `${r.fullName ?? "?"} · ${r.crdts}`).join(", ")}{stale.length > 5 ? "…" : ""}). The amounts are theirs; only the old number is out of date.</p>}
+              </div>
+            );
+          })()}
+
           {/* Batch 51: teams told apart — pick one to see only its salaries; the totals below follow the pick. */}
           {hasTeams && (
             <div className="rounded-xl border bg-card p-3 space-y-2">
@@ -817,14 +836,15 @@ export default function PayrollPage() {
                                 {expandedRow === r.id ? <ChevronUp className="h-4 w-4" /> : <ChevronDown className="h-4 w-4" />}
                               </button>
                             </td>
-                            <td className="px-4 py-3 font-mono font-medium">{r.crdts ?? "—"}</td>
+                            <td className="px-4 py-3 font-mono font-medium">{r.staleCrdts ? (r.ownerCrdts ?? "—") : (r.crdts ?? "—")}</td>
                             <td className="px-4 py-3">{r.fullName ?? "—"}
                               {hasTeams && <span className={`ml-2 text-[10px] font-medium rounded-full px-1.5 py-0.5 whitespace-nowrap ${teamKeyOf(r) === "unmatched" ? "bg-amber-100 text-amber-800" : "bg-muted text-muted-foreground"}`}>{teamLabel(teamKeyOf(r))}</span>}
                             </td>
                             <td className="px-4 py-3">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                <span>{r.alias?.replace(/\s*\(\d+\)$/, "") || (() => { const a = (allForDisplay as Array<Record<string,unknown>>).find(x => x.crdts === r.crdts || x.traineeCode === r.agentCode); return a ? String(a.alias ?? a.fullName ?? "") : ""; })() || r.agentCode || "—"}</span>
-                        {statusBadge((allForDisplay as Array<Record<string,unknown>>).find(x => x.crdts === r.crdts || x.traineeCode === r.agentCode)?.agentStatus as string | null)}
+                                {/* Batch 52: the alias is the row's own (from the file) or its owner's — never looked up by an empty CRDTS. */}
+                                <span>{r.alias?.replace(/\s*\(\d+\)$/, "") || r.ownerAlias || "—"}</span>
+                                {r.staleCrdts && <span title={`This row was saved under CRDTS ${r.crdts}. ${r.fullName ?? "This person"} no longer holds that number, so the row is shown under its owner.`} className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium bg-amber-100 text-amber-800 border border-amber-200">Saved under old CRDTS {r.crdts}</span>}
                                 {r.agentCode && r.alias && <span className="text-xs text-muted-foreground font-mono">{r.agentCode}</span>}
                                 {r.agentStatus === "resigned" && <span className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium bg-orange-100 text-orange-700 border border-orange-200">Resigned</span>}
                                 {r.agentStatus === "terminated" && <span className="inline-flex items-center rounded-full px-1.5 py-0.5 text-[10px] font-medium bg-red-100 text-red-700 border border-red-200">Terminated</span>}

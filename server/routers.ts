@@ -542,6 +542,38 @@ const authRouter = router({
     const visible = await hideManagementPayRows(ctx.user.role, rows.map(r => ({ ...r, workforceAgentId: r.id })));
     return visible.map(r => ({ traineeCode: r.traineeCode, fullName: r.fullName, campaignName: r.campaignName }));
   }),
+  /**
+   * Batch 52 (owner request 28 Nov 2026): everyone Manual Entry is for, for one month, with what has been entered —
+   * so the people still WAITING for an entry are in front of you, not only the ones already done.
+   * People who have left are listed only when they have a row that month.
+   */
+  manualPayrollMonth: staffProcedure
+    .input(z.object({ month: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/) }))
+    .query(async ({ ctx, input }) => {
+      if (!["owner", "admin", "hr", "finance"].includes(ctx.user.role)) throw new TRPCError({ code: "FORBIDDEN", message: "Not authorised for manual payroll" });
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { manualPayrollCandidates } = await import("./manualPayrollEligibility");
+      const { hideManagementPayRows } = await import("./db");
+      const { payrollRecords, workforceAgents } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const people = await hideManagementPayRows(ctx.user.role, (await manualPayrollCandidates(db)).map(r => ({ ...r, workforceAgentId: r.id })));
+      const [rows, statuses] = await Promise.all([
+        db.select({ id: payrollRecords.id, workforceAgentId: payrollRecords.workforceAgentId, agentCode: payrollRecords.agentCode, netPay: payrollRecords.netPay, commissionEgp: payrollRecords.commissionEgp, paymentStatus: payrollRecords.paymentStatus }).from(payrollRecords).where(eq(payrollRecords.month, input.month)),
+        db.select({ id: workforceAgents.id, agentStatus: workforceAgents.agentStatus }).from(workforceAgents),
+      ]);
+      const statusOf = new Map(statuses.map(s => [s.id, s.agentStatus]));
+      const list = people.map(p => {
+        const row = rows.find(r => r.workforceAgentId === p.id) ?? rows.find(r => r.workforceAgentId == null && r.agentCode === p.traineeCode) ?? null;
+        const agentStatus = statusOf.get(p.id) ?? null;
+        return {
+          traineeCode: p.traineeCode, fullName: p.fullName, campaignName: p.campaignName, clientName: p.clientName, agentStatus,
+          hasLeft: ["resigned", "terminated", "blacklisted"].includes(String(agentStatus ?? "")),
+          entry: row ? { id: row.id, netPay: row.netPay, commissionEgp: row.commissionEgp, paymentStatus: row.paymentStatus } : null,
+        };
+      }).filter(p => p.entry || !p.hasLeft);
+      return { month: input.month, people: list, entered: list.filter(p => p.entry).length, waiting: list.filter(p => !p.entry).length };
+    }),
   /** Batch 24: manual payroll entry for campaigns with manualPayroll flag. */
   createManualPayrollRecord: roleProcedure("hr", "finance")
     .input(z.object({
@@ -590,7 +622,9 @@ const authRouter = router({
         agentCode: input.agentCode,
         workforceAgentId: _mpRow.waId, // A04: owner id, so adjustments and payments follow the person
         candidateId: _mpRow?.waCandidateId ?? null,
-        crdts: _mpRow?.waCrdts ?? null,
+        // Batch 52: a hand-entered row is found by its owner. A dialer number is stamped on it only for an Apello
+        // agent — on anyone else it went stale the moment the number was given to the next agent.
+        crdts: (await import("./manualPayrollEligibility")).isFilePaidClient(_mpHit!.clientName) ? (_mpRow?.waCrdts ?? null) : null,
         month: input.month,
         baseSalary: input.baseSalary,
         commissionEgp: input.commissionEgp,
@@ -3113,6 +3147,35 @@ const workforceRouter = router({
           console.error("[Notification] Failed to send campaign reassignment notification:", e);
         }
       }
+      // Batch 52 (owner decision 28 Nov 2026): only Apello agents hold a CRDTS. Anything unusual is returned as a
+      // warning for the screen to show — never silently done.
+      const warnings: string[] = [];
+      {
+        const dbc = await getDb();
+        if (dbc) {
+          const rules = await import("./crdtsRules");
+          const r = rest as Record<string, unknown>;
+          const before = _before as { id: number; crdts?: string | null; campaignId?: number | null; fullName?: string | null };
+          const nextCampaignId = (r.campaignId !== undefined ? r.campaignId : before.campaignId) as number | null | undefined;
+          const campaignChanged = r.campaignId !== undefined && r.campaignId !== before.campaignId;
+          const oldCrdts = String(before.crdts ?? "").trim();
+          const typed = typeof r.crdts === "string" ? r.crdts.trim() : "";
+          const { allowed, clientName } = await rules.crdtsAllowedForCampaign(dbc, nextCampaignId);
+          if (typed && typed !== oldCrdts) {
+            if (allowed === "no") throw new TRPCError({ code: "BAD_REQUEST", message: `Only Apello agents have a CRDTS. ${before.fullName ?? traineeCode} is on ${clientName} — leave CRDTS empty.` });
+            const holder = await rules.crdtsHolder(dbc, typed, before.id);
+            if (holder) throw new TRPCError({ code: "CONFLICT", message: `CRDTS ${typed} is held by ${holder.fullName ?? holder.traineeCode} (${holder.traineeCode}). Clear it from them first.` });
+            const history = await rules.crdtsHistoryWarning(dbc, typed, before.id, before.fullName ?? null);
+            if (history) warnings.push(history);
+            if (allowed === "unknown") warnings.push(`This agent's campaign has no client set, so the Hub could not check that a CRDTS is allowed here. Set the campaign's client in Operations.`);
+          } else if (campaignChanged && allowed === "no" && oldCrdts && (r.crdts === undefined || typed === oldCrdts)) {
+            // (a form that resends the same number with the campaign change counts as "not changed")
+            // Moved to a client that does not use the dialer: the number is released so it can be given to someone else.
+            r.crdts = null;
+            warnings.push(`CRDTS ${oldCrdts} was removed from ${before.fullName ?? traineeCode}: only Apello agents have one, and they are now on ${clientName}. The number is free to give to another agent.`);
+          }
+        }
+      }
       const result = await updateWorkforceAgent(traineeCode, rest);
       // Batch 6 item 14: before/after of exactly the fields that changed.
       const _changed = Object.keys(rest).filter(k => (rest as Record<string, unknown>)[k] !== undefined);
@@ -3138,7 +3201,8 @@ const workforceRouter = router({
           }
         }
       } catch (e) { console.error("[AssignmentHistory] Failed to log:", e); }
-      return result;
+      // Batch 52: warnings travel back to the screen. With none, the reply is unchanged.
+      return warnings.length ? { warnings } : result;
     }),
   // Batch 11 (ASSIGN-01): query assignment history for an agent
   assignmentHistory: staffProcedure
@@ -9826,9 +9890,24 @@ const exitRouter = router({
           }
         }
       }
+      // Batch 52: only Apello agents hold a CRDTS — a transfer to any other client releases the number.
+      const transferWarnings: string[] = [];
+      let releaseCrdts = false;
+      {
+        const dbc = await getDb();
+        const oldCrdts = String(moving.crdts ?? "").trim();
+        if (dbc && oldCrdts && moving.campaignId !== input.campaignId) {
+          const { allowed, clientName } = await (await import("./crdtsRules")).crdtsAllowedForCampaign(dbc, input.campaignId);
+          if (allowed === "no") {
+            releaseCrdts = true;
+            transferWarnings.push(`CRDTS ${oldCrdts} was removed from ${moving.fullName}: only Apello agents have one, and they are now on ${clientName}. The number is free to give to another agent.`);
+          }
+        }
+      }
       await updateWorkforceAgent(input.traineeCode, {
         campaignId: input.campaignId,
         jobTitle: targetPositionBased ? input.jobTitle!.trim() : "",
+        ...(releaseCrdts ? { crdts: null as unknown as string } : {}),
       });
       // Keep presence in step so the directory shows the new campaign immediately.
       const db = await getDb();
@@ -9846,8 +9925,8 @@ const exitRouter = router({
           await db.insert(assignmentHistory).values({ traineeCode: input.traineeCode, changeType: "campaign", previousValue: previous, newValue: target.name ?? String(input.campaignId), changedBy: ctx.user?.name ?? ctx.user?.email ?? "HR", changedAt: Date.now() });
         } catch (e) { console.error("[AssignmentHistory] transfer not logged:", e); }
       }
-      await auditEntry(ctx.user, "transfer_campaign", "agent", input.traineeCode, JSON.stringify({ campaignId: input.campaignId, jobTitle: input.jobTitle }), { before: { campaignId: moving.campaignId ?? null } });
-      return { ok: true };
+      await auditEntry(ctx.user, "transfer_campaign", "agent", input.traineeCode, JSON.stringify({ campaignId: input.campaignId, jobTitle: input.jobTitle }), { before: { campaignId: moving.campaignId ?? null, ...(releaseCrdts ? { crdts: moving.crdts ?? null } : {}) } });
+      return { ok: true, warnings: transferWarnings };
     }),
 });
 

@@ -3194,7 +3194,7 @@ export async function getPayrollStatusPage(month: string) {
   // so "114070" finds the agent stored as "114063,114070". F19: roster fetched ONCE and indexed.
   // Audit 18 Nov 2026 (A04): the WHOLE roster — rows with no CRDTS (manual / management payroll) are matched by
   // owner id or staff code, and used to show with no name on this page.
-  const rosterAll = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts, traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus, fullName: workforceAgents.fullName })
+  const rosterAll = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts, traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus, fullName: workforceAgents.fullName, alias: workforceAgents.alias })
     .from(workforceAgents);
   const roster = rosterAll.filter(a => !!String(a.crdts ?? "").trim());
   const agentByWid = new Map(rosterAll.map(a => [a.id, a]));
@@ -3246,6 +3246,12 @@ export async function getPayrollStatusPage(month: string) {
     const agent = (wid != null ? agentByWid.get(wid) : own.map(id => agentById.get(id)).find(Boolean))
       ?? (!own.length && r0.agentCode ? agentByCode.get(r0.agentCode) : undefined) ?? null;
     const r = { ...r0, traineeCode: agent?.traineeCode ?? null, agentStatus: agent?.agentStatus ?? null, fullName: agent?.fullName ?? null };
+    // Batch 52 (owner report 28 Nov 2026): the alias and dialer number SHOWN on a row come from the person the row
+    // belongs to. The page used to look them up by the row's CRDTS, and for a row with no CRDTS that matched the
+    // first person in the roster who had none — so five people showed someone else's alias and "Terminated".
+    const ownerCrdtsIds = crdtsCandidates(String(agent?.crdts ?? ""));
+    /** The row was saved with a dialer number its owner no longer holds (they changed client, or it was reassigned). */
+    const staleCrdts = wid != null && !!agent && own.length > 0 && !own.some(id => ownerCrdtsIds.includes(id));
     // ONE widening rule — identical to getPayrollRecordWithAdjustments / mark-paid math.
     const identity = widenCrdtsAgainst(String(r0.crdts ?? ""), rosterCrdtsList);
     const seen = new Set<number>();
@@ -3264,7 +3270,8 @@ export async function getPayrollStatusPage(month: string) {
     const advances = (r.traineeCode ? advByCode.get(r.traineeCode) : undefined) ?? [];
     const commSeen = new Set<number>();
     let commissionOnFileEgp = 0;
-    for (const k of [...own, ...(r.traineeCode ? [r.traineeCode] : []), ...(r0.agentCode ? [r0.agentCode] : [])]) {
+    // An owned row follows its OWNER's current number — a stale stored number would pull in whoever holds it now.
+    for (const k of [...(staleCrdts ? ownerCrdtsIds : own), ...(r.traineeCode ? [r.traineeCode] : []), ...(r0.agentCode ? [r0.agentCode] : [])]) {
       for (const c of commByKey.get(k) ?? []) { if (!commSeen.has(c.id)) { commSeen.add(c.id); commissionOnFileEgp += Number(c.commissionEgp ?? 0) || 0; } }
     }
     return {
@@ -3273,6 +3280,9 @@ export async function getPayrollStatusPage(month: string) {
       commissionOnFile: commSeen.size > 0,
       /** No agent in the roster holds this row's number / staff code — shown as an alarm on the Payroll page. */
       unknownAgent: !agent,
+      ownerAlias: (agent as { alias?: string | null } | null)?.alias ?? null,
+      ownerCrdts: agent ? (String(agent.crdts ?? "").trim() || null) : null,
+      staleCrdts,
       // Classified on the row's STORED identity (owner id, staff code, dialer number) — never on an inferred
       // current holder of the number, which would let an ordinary agent's id mask a management staff code.
       // A legacy row that merely DISPLAYS as a management person is treated as management too.

@@ -129,8 +129,9 @@ export default function AgentProfilePage() {
 
 
   const transferCampaign = trpc.exit.transferCampaign.useMutation({
-    onSuccess: () => {
+    onSuccess: (res) => {
       toast.success("Agent transferred successfully");
+      for (const w of (res?.warnings ?? [])) toast.warning(w, { duration: Infinity, closeButton: true }); // Batch 52
       setTransferDialog(false);
       setTransferClientId(null);
       setTransferCampaignId(null);
@@ -259,7 +260,10 @@ export default function AgentProfilePage() {
   }>({ teamLeader: "", nestingStatus: "active", shiftHours: "", jobTitle: "" });
 
   const updateAgent = trpc.workforce.update.useMutation({
-    onSuccess: () => { refetch(); toast.success("Agent info updated"); setEditDialog(false); },
+    onSuccess: (res) => {
+      refetch(); toast.success("Agent info updated"); setEditDialog(false);
+      for (const w of ((res as { warnings?: string[] } | undefined)?.warnings ?? [])) toast.warning(w, { duration: Infinity, closeButton: true }); // Batch 52
+    },
     onError: (e) => toast.error(e.message),
   });
 

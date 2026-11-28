@@ -42,7 +42,8 @@ describe("Batch 27 manual payroll server safeguards", () => {
     it(`${role} can save an eligible agent and server ignores arbitrary submitted net`, async () => {
       await expect(caller(role).auth.createManualPayrollRecord(entry)).resolves.toEqual({ ok: true });
       expect(stored).toHaveBeenCalledWith(expect.objectContaining({
-        agentCode: "T-TEST", candidateId: 7, crdts: "114000", netPay: "10250.00", commissionEgp: "1200.00",
+        // Batch 52: a hand-entered row of a non-Apello agent carries NO dialer number (it went stale on reassignment).
+        agentCode: "T-TEST", candidateId: 7, crdts: null, netPay: "10250.00", commissionEgp: "1200.00",
       }));
     });
   }

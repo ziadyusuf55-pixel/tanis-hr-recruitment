@@ -71,6 +71,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "auth.listHrPayAccess": ["/management-profiles"],
   "auth.listManagementPayrollStaff": ["/payroll"],
   "auth.listManualPayrollAgents": ["/payroll"],
+  "auth.manualPayrollMonth": ["/payroll"],
   "auth.removeUser": ["/settings"],
   "auth.setHrPayAccess": ["/management-profiles"],
   "auth.setUserRole": ["/settings"],

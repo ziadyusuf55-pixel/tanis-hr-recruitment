@@ -20,6 +20,9 @@ export function ManualPayrollEntry() {
   const [totalDeductions, setTotalDeductions] = useState("0");
   const [notes, setNotes] = useState("");
   const { data: agents = [], isLoading, error, refetch } = trpc.auth.listManualPayrollAgents.useQuery();
+  // Batch 52 (owner request 28 Nov 2026): everyone this form is for, for the chosen month — who is done, who is waiting.
+  const [show, setShow] = useState<"waiting" | "entered" | "all">("waiting");
+  const overview = trpc.auth.manualPayrollMonth.useQuery({ month }, { enabled: /^\d{4}-(0[1-9]|1[0-2])$/.test(month) });
   const netPay = calcNet({ baseSalary, coachingBonus, totalDeductions });
   const totalPay = finalPay({ netPay, commissionEgp });
   const eligible = agents.some(agent => agent.traineeCode === agentCode);
@@ -34,6 +37,7 @@ export function ManualPayrollEntry() {
       setAgentCode(""); setBaseSalary(""); setCoachingBonus("0");
       setCommissionEgp("0"); setTotalDeductions("0"); setNotes("");
       void utils.payrollV2.invalidate();
+      void utils.auth.manualPayrollMonth.invalidate();
     },
     onError: error => toast.error(error.message),
   });
@@ -41,6 +45,7 @@ export function ManualPayrollEntry() {
   const inputClass = "w-full border border-input bg-background text-foreground rounded-md px-3 py-2 text-sm mt-1";
 
   return (
+    <div className="space-y-4">
     <Card>
       <CardHeader className="pb-3">
         <CardTitle className="text-base">Manual Payroll Entry</CardTitle>
@@ -94,5 +99,55 @@ export function ManualPayrollEntry() {
         </fieldset>
       </CardContent>
     </Card>
+    <Card>
+      <CardHeader className="pb-3">
+        <CardTitle className="text-base">Everyone for {month}</CardTitle>
+        <p className="text-xs text-muted-foreground">Every agent who is entered by hand, and whether their {month} pay is in yet. People who have left appear only if they have a row this month.</p>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <QueryError error={overview.error} onRetry={() => overview.refetch()} />
+        {overview.isLoading && <p className="text-sm text-muted-foreground">Loading…</p>}
+        {overview.data && (
+          <>
+            <div className="flex flex-wrap items-center gap-2">
+              {([["waiting", `Waiting · ${overview.data.waiting}`], ["entered", `Entered · ${overview.data.entered}`], ["all", `All · ${overview.data.people.length}`]] as const).map(([id, label]) => (
+                <button key={id} type="button" aria-pressed={show === id} onClick={() => setShow(id)}
+                  className={`px-3 py-1 rounded-full text-xs font-medium border ${show === id ? "bg-primary text-primary-foreground border-primary" : "border-border text-muted-foreground hover:text-foreground"}`}>{label}</button>
+              ))}
+            </div>
+            {overview.data.waiting > 0 && <p role="status" className="text-xs rounded-md border border-amber-300 bg-amber-50 text-amber-900 px-3 py-2">{overview.data.waiting} {overview.data.waiting === 1 ? "person has" : "people have"} no pay entered for {month} yet. They will not appear on Payment Status until you enter them here.</p>}
+            {(() => {
+              const list = overview.data.people.filter(p => show === "all" || (show === "entered" ? !!p.entry : !p.entry));
+              if (list.length === 0) return <p className="text-sm text-muted-foreground">{show === "waiting" ? `Everyone has been entered for ${month}.` : "Nobody here."}</p>;
+              return (
+                <div className="overflow-x-auto rounded-lg border">
+                  <table className="w-full text-sm">
+                    <thead><tr className="text-left text-xs text-muted-foreground border-b bg-muted/40">
+                      <th className="px-3 py-2 font-medium">Agent</th><th className="px-3 py-2 font-medium">Client · campaign</th>
+                      <th className="px-3 py-2 font-medium text-right">Total pay</th><th className="px-3 py-2 font-medium">Status</th><th className="px-3 py-2" />
+                    </tr></thead>
+                    <tbody>
+                      {list.map(p => (
+                        <tr key={p.traineeCode} className="border-b last:border-0">
+                          <td className="px-3 py-2"><span className="font-medium">{p.fullName || p.traineeCode}</span> <span className="text-xs text-muted-foreground">{p.traineeCode}</span>
+                            {p.hasLeft && <span className="ml-1.5 text-[10px] rounded-full px-1.5 py-0.5 bg-red-100 text-red-700 capitalize">{p.agentStatus}</span>}</td>
+                          <td className="px-3 py-2 text-xs text-muted-foreground">{[p.clientName, p.campaignName].filter(Boolean).join(" · ") || "No campaign"}</td>
+                          <td className="px-3 py-2 text-right tabular-nums">{p.entry ? `EGP ${finalPay({ netPay: p.entry.netPay ?? "0", commissionEgp: p.entry.commissionEgp ?? "0" }).toLocaleString("en-US", { maximumFractionDigits: 2 })}` : "—"}</td>
+                          <td className="px-3 py-2">{p.entry
+                            ? <span className={`text-[11px] rounded-full px-2 py-0.5 ${p.entry.paymentStatus === "paid" ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}`}>{p.entry.paymentStatus === "paid" ? "Entered · paid" : "Entered · pending"}</span>
+                            : <span className="text-[11px] rounded-full px-2 py-0.5 bg-muted text-muted-foreground">Not entered</span>}</td>
+                          <td className="px-3 py-2 text-right">{!p.entry && <Button type="button" size="sm" variant="outline" disabled={busy} onClick={() => { setAgentCode(p.traineeCode); window.scrollTo({ top: 0, behavior: "smooth" }); }}>Enter pay</Button>}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              );
+            })()}
+          </>
+        )}
+      </CardContent>
+    </Card>
+    </div>
   );
 }

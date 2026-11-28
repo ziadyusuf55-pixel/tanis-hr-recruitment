@@ -998,7 +998,11 @@ export default function Operations() {
     onError: (e) => toast.error(getErrorMessage(e)),
   });
   const updateAgent = trpc.workforce.update.useMutation({
-    onSuccess: () => { utils.workforce.list.invalidate(); toast.success("Agent updated"); setEditDialog(false); },
+    onSuccess: (res) => {
+      utils.workforce.list.invalidate(); toast.success("Agent updated"); setEditDialog(false);
+      // Batch 52: anything unusual the server did or noticed is shown, and stays until dismissed.
+      for (const w of ((res as { warnings?: string[] } | undefined)?.warnings ?? [])) toast.warning(w, { duration: Infinity, closeButton: true });
+    },
     onError: (e) => toast.error(getErrorMessage(e)),
   });
   // Batch 11 (AUX-01): mustLogAux toggle (admin only)

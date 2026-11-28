@@ -1,0 +1,49 @@
+/**
+ * Batch 52 (owner decision 28 Nov 2026) — who may hold a CRDTS (dialer number).
+ *
+ * ONLY agents of the file-paid client (Apello) have one. Everyone else is found by their staff code. A number that
+ * stays on someone who moved to another client gets handed to the next agent while the old person's rows still
+ * carry it — that is how two people got mixed up on the Payroll page.
+ *
+ * The rule is applied only when the campaign's client is KNOWN. A campaign with no client is left alone: nothing is
+ * refused and nothing is removed on a guess.
+ */
+import { eq } from "drizzle-orm";
+import { campaigns, clients, commissions, payrollRecords, workforceAgents } from "../drizzle/schema";
+import { isFilePaidClient } from "./manualPayrollEligibility";
+
+type Db = NonNullable<Awaited<ReturnType<typeof import("./db")["getDb"]>>>;
+const LEFT = ["resigned", "terminated", "blacklisted"];
+const ids = (crdts: string | null | undefined) => String(crdts ?? "").split(",").map(x => x.trim()).filter(Boolean);
+
+/** "yes" / "no" when the campaign's client is known; "unknown" when the campaign has no client. */
+export async function crdtsAllowedForCampaign(db: Db, campaignId: number | null | undefined): Promise<{ allowed: "yes" | "no" | "unknown"; clientName: string | null }> {
+  if (!campaignId) return { allowed: "unknown", clientName: null };
+  const [row] = await db.select({ clientName: clients.name }).from(campaigns).leftJoin(clients, eq(campaigns.clientId, clients.id)).where(eq(campaigns.id, campaignId)).limit(1);
+  if (!row?.clientName) return { allowed: "unknown", clientName: null };
+  return { allowed: isFilePaidClient(row.clientName) ? "yes" : "no", clientName: row.clientName };
+}
+
+/** Another person who is still employed and holds one of these numbers, or null. */
+export async function crdtsHolder(db: Db, crdts: string, exceptAgentId: number): Promise<{ fullName: string | null; traineeCode: string } | null> {
+  const wanted = new Set(ids(crdts));
+  if (!wanted.size) return null;
+  const roster = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts, fullName: workforceAgents.fullName, traineeCode: workforceAgents.traineeCode, agentStatus: workforceAgents.agentStatus }).from(workforceAgents);
+  const hit = roster.find(a => a.id !== exceptAgentId && !LEFT.includes(String(a.agentStatus ?? "")) && ids(a.crdts).some(x => wanted.has(x)));
+  return hit ? { fullName: hit.fullName, traineeCode: hit.traineeCode } : null;
+}
+
+/** Records already filed under this number that belong to somebody else — a reused number carries them along. */
+export async function crdtsHistoryWarning(db: Db, crdts: string, agentId: number, agentName: string | null): Promise<string | null> {
+  const wanted = ids(crdts);
+  if (!wanted.length) return null;
+  let payroll = 0, commission = 0;
+  for (const id of wanted) {
+    const p = await db.select({ id: payrollRecords.id, workforceAgentId: payrollRecords.workforceAgentId }).from(payrollRecords).where(eq(payrollRecords.crdts, id));
+    payroll += p.filter(r => r.workforceAgentId !== agentId).length;
+    try { commission += (await db.select({ id: commissions.id }).from(commissions).where(eq(commissions.crdts, id))).length; } catch { /* table absent on this env */ }
+  }
+  if (!payroll && !commission) return null;
+  const parts = [payroll && `${payroll} salary row${payroll === 1 ? "" : "s"}`, commission && `${commission} commission record${commission === 1 ? "" : "s"}`].filter(Boolean).join(" and ");
+  return `CRDTS ${wanted.join(", ")} was used before: ${parts} already exist under it. Check they are not shown as ${agentName || "this agent"}'s — salary rows stay with their owner, but commission and dialer figures follow the number.`;
+}
