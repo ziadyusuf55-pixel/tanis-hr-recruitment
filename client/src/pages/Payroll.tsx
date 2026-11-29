@@ -44,6 +44,8 @@ type ParsedRow = {
 
 /** Batch 51: the default team's name on the Payroll page (the same team Operations calls Tanis). */
 const PAYROLL_DEFAULT_TEAM = "Tanis";
+/** Batch 53: the fields the Edit Payroll Record box may change — exactly the ones the server accepts. */
+const PAYROLL_EDIT_FIELDS = ["baseSalary", "workingHours", "ot1x5Hours", "ot1x5Pay", "ot2xHours", "ot2xPay", "ot3xHours", "ot3xPay", "coachingBonus", "commissionEgp", "totalDeductions", "netPay"] as const;
 
 type StatusRecord = {
   /** Batch 52: the alias and dialer number of the person the row belongs to, and whether the row was saved with a
@@ -1318,7 +1320,10 @@ export default function PayrollPage() {
             <Button
               onClick={() => {
                 if (editingRow === null) return;
-                updateRecordMutation.mutate({ id: editingRow, lastKnownPaidAt: editingPaidAt ?? undefined, lastKnownRecordUpdatedAt: editingRecordUpdatedAt ?? null, data: editValues as { baseSalary?: string; workingHours?: string; ot1x5Hours?: string; ot1x5Pay?: string; ot2xHours?: string; ot2xPay?: string; ot3xHours?: string; ot3xPay?: string; coachingBonus?: string; commissionEgp?: string; totalDeductions?: string; netPay?: string; } });
+                // Batch 53 (owner report 29 Nov 2026): send only the editable fields, as text. A hand-entered row has
+                // no working hours or overtime (null), and sending null made every save of such a row fail.
+                const data = Object.fromEntries(PAYROLL_EDIT_FIELDS.map(k => [k, (editValues as Record<string, unknown>)[k] == null ? "" : String((editValues as Record<string, unknown>)[k])])) as Record<typeof PAYROLL_EDIT_FIELDS[number], string>;
+                updateRecordMutation.mutate({ id: editingRow, lastKnownPaidAt: editingPaidAt ?? undefined, lastKnownRecordUpdatedAt: editingRecordUpdatedAt ?? null, data });
               }}
               disabled={updateRecordMutation.isPending}
             >

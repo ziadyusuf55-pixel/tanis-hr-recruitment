@@ -4676,6 +4676,9 @@ export function inPickedTeam(agent: { teamId?: number | null }, picked: { teamId
   return true;
 }
 
+/** Batch 53: one editable payroll amount — text, or null/absent for "leave it empty / unchanged". */
+const payrollEditText = z.string().nullish().transform(v => v ?? undefined);
+
 const payrollV2Router = router({
   uploadPayrollV2: roleProcedure("finance", "hr", "manager")
     .input(z.object({
@@ -4827,19 +4830,20 @@ const payrollV2Router = router({
       id: z.number(),
       lastKnownPaidAt: z.number().nullable().optional(),
       lastKnownRecordUpdatedAt: z.number().nullable().optional(),
+      // Batch 53: an empty box may arrive as null (older screens sent the row's null straight back) — same as "".
       data: z.object({
-        baseSalary: z.string().optional(),
-        workingHours: z.string().optional(),
-        ot1x5Hours: z.string().optional(),
-        ot1x5Pay: z.string().optional(),
-        ot2xHours: z.string().optional(),
-        ot2xPay: z.string().optional(),
-        ot3xHours: z.string().optional(),
-        ot3xPay: z.string().optional(),
-        coachingBonus: z.string().optional(),
-        commissionEgp: z.string().optional(),
-        totalDeductions: z.string().optional(),
-        netPay: z.string().optional(),
+        baseSalary: payrollEditText,
+        workingHours: payrollEditText,
+        ot1x5Hours: payrollEditText,
+        ot1x5Pay: payrollEditText,
+        ot2xHours: payrollEditText,
+        ot2xPay: payrollEditText,
+        ot3xHours: payrollEditText,
+        ot3xPay: payrollEditText,
+        coachingBonus: payrollEditText,
+        commissionEgp: payrollEditText,
+        totalDeductions: payrollEditText,
+        netPay: payrollEditText,
       }),
     }))
     .mutation(async ({ ctx, input }) => {
