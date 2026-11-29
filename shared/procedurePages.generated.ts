@@ -240,6 +240,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "payrollV2.getMyStaffMonths": ["/my-profile"],
   "payrollV2.getMyStaffRecord": ["/my-profile"],
   "payrollV2.getStatusPage": ["/payroll"],
+  "payrollV2.moveToEmployee": ["/payroll"],
   "payrollV2.partialPay": ["/payroll"],
   "payrollV2.payRemaining": ["/payroll"],
   "payrollV2.setStatus": ["/payroll"],

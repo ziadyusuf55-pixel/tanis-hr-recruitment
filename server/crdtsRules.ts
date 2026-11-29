@@ -47,3 +47,43 @@ export async function crdtsHistoryWarning(db: Db, crdts: string, agentId: number
   const parts = [payroll && `${payroll} salary row${payroll === 1 ? "" : "s"}`, commission && `${commission} commission record${commission === 1 ? "" : "s"}`].filter(Boolean).join(" and ");
   return `CRDTS ${wanted.join(", ")} was used before: ${parts} already exist under it. Check they are not shown as ${agentName || "this agent"}'s — salary rows stay with their owner, but commission and dialer figures follow the number.`;
 }
+
+// ─── Batch 54 (owner report 29 Nov 2026) ─────────────────────────────────────────────────────────────────────
+// A salary was filed under the wrong person: one agent's CRDTS box held a NAME instead of the number, the number
+// was still on its previous holder, and the uploaded file (which said who it was for) was trusted by number alone.
+
+/** A CRDTS is one or more dialer numbers, separated by commas. Returns what is wrong, or null. */
+export function crdtsFormatProblem(crdts: string): string | null {
+  const text = crdts.trim();
+  if (!text) return null;
+  if (/^\d{3,12}(\s*,\s*\d{3,12})*$/.test(text)) return null;
+  return `"${text}" is not a CRDTS. A CRDTS is the dialer number — digits only (for two numbers: 114063, 114070).`;
+}
+
+/** The same alias, however it is written: "Evan (114098)", " evan ", "EVAN". */
+export function sameAlias(a: string | null | undefined, b: string | null | undefined): boolean {
+  const norm = (v: string | null | undefined) => String(v ?? "").replace(/\s*\(\d+\)\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
+  const x = norm(a), y = norm(b);
+  if (!x || !y) return true; // nothing to compare — not a mismatch
+  return x === y || x.startsWith(y + " ") || y.startsWith(x + " ");
+}
+
+export type AliasMismatch = { crdts: string; fileAlias: string; hubAlias: string; hubName: string | null; traineeCode: string };
+
+/** Rows of an uploaded file whose alias is NOT the alias of the person the Hub has on that number. */
+export function aliasMismatches(
+  rows: Array<{ crdts: string; alias?: string | null }>,
+  roster: Array<{ crdts: string | null; alias: string | null; fullName: string | null; traineeCode: string; agentStatus?: string | null }>,
+): AliasMismatch[] {
+  const holder = new Map<string, typeof roster[number]>();
+  // Someone still employed wins over a leaver who once had the number.
+  const ordered = [...roster].sort((a, b) => Number(LEFT.includes(String(a.agentStatus ?? ""))) - Number(LEFT.includes(String(b.agentStatus ?? ""))));
+  for (const a of ordered) for (const id of ids(a.crdts)) if (!holder.has(id)) holder.set(id, a);
+  const out: AliasMismatch[] = [];
+  for (const row of rows) {
+    const who = ids(row.crdts).map(id => holder.get(id)).find(Boolean);
+    if (!who || !row.alias || !who.alias) continue;
+    if (!sameAlias(row.alias, who.alias)) out.push({ crdts: row.crdts, fileAlias: String(row.alias).trim(), hubAlias: who.alias.trim(), hubName: who.fullName, traineeCode: who.traineeCode });
+  }
+  return out;
+}

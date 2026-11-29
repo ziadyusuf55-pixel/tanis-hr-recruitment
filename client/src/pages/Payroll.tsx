@@ -304,6 +304,25 @@ export default function PayrollPage() {
       setActiveTab("status");
       utils.payrollV2.getStatusPage.invalidate({ month: uploadMonth });
     },
+    onError: (e, vars) => {
+      // Batch 54: the file names a different person than the Hub has on a CRDTS. Nothing was saved. Show exactly
+      // which rows, and upload only if the uploader says the file is right.
+      if (e.message.startsWith("ALIAS_MISMATCH")) {
+        const text = e.message.replace(/^ALIAS_MISMATCH\n/, "");
+        setAliasMismatch({ text, vars: vars as Record<string, unknown> });
+        return;
+      }
+      toast.error(e.message);
+    },
+  });
+  const [aliasMismatch, setAliasMismatch] = useState<{ text: string; vars: Record<string, unknown> } | null>(null);
+  // Batch 54: move a salary row that was filed under the wrong person (HR and owner; only while nothing is paid).
+  const canMoveRows = ["owner", "admin", "hr"].includes((user as { role?: string } | null)?.role ?? "");
+  const [moveRow, setMoveRow] = useState<{ id: number; label: string; from: string } | null>(null);
+  const [moveTo, setMoveTo] = useState("");
+  const [moveReason, setMoveReason] = useState("");
+  const moveMutation = trpc.payrollV2.moveToEmployee.useMutation({
+    onSuccess: (res) => { toast.success(`Row moved to ${res.movedTo}`); setMoveRow(null); setMoveTo(""); setMoveReason(""); utils.payrollV2.invalidate(); },
     onError: (e) => toast.error(e.message),
   });
 
@@ -573,6 +592,45 @@ export default function PayrollPage() {
     <div className="space-y-6">
       <QueryError error={bulkError} onRetry={() => refetchBulk()} />
       {/* Batch 10 (FIN-01): reversing a payment clears what was paid — only for money returned / never sent. */}
+      {/* Batch 54: the upload stopped because the file names different people than the Hub has on those numbers. */}
+      <Dialog open={aliasMismatch !== null} onOpenChange={o => { if (!o) setAliasMismatch(null); }}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader><DialogTitle>The file and the Hub disagree about who these rows are for</DialogTitle></DialogHeader>
+          <pre className="text-xs whitespace-pre-wrap rounded-md border border-amber-300 bg-amber-50 text-amber-900 p-3 max-h-72 overflow-y-auto font-sans">{aliasMismatch?.text}</pre>
+          <p className="text-xs text-muted-foreground">If you upload anyway, each of these salaries is filed under the person the HUB has on that CRDTS — not the one named in the file. Only do that when the Hub is right and the file's alias is just written differently.</p>
+          <DialogFooter>
+            <Button onClick={() => setAliasMismatch(null)}>Stop — I will fix the CRDTS first</Button>
+            <Button variant="outline" disabled={uploadMutation.isPending} onClick={() => { const vars = aliasMismatch?.vars; setAliasMismatch(null); if (vars) uploadMutation.mutate({ ...(vars as Parameters<typeof uploadMutation.mutate>[0]), allowAliasMismatch: true }); }}>The Hub is right — upload anyway</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Batch 54: move a salary row to the employee it really belongs to. */}
+      <Dialog open={moveRow !== null} onOpenChange={o => { if (!o) setMoveRow(null); }}>
+        <DialogContent className="max-w-md">
+          <DialogHeader><DialogTitle>Move this salary to another employee</DialogTitle></DialogHeader>
+          <div className="space-y-3">
+            <p className="text-sm">{moveRow?.label} is filed under <strong>{moveRow?.from}</strong>. The amounts do not change — only whose salary it is.</p>
+            <div>
+              <label htmlFor="move-row-to" className="text-xs font-medium text-muted-foreground">It belongs to</label>
+              <select id="move-row-to" className="w-full h-9 rounded-md border border-input bg-background px-2 text-sm mt-1" value={moveTo} onChange={e => setMoveTo(e.target.value)}>
+                <option value="">Choose the employee…</option>
+                {(everyone as Array<{ traineeCode: string; fullName: string | null; alias?: string | null; crdts?: string | null }>).filter(a => a.traineeCode).slice().sort((a, b) => String(a.fullName ?? "").localeCompare(String(b.fullName ?? "")))
+                  .map(a => <option key={a.traineeCode} value={a.traineeCode}>{a.fullName || a.traineeCode}{a.alias ? ` — ${a.alias}` : ""} ({a.traineeCode}{a.crdts ? ` · ${a.crdts}` : ""})</option>)}
+              </select>
+            </div>
+            <div>
+              <label htmlFor="move-row-reason" className="text-xs font-medium text-muted-foreground">Why (kept in the log)</label>
+              <input id="move-row-reason" className="w-full h-9 rounded-md border border-input bg-background px-3 text-sm mt-1" maxLength={300} value={moveReason} onChange={e => setMoveReason(e.target.value)} placeholder="e.g. CRDTS was on the wrong person when the file was uploaded" />
+            </div>
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setMoveRow(null)}>Cancel</Button>
+            <Button disabled={!moveTo || moveReason.trim().length < 5 || moveMutation.isPending} onClick={() => moveRow && moveMutation.mutate({ id: moveRow.id, traineeCode: moveTo, reason: moveReason.trim() })}>{moveMutation.isPending ? "Moving…" : "Move salary"}</Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
       <Dialog open={reverseRow !== null} onOpenChange={o => { if (!o) { setReverseRow(null); setReverseReason(""); } }}>
         <DialogContent className="max-w-md">
           <DialogHeader><DialogTitle>Reverse payment — {reverseRow?.label}</DialogTitle></DialogHeader>
@@ -677,10 +735,14 @@ export default function PayrollPage() {
           {(() => {
             const stale = clientRecords.filter(r => r.staleCrdts);
             const nobody = clientRecords.filter(r => (r as { unknownAgent?: boolean }).unknownAgent);
-            if (!stale.length && !nobody.length) return null;
+            // Batch 54: the file's alias is not the alias of the person the row is filed under.
+            const aliasKey = (v: string | null | undefined) => String(v ?? "").replace(/\s*\(\d+\)\s*$/, "").replace(/\s+/g, " ").trim().toLowerCase();
+            const wrongPerson = clientRecords.filter(r => { const a = aliasKey(r.alias), b = aliasKey(r.ownerAlias); return !!a && !!b && a !== b && !a.startsWith(b + " ") && !b.startsWith(a + " "); });
+            if (!stale.length && !nobody.length && !wrongPerson.length) return null;
             return (
               <div role="alert" className="rounded-xl border border-amber-300 bg-amber-50 text-amber-900 p-3 text-xs space-y-1">
                 <p className="font-semibold text-sm">Check before paying</p>
+                {wrongPerson.length > 0 && <p><strong>{wrongPerson.length} row{wrongPerson.length === 1 ? "" : "s"} may be filed under the wrong person:</strong> {wrongPerson.slice(0, 5).map(r => `the file says "${aliasKey(r.alias)}" but it is under ${r.fullName ?? "?"} (alias "${r.ownerAlias}")`).join("; ")}{wrongPerson.length > 5 ? "…" : ""}. Check who holds that CRDTS, then use Move on the row.</p>}
                 {nobody.length > 0 && <p>{nobody.length} row{nobody.length === 1 ? "" : "s"} match{nobody.length === 1 ? "es" : ""} no employee in the Hub ({nobody.slice(0, 5).map(r => r.crdts || r.agentCode || `#${r.id}`).join(", ")}{nobody.length > 5 ? "…" : ""}). Nobody is named on them — check the ID in the file.</p>}
                 {stale.length > 0 && <p>{stale.length} row{stale.length === 1 ? " was" : "s were"} saved under a CRDTS the person no longer holds ({stale.slice(0, 5).map(r => `${r.fullName ?? "?"} · ${r.crdts}`).join(", ")}{stale.length > 5 ? "…" : ""}). The amounts are theirs; only the old number is out of date.</p>}
               </div>
@@ -919,6 +981,12 @@ export default function PayrollPage() {
                                     onClick={() => setStatusMutation.mutate({ id: r.id, status: "paid", idempotencyKey: idem.keyFor("setStatus", [r.id, "paid"]) })}
                                     disabled={setStatusMutation.isPending}>
                                     Mark Paid
+                                  </Button>
+                                )}
+                                {canMoveRows && r.paymentStatus !== "paid" && !(n((r as Record<string, unknown>).amountPaid as string | undefined) > 0) && (
+                                  <Button variant="ghost" size="sm" className="text-xs h-7 text-muted-foreground" title="This salary is filed under the wrong person"
+                                    onClick={() => { setMoveRow({ id: r.id, label: `${r.alias || r.crdts || r.agentCode || "row"} · ${fmtEGP(rowTotal(r))}`, from: r.fullName ?? "nobody" }); setMoveTo(""); setMoveReason(""); }}>
+                                    Move
                                   </Button>
                                 )}
                               </div>

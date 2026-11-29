@@ -3162,6 +3162,9 @@ const workforceRouter = router({
           const typed = typeof r.crdts === "string" ? r.crdts.trim() : "";
           const { allowed, clientName } = await rules.crdtsAllowedForCampaign(dbc, nextCampaignId);
           if (typed && typed !== oldCrdts) {
+            // Batch 54: a name typed into the CRDTS box ("Kenzy") is refused.
+            const badFormat = rules.crdtsFormatProblem(typed);
+            if (badFormat) throw new TRPCError({ code: "BAD_REQUEST", message: badFormat });
             if (allowed === "no") throw new TRPCError({ code: "BAD_REQUEST", message: `Only Apello agents have a CRDTS. ${before.fullName ?? traineeCode} is on ${clientName} — leave CRDTS empty.` });
             const holder = await rules.crdtsHolder(dbc, typed, before.id);
             if (holder) throw new TRPCError({ code: "CONFLICT", message: `CRDTS ${typed} is held by ${holder.fullName ?? holder.traineeCode} (${holder.traineeCode}). Clear it from them first.` });
@@ -4706,10 +4709,29 @@ const payrollV2Router = router({
         qualityDetail: z.string().optional(),
         attendanceDetail: z.string().optional(),
       })).min(1).max(5000),
+      /** Batch 54: the uploader has seen the alias differences and confirmed the file is right. */
+      allowAliasMismatch: z.boolean().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
       const uploadedBy = ctx.user?.name ?? "admin";
       const uploadedAt = Date.now();
+      // Batch 54 (owner report 29 Nov 2026): the file says WHO each row is for (its alias). When that is not the
+      // person the Hub has on the number, the salary would be filed under the wrong person — so the upload stops
+      // and says so. Nothing is saved until the CRDTS is corrected, or the uploader confirms the file is right.
+      let confirmedMismatches: Array<{ crdts: string; fileAlias: string; hubAlias: string; hubName: string | null; traineeCode: string }> = [];
+      {
+        const dbm = await (await import("./db")).getDb();
+        if (dbm) {
+          const { workforceAgents: wa } = await import("../drizzle/schema");
+          const roster = await dbm.select({ crdts: wa.crdts, alias: wa.alias, fullName: wa.fullName, traineeCode: wa.traineeCode, agentStatus: wa.agentStatus }).from(wa);
+          const mismatches = (await import("./crdtsRules")).aliasMismatches(input.rows, roster);
+          if (mismatches.length && !input.allowAliasMismatch) {
+            const list = mismatches.slice(0, 8).map(m => `CRDTS ${m.crdts}: the file says "${m.fileAlias}", the Hub has it on ${m.hubName ?? m.traineeCode} (alias "${m.hubAlias}")`).join("\n");
+            throw new TRPCError({ code: "PRECONDITION_FAILED", message: `ALIAS_MISMATCH\n${mismatches.length} row${mismatches.length === 1 ? "" : "s"} in the file ${mismatches.length === 1 ? "names" : "name"} a different person than the Hub has on that CRDTS — nothing was saved.\n${list}${mismatches.length > 8 ? `\n… +${mismatches.length - 8} more` : ""}\nUsually the CRDTS is on the wrong person in Operations: fix it there and upload again.` });
+          }
+          confirmedMismatches = mismatches;
+        }
+      }
       if (!/^\d{4}-\d{2}$/.test(input.month)) throw new TRPCError({ code: "BAD_REQUEST", message: "month must be YYYY-MM" });
 
       // Batch 6 item 6: strict contract — every required column present, no duplicate employees.
@@ -4763,6 +4785,10 @@ const payrollV2Router = router({
       const { workforceAgents } = await import("../drizzle/schema");
       const db = await getDb();
       const warnings: Array<{ crdts: string; alias?: string; type: string; message: string }> = [];
+      for (const m of confirmedMismatches) {
+        warnings.push({ crdts: m.crdts, alias: m.fileAlias, type: "alias_mismatch", message: `Saved under ${m.hubName ?? m.traineeCode} (alias "${m.hubAlias}") although the file says "${m.fileAlias}" — you confirmed this.` });
+      }
+      if (confirmedMismatches.length) await auditEntry(ctx.user, "upload_payroll_alias_mismatch_confirmed", "payroll_month", input.month, JSON.stringify(confirmedMismatches));
 
       if (db) {
         const agents = await db.select({ crdts: workforceAgents.crdts, alias: workforceAgents.alias }).from(workforceAgents);
@@ -4823,6 +4849,52 @@ const payrollV2Router = router({
       });
       if (!out.replayed) await auditEntry(ctx.user, input.status === "paid" ? "mark_paid" : "reverse_payment", "payroll", String(input.id), JSON.stringify({ key: input.idempotencyKey, reason: input.reason ?? null }), { before: { amountPaid: out.prevPaid }, after: { amountPaid: out.totalPaid, owed: out.owed } });
       return { ok: true, replayed: out.replayed };
+    }),
+
+  /**
+   * Batch 54 (owner report 29 Nov 2026): a salary row filed under the wrong person is moved to the right one from
+   * the Payroll page — no database statement needed. HR and the owner only. Only a row with NOTHING paid on it
+   * moves (a payment is a record of who was paid). The amounts never change. Logged with both people.
+   */
+  moveToEmployee: roleProcedure("hr")
+    .input(z.object({ id: z.number().int().positive(), traineeCode: z.string().min(1).max(100), reason: z.string().trim().min(5, "Say why the row is being moved (at least 5 characters).").max(300) }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb, assertPayrollRecordsVisible, assertManagementPayAllowed } = await import("./db");
+      const { payrollRecords, payrollAdjustments, workforceAgents } = await import("../drizzle/schema");
+      const { eq, and, ne } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      await assertPayrollRecordsVisible(ctx.user.role, [input.id]);
+      const [target] = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, candidateId: workforceAgents.candidateId })
+        .from(workforceAgents).where(eq(workforceAgents.traineeCode, input.traineeCode)).limit(1);
+      if (!target) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
+      await assertManagementPayAllowed(ctx.user.role, { workforceAgentId: target.id });
+      const out = await db.transaction(async tx => {
+        const [row] = await tx.select().from(payrollRecords).where(eq(payrollRecords.id, input.id)).for("update").limit(1);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Payroll row not found" });
+        if (row.workforceAgentId === target.id) throw new TRPCError({ code: "BAD_REQUEST", message: `This row already belongs to ${target.fullName ?? target.traineeCode}.` });
+        if (row.paymentStatus === "paid" || Number(row.amountPaid ?? 0) > 0) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: "Money has already been paid on this row, so it cannot be moved. Reverse the payment first if it was paid to the wrong person." });
+        }
+        const [twin] = await tx.select({ id: payrollRecords.id }).from(payrollRecords)
+          .where(and(eq(payrollRecords.month, row.month), eq(payrollRecords.workforceAgentId, target.id), ne(payrollRecords.id, row.id))).limit(1);
+        if (twin) throw new TRPCError({ code: "CONFLICT", message: `${target.fullName ?? target.traineeCode} already has a salary row for ${row.month}. Delete or correct that one first.` });
+        const before = { workforceAgentId: row.workforceAgentId ?? null, candidateId: row.candidateId ?? null, agentCode: row.agentCode ?? null };
+        await tx.update(payrollRecords).set({
+          workforceAgentId: target.id, candidateId: target.candidateId ?? null,
+          // A hand-entered row is filed under a staff code; an uploaded row (no code) stays under its number.
+          ...(row.agentCode ? { agentCode: target.traineeCode } : {}),
+          recordUpdatedAt: Date.now(),
+        }).where(eq(payrollRecords.id, row.id));
+        // Bonuses / deductions that were filed with this row for the same month follow it.
+        if (before.workforceAgentId != null) {
+          await tx.update(payrollAdjustments).set({ workforceAgentId: target.id })
+            .where(and(eq(payrollAdjustments.month, row.month), eq(payrollAdjustments.workforceAgentId, before.workforceAgentId)));
+        }
+        return { before, month: row.month };
+      });
+      await auditEntry(ctx.user, "payroll_row_moved", "payroll", String(input.id), JSON.stringify({ to: target.traineeCode, toName: target.fullName, month: out.month, reason: input.reason }), { before: out.before, after: { workforceAgentId: target.id } });
+      return { ok: true, movedTo: target.fullName ?? target.traineeCode };
     }),
 
   updateRecord: roleProcedure("finance", "hr", "manager")
