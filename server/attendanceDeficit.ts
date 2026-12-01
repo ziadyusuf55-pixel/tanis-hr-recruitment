@@ -55,3 +55,24 @@ export function dayByDayDeficit(input: DayDeficitInput): DayDeficitResult {
   }
   return { ptoDays: paid.size, unpaidLeaveDays: unpaid.size, unplannedHours: round2(unplanned) };
 }
+
+/**
+ * Batch 56 (re-audit N03) — the minutes ONE employee-day carries in the time export, by the same rules as
+ * `dayByDayDeficit` above, so the file and the screen cannot disagree:
+ *  - a day that is not a scheduled working day carries no scheduled, PTO or unpaid minutes (work on it still shows);
+ *  - approved PAID leave on a scheduled day covers it in full (PTO = the day, unpaid = 0);
+ *  - approved UNPAID leave is not PTO: the day stays unpaid for whatever was not worked;
+ *  - every shift of the day counts together: two four-hour shifts on an eight-hour day leave nothing unpaid.
+ * `workedMinutes` is null when a shift of that day is still open (the day is not final yet).
+ */
+export type ExportDayInput = { scheduled: boolean; dailyMinutes: number; workedMinutes: number | null; paidLeave: boolean; unpaidLeave: boolean };
+export type ExportDayMinutes = { scheduledMin: number; ptoMin: number; unpaidMin: number | null; status: "worked" | "pto" | "unpaid-leave" | "absent" | "not-scheduled" };
+export function exportDayMinutes(input: ExportDayInput): ExportDayMinutes {
+  const daily = Math.max(0, Math.round(input.dailyMinutes || 0));
+  const hasWork = input.workedMinutes === null || input.workedMinutes > 0;
+  if (!input.scheduled || daily === 0) return { scheduledMin: 0, ptoMin: 0, unpaidMin: 0, status: hasWork ? "worked" : "not-scheduled" };
+  if (input.paidLeave) return { scheduledMin: daily, ptoMin: daily, unpaidMin: 0, status: "pto" };
+  const unpaidMin = input.workedMinutes === null ? null : Math.max(0, daily - Math.max(0, input.workedMinutes));
+  const status = hasWork ? "worked" : input.unpaidLeave ? "unpaid-leave" : "absent";
+  return { scheduledMin: daily, ptoMin: 0, unpaidMin, status };
+}

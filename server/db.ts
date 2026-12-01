@@ -4945,6 +4945,14 @@ export async function decideLeaveRequest(input: LeaveDecisionInput) {
           if (available < daysThisYear) {
             throw fail("BAD_REQUEST", `Insufficient ${label} leave balance for ${year}. Available: ${available} day(s), requested: ${daysThisYear} day(s).`);
           }
+          // Batch 56 (re-audit N06): a late approval for a year whose unused days were already carried forward
+          // would spend the same days twice. Refuse it, and say what to do.
+          if (!isCasual) {
+            const carriedOut = await carriedDays(tx as unknown as DbExec, req.traineeCode, year);
+            const { ledgerProblem } = await import("../shared/leaveCarryOver");
+            const problem = ledgerProblem({ year, annualTotal: bal.annualTotal, annualUsed: bal.annualUsed + daysThisYear, carriedOut, carriedIn: 0 });
+            if (problem) throw fail("BAD_REQUEST", problem);
+          }
           await tx.update(leaveBalances)
             .set(isCasual ? { casualUsed: bal.casualUsed + daysThisYear, updatedAt: now } : { annualUsed: bal.annualUsed + daysThisYear, updatedAt: now })
             .where(eq(leaveBalances.id, bal.id));
@@ -5041,6 +5049,20 @@ export async function cancelLeaveRequest(input: { id: number; cancelledBy: strin
     }
     return { ok: true as const, traineeCode: req.traineeCode, days: req.days, wasApproved: req.status === "approved" };
   });
+}
+
+/** Batch 56: annual days approved to carry OUT of `fromYear` for one employee (0 when none, or before the table exists). */
+export async function carriedDays(exec: DbExec, traineeCode: string, fromYear: number): Promise<number> {
+  const { leaveCarryOvers } = await import("../drizzle/schema");
+  try {
+    const [row] = await exec.select({ days: leaveCarryOvers.days }).from(leaveCarryOvers)
+      .where(and(eq(leaveCarryOvers.traineeCode, traineeCode), eq(leaveCarryOvers.fromYear, fromYear))).limit(1);
+    return Number(row?.days ?? 0);
+  } catch (error) {
+    const { isMissingTable } = await import("./defaultTeam");
+    if (isMissingTable(error, "leave_carry_overs")) return 0;
+    throw error;
+  }
 }
 
 type LeaveRequestRowInput = {

@@ -30,3 +30,20 @@ export function carryProblem(days: number, unused: number, policy: CarryPolicy |
     : `The leave policy allows at most ${limit} day${limit === 1 ? "" : "s"} to be carried.`;
   return null;
 }
+
+/**
+ * Batch 56 (re-audit N06 / N07) — the ONE rule every leave-balance write keeps, whichever screen it comes from:
+ *  - carried OUT of a year (into the next) can never be more than that year's unused annual days;
+ *  - a year's annual allowance can never be less than the days carried INTO it.
+ * Returns why a balance would break the rule, or null when it is consistent.
+ */
+export function ledgerProblem(input: { year: number; annualTotal: number; annualUsed: number; carriedOut: number; carriedIn: number }): string | null {
+  const unused = Math.max(0, input.annualTotal - input.annualUsed);
+  if (input.carriedOut > 0 && unused < input.carriedOut) {
+    return `${input.carriedOut} annual day${input.carriedOut === 1 ? " was" : "s were"} already carried from ${input.year} into ${input.year + 1}, and this would leave only ${unused} unused in ${input.year}. Lower the carry-over first (Leave → Carry-over), then try again.`;
+  }
+  if (input.carriedIn > 0 && input.annualTotal < input.carriedIn) {
+    return `The ${input.year} allowance includes ${input.carriedIn} day${input.carriedIn === 1 ? "" : "s"} carried from ${input.year - 1}, so it cannot be less than ${input.carriedIn}. Lower the carry-over first (Leave → Carry-over).`;
+  }
+  return null;
+}

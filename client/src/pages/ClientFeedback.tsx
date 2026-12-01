@@ -26,7 +26,7 @@ const todayKey = () => { const n = new Date(); return `${n.getFullYear()}-${Stri
 
 function AgentRow({ clientId, weekOf, agent }: {
   clientId: number; weekOf: string;
-  agent: { id: number; traineeCode: string; fullName: string | null; jobTitle: string | null; campaignName: string | null; agentStatus: string | null; entry: { sentiment: Sentiment; feedback: string; writtenByName: string | null } | null };
+  agent: { id: number; traineeCode: string; fullName: string | null; jobTitle: string | null; campaignName: string | null; agentStatus: string | null; movedAway?: boolean; entry: { sentiment: Sentiment; feedback: string; writtenByName: string | null } | null };
 }) {
   const utils = trpc.useUtils();
   const [text, setText] = useState(agent.entry?.feedback ?? "");
@@ -39,6 +39,15 @@ function AgentRow({ clientId, weekOf, agent }: {
   });
   const { data: history = [] } = trpc.clientFeedback.historyFor.useQuery({ workforceAgentId: agent.id }, { enabled: showHistory });
   const changed = text.trim() !== (agent.entry?.feedback ?? "") || tone !== (agent.entry?.sentiment ?? "neutral");
+  // Batch 56: the agent now works for another client — this client's note for the week is kept and shown, read only.
+  if (agent.movedAway) return (
+    <div className="px-4 py-3 space-y-1.5 bg-amber-50/50">
+      <p className="text-sm font-medium truncate">{agent.fullName || agent.traineeCode} <span className="font-normal text-muted-foreground">· {agent.traineeCode}</span></p>
+      <p className="text-[11px] text-amber-700">No longer on this client's agent list — the note written that week is kept here and cannot be changed.</p>
+      <p className="text-sm whitespace-pre-wrap rounded-md border bg-background px-3 py-2">{agent.entry?.feedback}</p>
+      <p className="text-[11px] text-muted-foreground"><span className={`rounded-full px-1.5 py-0.5 ${TONE_CLASS[agent.entry?.sentiment ?? "neutral"]}`}>{TONES.find(t => t.id === (agent.entry?.sentiment ?? "neutral"))?.label}</span>{agent.entry?.writtenByName ? ` · saved by ${agent.entry.writtenByName}` : ""}</p>
+    </div>
+  );
   return (
     <div className="px-4 py-3 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">

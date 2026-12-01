@@ -72,7 +72,11 @@ export default function LeaveManagement() {
   const [editRow, setEditRow] = useState<number | null>(null);   // which balance id is being edited
   const [draft, setDraft] = useState<{ casualTotal: string; casualUsed: string; annualTotal: string; annualUsed: string }>({ casualTotal: "", casualUsed: "", annualTotal: "", annualUsed: "" });
   const setBalance = trpc.hr.setBalance.useMutation({
-    onSuccess: () => { toast.success("تم تحديث الرصيد"); setEditRow(null); utils.leave.listBalances.invalidate(); },
+    onSuccess: (res) => {
+      toast.success("تم تحديث الرصيد"); setEditRow(null); utils.leave.listBalances.invalidate();
+      // Batch 56: anything unusual about the saved balance stays on screen until closed.
+      for (const w of res?.warnings ?? []) toast.warning(w, { duration: Infinity, closeButton: true });
+    },
     onError: (e) => toast.error(e.message),
   });
   const startEdit = (b: Bal) => {

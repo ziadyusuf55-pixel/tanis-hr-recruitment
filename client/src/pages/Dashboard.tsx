@@ -313,7 +313,7 @@ export default function Dashboard() {
         {/* Rate cards */}
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
           <RateCard title="Pipeline Conversion" value={kpis?.conversionRate} icon={<TrendingUp className="h-4 w-4" />} isLoading={isLoading} description="Applied → Accepted" color="text-emerald-600" bgColor="bg-emerald-100" />
-          <RateCard title="WhatsApp Response" value={kpis?.whatsappResponseRate} icon={<MessageCircle className="h-4 w-4" />} isLoading={isLoading} description="Replied to intro" color="text-green-600" bgColor="bg-green-100" />
+          <RateCard title="Moved past Applied" value={kpis?.whatsappResponseRate} icon={<MessageCircle className="h-4 w-4" />} isLoading={isLoading} description="By current stage — not measured replies" color="text-green-600" bgColor="bg-green-100" />
           <RateCard title="Voice Note Pass" value={kpis?.voiceNotePassRate} icon={<Mic className="h-4 w-4" />} isLoading={isLoading} description="Passed screening" color="text-blue-600" bgColor="bg-blue-100" />
           <RateCard title="Interview Show" value={kpis?.interviewShowRate} icon={<Video className="h-4 w-4" />} isLoading={isLoading} description="Attended Meet" color="text-violet-600" bgColor="bg-violet-100" />
         </div>

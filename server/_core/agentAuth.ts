@@ -212,9 +212,27 @@ export async function resolveAgentSession(req: Request): Promise<AgentSession | 
   }
   // Batch 50: an owner's view-only session. It never forces (or allows) a password change.
   if (typeof payload.viewBy === "string" && payload.viewBy) {
+    // Batch 56 (re-audit R29-02): the person viewing must STILL be the owner on every request. A view session
+    // used to keep working for its 30 minutes after the viewer's owner access was taken away.
+    if (!(await viewerIsStillOwner(payload.viewBy))) {
+      stripAgentCookie(req);
+      return null;
+    }
     return { candidateId: payload.candidateId, traineeCode: payload.traineeCode, issuedAt, sessionDeadline, mustChangePassword: false, viewOnlyBy: payload.viewBy, viewOnlyByName: payload.viewByName ?? "Owner" };
   }
   return { candidateId: payload.candidateId, traineeCode: payload.traineeCode, issuedAt, sessionDeadline, mustChangePassword: lookup.row.mustChangePassword };
+}
+
+/** True only when this login exists right now and its role is "owner". Any doubt (no record, lookup failed) is a no. */
+export async function viewerIsStillOwner(openId: string | null | undefined): Promise<boolean> {
+  if (!openId) return false;
+  try {
+    const { getUserByOpenId } = await import("../db");
+    const viewer = await getUserByOpenId(openId);
+    return viewer?.role === "owner";
+  } catch {
+    return false;
+  }
 }
 
 /** Throw UNAUTHORIZED unless the request carries a valid, non-revoked agent session. */

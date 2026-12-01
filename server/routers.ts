@@ -3184,33 +3184,6 @@ const workforceRouter = router({
           }
         }
       }
-      // If campaignId is being set, fetch the old agent to check if it changed
-      if (input.campaignId !== undefined) {
-        try {
-          const existing = await getWorkforceAgentByCode(traineeCode);
-          if (existing && existing.campaignId !== input.campaignId) {
-            const campaign = await getCampaignById(input.campaignId);
-            const campaignName = campaign?.name ?? `Campaign #${input.campaignId}`;
-            const { getDb: _nGdb } = await import("./db");
-            const _nDb = await _nGdb();
-            let positionBased = false;
-            if (_nDb && campaign?.clientId) {
-              const { clients: _nCl } = await import("../drizzle/schema");
-              const { eq: _nEq } = await import("drizzle-orm");
-              const [c] = await _nDb.select({ positionBased: _nCl.positionBased, name: _nCl.name }).from(_nCl).where(_nEq(_nCl.id, campaign.clientId)).limit(1);
-              positionBased = !!c?.positionBased;
-            }
-            await createAgentNotification({
-              candidateId: existing.candidateId,
-              type: "campaign_assigned",
-              message: positionBased ? `Your assignment has been updated${input.jobTitle ? ` — position: ${input.jobTitle}` : ""}.` : `You have been reassigned to the "${campaignName}" campaign.`,
-              relatedId: input.campaignId,
-            });
-          }
-        } catch (e) {
-          console.error("[Notification] Failed to send campaign reassignment notification:", e);
-        }
-      }
       // Batch 52 (owner decision 28 Nov 2026): only Apello agents hold a CRDTS. Anything unusual is returned as a
       // warning for the screen to show — never silently done.
       const warnings: string[] = [];
@@ -3250,6 +3223,34 @@ const workforceRouter = router({
         before: Object.fromEntries(_changed.map(k => [k, (_before as Record<string, unknown>)[k] ?? null])),
         after: Object.fromEntries(_changed.map(k => [k, (rest as Record<string, unknown>)[k] ?? null])),
       });
+      // Batch 56 (re-audit R29-01): the employee is told about a move only AFTER it is saved — a refused change
+      // (a CRDTS that is not allowed, a failed save) used to notify them of a move that never happened.
+      if (input.campaignId !== undefined) {
+        try {
+          const existing = _before;
+          if (existing && existing.campaignId !== input.campaignId) {
+            const campaign = await getCampaignById(input.campaignId);
+            const campaignName = campaign?.name ?? `Campaign #${input.campaignId}`;
+            const { getDb: _nGdb } = await import("./db");
+            const _nDb = await _nGdb();
+            let positionBased = false;
+            if (_nDb && campaign?.clientId) {
+              const { clients: _nCl } = await import("../drizzle/schema");
+              const { eq: _nEq } = await import("drizzle-orm");
+              const [c] = await _nDb.select({ positionBased: _nCl.positionBased, name: _nCl.name }).from(_nCl).where(_nEq(_nCl.id, campaign.clientId)).limit(1);
+              positionBased = !!c?.positionBased;
+            }
+            await createAgentNotification({
+              candidateId: existing.candidateId,
+              type: "campaign_assigned",
+              message: positionBased ? `Your assignment has been updated${input.jobTitle ? ` — position: ${input.jobTitle}` : ""}.` : `You have been reassigned to the "${campaignName}" campaign.`,
+              relatedId: input.campaignId,
+            });
+          }
+        } catch (e) {
+          console.error("[Notification] Failed to send campaign reassignment notification:", e);
+        }
+      }
       // Batch 11 (ASSIGN-01): log campaign / team-leader changes to assignment_history
       try {
         const { assignmentHistory } = await import("../drizzle/schema");
@@ -4205,8 +4206,8 @@ async function exitReasonText(user: { openId?: string | null; role?: string | nu
 /** The employee record behind `agentCode` must not be the signed-in person's own. */
 async function assertNotOwnRecord(user: { openId?: string | null } | null | undefined, agentCode: string, what: string): Promise<void> {
   if (!user?.openId) return;
-  const mine = await ownWorkforceRowForLogin(user.openId);
-  if (mine && mine.traineeCode === agentCode) throw new TRPCError({ code: "FORBIDDEN", message: `You cannot ${what}. Ask HR or the owner.` });
+  const mine = await allWorkforceRowsForLogin(user.openId);
+  if (mine.some(m => m.traineeCode === agentCode)) throw new TRPCError({ code: "FORBIDDEN", message: `You cannot ${what}. Ask HR or the owner.` });
 }
 
 const separationRouter = router({
@@ -4447,6 +4448,21 @@ async function ownWorkforceRowForLogin(openId: string | null | undefined) {
   const rows = await db.select().from(workforceAgents).where(eq(workforceAgents.openId, openId)).limit(2);
   return rows.length === 1 ? rows[0]! : null;
 }
+/**
+ * Batch 56 (re-audit N01 / C01): EVERY employee record linked to this login. A "you cannot act on your own record"
+ * rule must hold for all of them — when a login is linked to two records by mistake, `ownWorkforceRowForLogin`
+ * answers "nobody", which is right for showing pay (show nothing) and wrong for a guard (it let everything through).
+ */
+async function allWorkforceRowsForLogin(openId: string | null | undefined): Promise<Array<{ id: number; traineeCode: string }>> {
+  if (!openId) return [];
+  const { getDb } = await import("./db");
+  const { workforceAgents } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  const db = await getDb();
+  if (!db) return [];
+  const rows = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, openId: workforceAgents.openId }).from(workforceAgents).where(eq(workforceAgents.openId, openId)).limit(50);
+  return rows.filter(r => r.openId === openId); // checked again here: a guard never trusts a row that is not this login's
+}
 
 // ─── Client feedback (Batch 47, owner decision 25 Nov 2026) ──────────────────
 // What the client said about each agent in the weekly meeting. Entered by operations management; each agent reads
@@ -4457,9 +4473,9 @@ async function ownWorkforceRowForLogin(openId: string | null | undefined) {
  */
 async function hideOwnHeldAppraisals<T extends { workforceAgentId: number; releasedAt: number | null }>(user: { openId?: string | null; role?: string | null } | null | undefined, rows: T[]): Promise<T[]> {
   if (!user || user.role === "owner") return rows;
-  const mine = await ownWorkforceRowForLogin(user.openId);
-  if (!mine) return rows;
-  return rows.filter(r => !(r.workforceAgentId === mine.id && !r.releasedAt));
+  const mine = new Set((await allWorkforceRowsForLogin(user.openId)).map(m => m.id));
+  if (!mine.size) return rows;
+  return rows.filter(r => !(mine.has(r.workforceAgentId) && !r.releasedAt));
 }
 
 /**
@@ -4474,8 +4490,8 @@ async function assertNotOwnLeave(user: { openId?: string | null; role?: string |
   if (!db) return;
   const [request] = await db.select({ traineeCode: leaveRequests.traineeCode }).from(leaveRequests).where(eq(leaveRequests.id, requestId)).limit(1);
   if (!request) return; // the decision itself reports "not found"
-  const mine = await ownWorkforceRowForLogin(user.openId);
-  if (request.traineeCode === `STAFF-${user.openId}` || (mine && request.traineeCode === mine.traineeCode)) {
+  const mine = await allWorkforceRowsForLogin(user.openId);
+  if (request.traineeCode === `STAFF-${user.openId}` || mine.some(m => m.traineeCode === request.traineeCode)) {
     throw new TRPCError({ code: "FORBIDDEN", message: "You cannot decide your own leave request. Ask another approver or the owner." });
   }
 }
@@ -4496,7 +4512,7 @@ const clientFeedbackRouter = router({
     .query(async ({ input }) => {
       const { getDb } = await import("./db");
       const { clientFeedback, workforceAgents, campaigns } = await import("../drizzle/schema");
-      const { and, eq } = await import("drizzle-orm");
+      const { and, eq, inArray } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const weekOf = mondayOf(input.weekOf);
@@ -4506,12 +4522,22 @@ const clientFeedbackRouter = router({
       }).from(workforceAgents).innerJoin(campaigns, eq(workforceAgents.campaignId, campaigns.id)).where(eq(campaigns.clientId, input.clientId));
       const entries = await db.select().from(clientFeedback).where(and(eq(clientFeedback.clientId, input.clientId), eq(clientFeedback.weekOf, weekOf)));
       const byAgent = new Map(entries.map(e => [e.workforceAgentId, e]));
+      const roster = agents
+        .filter(a => !a.isDemo && a.employeeType === "agent" && (a.agentStatus === "active" || byAgent.has(a.id)))
+        .map(a => ({ id: a.id, traineeCode: a.traineeCode, fullName: a.fullName, jobTitle: a.jobTitle, campaignName: a.campaignName, agentStatus: a.agentStatus, entry: byAgent.get(a.id) ?? null, movedAway: false }));
+      // Batch 56 (re-audit N04): a note written for this client stays on this client's week even after the agent
+      // moves to another client. It is shown read-only, marked as moved.
+      const onRoster = new Set(roster.map(a => a.id));
+      const movedIds = entries.map(e => e.workforceAgentId).filter(id => !onRoster.has(id));
+      const moved = movedIds.length
+        ? (await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, jobTitle: workforceAgents.jobTitle, agentStatus: workforceAgents.agentStatus })
+            .from(workforceAgents).where(inArray(workforceAgents.id, movedIds)))
+            .filter(a => !onRoster.has(a.id) && byAgent.has(a.id))
+            .map(a => ({ id: a.id, traineeCode: a.traineeCode, fullName: a.fullName, jobTitle: a.jobTitle, campaignName: null as string | null, agentStatus: a.agentStatus, entry: byAgent.get(a.id) ?? null, movedAway: true }))
+        : [];
       return {
         weekOf,
-        agents: agents
-          .filter(a => !a.isDemo && a.employeeType === "agent" && (a.agentStatus === "active" || byAgent.has(a.id)))
-          .sort((a, b) => String(a.fullName ?? "").localeCompare(String(b.fullName ?? "")))
-          .map(a => ({ id: a.id, traineeCode: a.traineeCode, fullName: a.fullName, jobTitle: a.jobTitle, campaignName: a.campaignName, agentStatus: a.agentStatus, entry: byAgent.get(a.id) ?? null })),
+        agents: [...roster, ...moved].sort((a, b) => String(a.fullName ?? "").localeCompare(String(b.fullName ?? ""))),
       };
     }),
 
@@ -8444,10 +8470,22 @@ const hrRouter = router({
       if (merged.casualUsed > merged.casualTotal || merged.annualUsed > merged.annualTotal) {
         throw new TRPCError({ code: "BAD_REQUEST", message: "Used days cannot exceed the total allowance." });
       }
+      // Batch 56 (re-audit N07): the number typed here is the FINAL annual allowance, carried days included. It is
+      // checked against the carry-over approvals on both sides, and the screen is told when carried days are part
+      // of it — an edit used to drop them silently while the approval still showed.
+      const { carriedDays } = await import("./db");
+      const { ledgerProblem } = await import("@shared/leaveCarryOver");
+      const [carriedIn, carriedOut] = await Promise.all([carriedDays(db as never, traineeCode, year - 1), carriedDays(db as never, traineeCode, year)]);
+      const problem = ledgerProblem({ year, annualTotal: merged.annualTotal, annualUsed: merged.annualUsed, carriedOut, carriedIn });
+      if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
+      const warnings: string[] = [];
+      if (carriedIn > 0 && rest.annualTotal !== undefined && rest.annualTotal !== (ex?.annualTotal ?? null)) {
+        warnings.push(`${traineeCode}: the ${year} annual allowance is now ${merged.annualTotal} days in total — ${merged.annualTotal - carriedIn} for the year plus ${carriedIn} carried from ${year - 1}. If you meant ${merged.annualTotal} for the year alone, set it to ${merged.annualTotal + carriedIn}.`);
+      }
       if (ex) await db.update(leaveBalances).set({ ...rest, updatedAt: now }).where(eq(leaveBalances.id, ex.id));
       else await db.insert(leaveBalances).values({ traineeCode, year, ...merged, updatedAt: now });
-      await auditEntry(ctx.user, "set_leave_balance", "agent", traineeCode, JSON.stringify({ year, ...rest }));
-      return { ok: true };
+      await auditEntry(ctx.user, "set_leave_balance", "agent", traineeCode, JSON.stringify({ year, ...rest, carriedIn, carriedOut, before: ex ? { casualTotal: ex.casualTotal, annualTotal: ex.annualTotal, casualUsed: ex.casualUsed, annualUsed: ex.annualUsed } : null }));
+      return { ok: true, warnings };
     }),
   listLeaveRequests: staffProcedure
     .input(z.object({ status: z.enum(["pending", "approved", "rejected", "cancelled"]).optional() }).optional())
@@ -8476,8 +8514,11 @@ const hrRouter = router({
     .mutation(async ({ ctx, input }) => {
       // days is computed server-side from the dates — the client's value is ignored.
       const { createLeaveRequestRow } = await import("./db");
-      const staffId = `STAFF-${ctx.user?.openId ?? "unknown"}`;
-      await createLeaveRequestRow({ traineeCode: staffId, requesterName: ctx.user?.name ?? null, startDate: input.startDate, endDate: input.endDate, reason: input.reason ?? null });
+      // Batch 56 (re-audit N05): a staff login that has an employee record requests leave ON that record — the
+      // same balance HR sees, seeds and carries over. Only a login with no employee record keeps the STAFF- code.
+      const owner = await leaveOwnerForLogin(ctx.user?.openId);
+      if (owner.problem) throw new TRPCError({ code: "CONFLICT", message: owner.problem });
+      await createLeaveRequestRow({ traineeCode: owner.code, requesterName: ctx.user?.name ?? null, startDate: input.startDate, endDate: input.endDate, reason: input.reason ?? null });
       return { ok: true };
     }),
 
@@ -8485,15 +8526,25 @@ const hrRouter = router({
   getMyLeaves: staffProcedure.query(async ({ ctx }) => {
     const { getDb } = await import("./db");
     const db = await getDb();
-    if (!db) return { requests: [], balance: null };
+    if (!db) return { requests: [], balance: null, warnings: [] as string[] };
     const { leaveRequests, leaveBalances } = await import("../drizzle/schema");
-    const { eq, desc } = await import("drizzle-orm");
-    const staffId = `STAFF-${ctx.user?.openId ?? "unknown"}`;
-    const [requests, balRows] = await Promise.all([
-      db.select().from(leaveRequests).where(eq(leaveRequests.traineeCode, staffId)).orderBy(desc(leaveRequests.createdAt)),
-      db.select().from(leaveBalances).where(eq(leaveBalances.traineeCode, staffId)).limit(1),
+    const { eq, desc, inArray } = await import("drizzle-orm");
+    // Batch 56 (re-audit N05): ONE balance per person. With an employee record, My Profile reads that record's
+    // balance and requests (plus any older requests filed under the STAFF- code, so nothing disappears).
+    const owner = await leaveOwnerForLogin(ctx.user?.openId);
+    const codes = Array.from(new Set([owner.code, owner.staffCode]));
+    const [requests, balRows, oldBalRows] = await Promise.all([
+      db.select().from(leaveRequests).where(inArray(leaveRequests.traineeCode, codes)).orderBy(desc(leaveRequests.createdAt)),
+      db.select().from(leaveBalances).where(eq(leaveBalances.traineeCode, owner.code)).orderBy(desc(leaveBalances.year)).limit(5),
+      owner.code === owner.staffCode ? Promise.resolve([]) : db.select().from(leaveBalances).where(eq(leaveBalances.traineeCode, owner.staffCode)).limit(5),
     ]);
-    return { requests, balance: balRows[0] ?? null };
+    const thisYear = cairoYear();
+    const balance = balRows.find(b => b.year === thisYear) ?? balRows[0] ?? null;
+    const warnings: string[] = [];
+    if (owner.problem) warnings.push(owner.problem);
+    const oldUsed = oldBalRows.filter(b => (b.casualUsed ?? 0) + (b.annualUsed ?? 0) > 0);
+    if (oldUsed.length) warnings.push("Some of your earlier leave was recorded on an older staff balance and is not counted in the numbers above. Ask HR to check your balance.");
+    return { requests, balance, warnings };
   }),
 
   /** Decide on staff leave — only admin/owner can approve */
@@ -9513,6 +9564,20 @@ async function approvedCarryByCode(db: NonNullable<Awaited<ReturnType<typeof get
     if ((await import("./defaultTeam")).isMissingTable(error, "leave_carry_overs")) return new Map();
     throw error;
   }
+}
+
+/**
+ * Batch 56 (re-audit N05): whose leave a staff login's requests are filed under.
+ *  - exactly one employee record → that record's code (the balance HR manages);
+ *  - no employee record → "STAFF-<login>" as before;
+ *  - two or more → refused with a message, never guessed.
+ */
+async function leaveOwnerForLogin(openId: string | null | undefined): Promise<{ code: string; staffCode: string; problem: string | null }> {
+  const staffCode = `STAFF-${openId ?? "unknown"}`;
+  const mine = await allWorkforceRowsForLogin(openId);
+  if (mine.length === 1) return { code: mine[0]!.traineeCode, staffCode, problem: null };
+  if (mine.length > 1) return { code: staffCode, staffCode, problem: `Your login is linked to ${mine.length} employee records (${mine.map(m => m.traineeCode).join(", ")}), so the Hub cannot tell which leave balance is yours. Ask HR to fix the link, then request leave again.` };
+  return { code: staffCode, staffCode, problem: null };
 }
 
 /** The current calendar year in Cairo. */
@@ -11705,6 +11770,7 @@ const timeTrackingRouter = router({
         shiftHours: workforceAgents.shiftHours, offDay1: workforceAgents.offDay1,
         offDay2: workforceAgents.offDay2, jobTitle: workforceAgents.jobTitle,
         campaignId: workforceAgents.campaignId,
+        joinDate: workforceAgents.joinDate, agentStatus: workforceAgents.agentStatus,
       }).from(workforceAgents)
         .innerJoin(campT, eq(campT.id, workforceAgents.campaignId))
         .innerJoin(clT, eq(clT.id, campT.clientId))
@@ -11712,18 +11778,40 @@ const timeTrackingRouter = router({
       if (!agentRows.length) return { csv: "", filename: "" };
       const traineeCodes = agentRows.map(a => a.traineeCode);
       // Client name per campaign
-      const campRows = await db.select({ id: campaigns.id, clientName: clients.name }).from(campaigns).leftJoin(clients, eq(campaigns.clientId, clients.id));
+      const campRows = await db.select({ id: campaigns.id, clientName: clients.name, workDays: campaigns.workDays }).from(campaigns).leftJoin(clients, eq(campaigns.clientId, clients.id));
       const clientByCampaign = new Map(campRows.map(c => [c.id, c.clientName ?? ""]));
+      // Batch 56 (re-audit N03): the export uses the SAME calendar as the Monthly Hours screen — campaign
+      // weekdays-only rule, one-week off-day swaps, join date, last working day, and "up to yesterday".
+      const weekdaysOnly = new Set(campRows.filter(c => c.workDays === "weekdays").map(c => c.id));
+      const overrides = await loadScheduleOverrideMap(input.from);
+      const { agentSeparations } = await import("../drizzle/schema");
+      const seps = await db.select({ agentCode: agentSeparations.agentCode, lastWorkingDay: agentSeparations.lastWorkingDay, effectiveAt: agentSeparations.effectiveAt }).from(agentSeparations).where(inArray(agentSeparations.agentCode, traineeCodes));
+      const lastDayByCode = new Map<string, string>();
+      for (const sp of seps) {
+        const d = sp.lastWorkingDay ?? (sp.effectiveAt ? new Date(sp.effectiveAt).toISOString().slice(0, 10) : null);
+        if (!d) continue;
+        const prev = lastDayByCode.get(sp.agentCode);
+        if (!prev || d > prev) lastDayByCode.set(sp.agentCode, d);
+      }
+      const FORMER = new Set(["resigned", "terminated", "blacklisted"]);
+      const yesterdayKey = (() => { const d = new Date(`${ttDateKeyFn(Date.now())}T00:00:00Z`); d.setUTCDate(d.getUTCDate() - 1); return d.toISOString().slice(0, 10); })();
+      const { exportDayMinutes } = await import("./attendanceDeficit");
 
       // ── Shifts + AUX in range ──
       const shifts = await db.select().from(agentShifts).where(and(
         inArray(agentShifts.traineeCode, traineeCodes),
         gte(agentShifts.clockIn, fromMs), lt(agentShifts.clockIn, toMs)
       )).orderBy(agentShifts.clockIn);
-      const auxAll = await db.select().from(agentAuxLogs).where(and(
+      // AUX is fetched a little past the range so an overnight shift's late breaks still count against that shift;
+      // only AUX that starts inside the range gets its own line.
+      const EXPORT_AUX_WINDOW_MS = 20 * 3600000;
+      const auxWide = await db.select().from(agentAuxLogs).where(and(
         inArray(agentAuxLogs.traineeCode, traineeCodes),
-        gte(agentAuxLogs.startTime, fromMs), lt(agentAuxLogs.startTime, toMs)
+        gte(agentAuxLogs.startTime, fromMs), lt(agentAuxLogs.startTime, toMs + EXPORT_AUX_WINDOW_MS)
       )).orderBy(agentAuxLogs.startTime);
+      const auxAll = auxWide.filter(a => a.startTime < toMs);
+      const auxWideByCode = new Map<string, typeof auxWide>();
+      for (const a of auxWide) { const arr = auxWideByCode.get(a.traineeCode) ?? []; arr.push(a); auxWideByCode.set(a.traineeCode, arr); }
 
       // ── PTO (approved leave in range) ──
       const leaves = await db.select().from(leaveRequests).where(and(
@@ -11732,11 +11820,14 @@ const timeTrackingRouter = router({
         lte(leaveRequests.startDate, input.to), gte(leaveRequests.endDate, input.from)
       ));
       // Build a set of (traineeCode, date) pairs with approved PTO
+      // Batch 56 (re-audit N03): only PAID leave (casual / annual) is PTO. Approved UNPAID leave is kept apart —
+      // it used to be written into the PTO column with nothing unpaid.
       const ptoSet = new Set<string>();
+      const unpaidLeaveSet = new Set<string>();
       for (const lv of leaves) {
         const dates = leaveDatesOf(lv);
         for (const d of dates) {
-          if (d >= input.from && d <= input.to) ptoSet.add(lv.traineeCode + ":" + d);
+          if (d >= input.from && d <= input.to) (lv.leaveType === "unpaid" ? unpaidLeaveSet : ptoSet).add(lv.traineeCode + ":" + d);
         }
       }
 
@@ -11849,40 +11940,59 @@ const timeTrackingRouter = router({
       for (const agent of agentRows) {
         const clientName = agent.campaignId != null ? (clientByCampaign.get(agent.campaignId) ?? "") : "";
         const dailyHrs = shiftHoursPerDay(agent.shiftHours ?? null);
-        const scheduledMin = Math.round(dailyHrs * 60);
+        const dailyMin = Math.round(dailyHrs * 60);
+        const joinKey = agent.joinDate ? ttDateKeyFn(agent.joinDate) : null;
+        const isFormer = FORMER.has(agent.agentStatus ?? "");
+        const lastKey = isFormer ? (lastDayByCode.get(agent.traineeCode) ?? null) : null;
+        const campaignWeekdaysOnly = agent.campaignId != null && weekdaysOnly.has(agent.campaignId);
+        const notScheduled = (agent.agentStatus === "frozen" || agent.agentStatus === "inactive") && input.to >= yesterdayKey;
+        const myAuxWide = auxWideByCode.get(agent.traineeCode) ?? [];
+        /** A scheduled working day for this person — the one rule the screen uses. */
+        const isScheduledDay = (dateKey: string, dow: number): boolean => {
+          if (notScheduled || dailyMin === 0) return false;
+          if (joinKey && dateKey < joinKey) return false;
+          if (lastKey && dateKey > lastKey) return false;
+          if (dateKey > yesterdayKey) return false; // a day that has not happened yet is not an absence
+          if (campaignWeekdaysOnly && (dow === 0 || dow === 6)) return false;
+          return !isOffWithOverride({ traineeCode: agent.traineeCode, offDay1: agent.offDay1, offDay2: agent.offDay2 }, { date: dateKey, dayOfWeek: dow }, overrides);
+        };
 
         for (const dateKey of allDates) {
           const dow = new Date(dateKey + "T00:00:00Z").getUTCDay();
-          const isOffDay = dow === agent.offDay1 || dow === agent.offDay2;
+          const scheduledDay = isScheduledDay(dateKey, dow);
           const isPto = ptoSet.has(agent.traineeCode + ":" + dateKey);
+          const isUnpaidLeave = unpaidLeaveSet.has(agent.traineeCode + ":" + dateKey);
           const dayShifts = shiftsByAgentDate.get(agent.traineeCode + ":" + dateKey) ?? [];
           const dayAux = auxByAgentDate.get(agent.traineeCode + ":" + dateKey) ?? [];
 
-          // Skip off-days with no activity
-          if (isOffDay && dayShifts.length === 0 && dayAux.length === 0 && !isPto) continue;
+          // Nothing scheduled and nothing happened → no line.
+          if (!scheduledDay && dayShifts.length === 0 && dayAux.length === 0) continue;
+
+          // Each shift's own minutes; the DAY's scheduled / PTO / unpaid minutes are worked out once for the whole
+          // day and written on its FIRST line, so the columns can be added up without counting a day twice.
+          const perShift = dayShifts.map(sh => {
+            const shiftMs = sh.clockOut ? Math.max(0, sh.clockOut - sh.clockIn) : null;
+            const shiftMin = shiftMs != null ? Math.round(shiftMs / 60000) : null;
+            let auxTotalMs = 0;
+            for (const a of myAuxWide) {
+              if (a.startTime >= sh.clockIn && a.startTime < (sh.clockOut ?? sh.clockIn + EXPORT_AUX_WINDOW_MS)) {
+                const d = a.durationMs ?? (a.endTime ? Math.max(0, a.endTime - a.startTime) : 0);
+                if (d >= AUX_MIN_DURATION_MS) auxTotalMs += d;
+              }
+            }
+            const auxMin = Math.round(auxTotalMs / 60000);
+            return { sh, shiftMin, auxMin, workedMin: shiftMin != null ? Math.max(0, shiftMin - auxMin) : null };
+          });
+          const dayWorked = perShift.some(x => x.workedMin === null) ? null : perShift.reduce((n, x) => n + (x.workedMin ?? 0), 0);
+          const day = exportDayMinutes({ scheduled: scheduledDay, dailyMinutes: dailyMin, workedMinutes: dayShifts.length ? dayWorked : 0, paidLeave: isPto, unpaidLeave: isUnpaidLeave });
 
           // DAY row
           if (dayShifts.length > 0) {
-            // One DAY row per shift on this day
-            for (const sh of dayShifts) {
-              const isOpen = !sh.clockOut;
-              const shiftMs = sh.clockOut ? Math.max(0, sh.clockOut - sh.clockIn) : null;
-              const shiftMin = shiftMs != null ? Math.round(shiftMs / 60000) : null;
-              // Sum AUX for this shift (AUX that falls within shift boundaries)
-              let auxTotalMs = 0;
-              for (const a of dayAux) {
-                if (a.startTime >= sh.clockIn && a.startTime < (sh.clockOut ?? Infinity)) {
-                  const d = a.durationMs ?? (a.endTime ? Math.max(0, a.endTime - a.startTime) : 0);
-                  if (d >= 30000) auxTotalMs += d;
-                }
-              }
-              const auxMin = Math.round(auxTotalMs / 60000);
-              const workedMin = shiftMin != null ? Math.max(0, shiftMin - auxMin) : null;
-              const ptoMin = isPto ? scheduledMin : 0;
-              const unpaidMin = workedMin != null ? Math.max(0, scheduledMin - workedMin - ptoMin) : null;
+            perShift.forEach(({ sh, shiftMin, auxMin, workedMin }, index) => {
+              const first = index === 0;
               const status = sh.autoClosedAt ? "auto-closed" : sh.clockOut ? "closed" : "open";
               const se = shiftEdits.get(sh.id);
-              const exc = excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 };
+              const exc = first ? (excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 }) : { lateMins: 0, earlyMins: 0 };
               csvLines.push([
                 esc("DAY"), esc("day-" + sh.id), esc(agent.traineeCode),
                 esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
@@ -11891,54 +12001,29 @@ const timeTrackingRouter = router({
                 esc(""), esc(""), esc(""),
                 esc(status),
                 esc(""),
-                esc(String(scheduledMin)), esc(shiftMin != null ? String(shiftMin) : ""), esc(String(auxMin)), esc(workedMin != null ? String(workedMin) : ""),
-                esc(String(ptoMin)), esc(unpaidMin != null ? String(unpaidMin) : ""),
+                esc(String(first ? day.scheduledMin : 0)), esc(shiftMin != null ? String(shiftMin) : ""), esc(String(auxMin)), esc(workedMin != null ? String(workedMin) : ""),
+                esc(String(first ? day.ptoMin : 0)), esc(first ? (day.unpaidMin != null ? String(day.unpaidMin) : "") : "0"),
                 esc(String(exc.lateMins || "")), esc(String(exc.earlyMins || "")),
                 esc(se?.edited ? "Y" : "N"), esc(se?.originalValue ?? ""), esc(se?.editReason ?? ""), esc(se?.editedBy ?? "")
               ].join(","));
-            }
-          } else {
-            // No shift on this day.
-            // Skip absent rows when: Scheduled = 0 (no schedule set), weekends/off-days,
-            // or dates before the agent's start date.
-            // Only emit PTO days if the agent has a schedule and PTO is approved.
-            if (scheduledMin === 0) continue; // no schedule configured → no absent row
-            if (isOffDay) continue; // weekend / off day → skip
-            // PTO-only day
-            if (isPto) {
-              const ptoMin = scheduledMin;
-              const stableId = "abs-" + Buffer.from(agent.traineeCode + ":" + dateKey).toString("base64url").slice(0, 12);
-              csvLines.push([
-                esc("DAY"), esc(stableId), esc(agent.traineeCode),
-                esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
-                esc(dateKey),
-                esc(""), esc(""),
-                esc(""), esc(""), esc(""),
-                esc("pto"),
-                esc(""),
-                esc(String(scheduledMin)), esc(""), esc("0"), esc(""),
-                esc(String(ptoMin)), esc("0"),
-                esc(""), esc(""),
-                esc("N"), esc(""), esc(""), esc("")
-              ].join(","));
-            } else {
-              // Absent row — agent was scheduled but didn't show
-              const stableId = "abs-" + Buffer.from(agent.traineeCode + ":" + dateKey).toString("base64url").slice(0, 12);
-              const exc = excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 };
-              csvLines.push([
-                esc("DAY"), esc(stableId), esc(agent.traineeCode),
-                esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
-                esc(dateKey),
-                esc(""), esc(""),
-                esc(""), esc(""), esc(""),
-                esc("absent"),
-                esc(""),
-                esc(String(scheduledMin)), esc(""), esc("0"), esc(""),
-                esc("0"), esc(String(scheduledMin)),
-                esc(String(exc.lateMins || "")), esc(String(exc.earlyMins || "")),
-                esc("N"), esc(""), esc(""), esc("")
-              ].join(","));
-            }
+            });
+          } else if (scheduledDay) {
+            // A scheduled day with no shift: paid leave, unpaid leave, or absent.
+            const stableId = "abs-" + Buffer.from(agent.traineeCode + ":" + dateKey).toString("base64url").slice(0, 12);
+            const exc = day.status === "pto" ? { lateMins: 0, earlyMins: 0 } : (excMap.get(agent.traineeCode + ":" + dateKey) ?? { lateMins: 0, earlyMins: 0 });
+            csvLines.push([
+              esc("DAY"), esc(stableId), esc(agent.traineeCode),
+              esc(agent.fullName), esc(clientName), esc(agent.jobTitle ?? ""),
+              esc(dateKey),
+              esc(""), esc(""),
+              esc(""), esc(""), esc(""),
+              esc(day.status),
+              esc(""),
+              esc(String(day.scheduledMin)), esc(""), esc("0"), esc(""),
+              esc(String(day.ptoMin)), esc(String(day.unpaidMin ?? 0)),
+              esc(String(exc.lateMins || "")), esc(String(exc.earlyMins || "")),
+              esc("N"), esc(""), esc(""), esc("")
+            ].join(","));
           }
 
           // AUX rows for this day

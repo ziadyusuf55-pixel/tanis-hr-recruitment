@@ -12,7 +12,7 @@
 import jwt from "jsonwebtoken";
 import type { Express, Request, Response } from "express";
 import { ENV } from "./env";
-import { AGENT_COOKIE, NO_PORTAL_STATUSES, invalidateAgentSessionCache } from "./agentAuth";
+import { AGENT_COOKIE, NO_PORTAL_STATUSES, invalidateAgentSessionCache, viewerIsStillOwner } from "./agentAuth";
 import { signAgentSessionToken } from "./agentSessionToken";
 import { getSessionCookieOptions } from "./cookies";
 
@@ -67,6 +67,11 @@ export function registerOwnerViewRoute(app: Express) {
     const handoff = kind === "admin" || !token ? null : redeemViewHandoff(token);
     if (!handoff) {
       res.status(403).type("text/plain").send("This view link is not valid any more. Open the employee's profile and press \"Open their hub\" again.");
+      return;
+    }
+    // Batch 56 (re-audit R29-02): the link works only while the person who made it is still the owner.
+    if (!(await viewerIsStillOwner(handoff.by))) {
+      res.status(403).type("text/plain").send("This view link is not valid any more: only the owner can open an employee's hub.");
       return;
     }
     // The person must still be allowed in the portal at this moment.
