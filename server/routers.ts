@@ -528,6 +528,70 @@ const authRouter = router({
       });
     }),
 
+  /** Batch 55: every active team, and whether it is paid by Manual Entry instead of the uploaded file. */
+  manualPayrollTeams: staffProcedure.query(async ({ ctx }) => {
+    if (!["owner", "admin", "hr", "finance"].includes(ctx.user.role)) throw new TRPCError({ code: "FORBIDDEN", message: "Not authorised for manual payroll" });
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    const { teams, clients, workforceAgents } = await import("../drizzle/schema");
+    const { eq } = await import("drizzle-orm");
+    const mp = await import("./manualPayrollEligibility");
+    const [list, manual, people] = await Promise.all([
+      db.select({ id: teams.id, name: teams.name, clientId: teams.clientId, clientName: clients.name }).from(teams).leftJoin(clients, eq(clients.id, teams.clientId)).where(eq(teams.isActive, true)),
+      mp.manualPayrollTeamIds(db),
+      db.select({ teamId: workforceAgents.teamId, agentStatus: workforceAgents.agentStatus, isDemo: workforceAgents.isDemo, employeeType: workforceAgents.employeeType }).from(workforceAgents),
+    ]);
+    return list.map(t => ({
+      id: t.id, name: t.name, clientName: t.clientName ?? null, manual: manual.has(t.id),
+      /** A team of a client that is not file-paid is entered by hand anyway — the switch changes nothing for it. */
+      alwaysManual: !!t.clientName && !mp.isFilePaidClient(t.clientName),
+      /** Only HR and the owner change the switch; finance sees it. */
+      canChange: ["owner", "admin", "hr"].includes(ctx.user.role),
+      agents: people.filter(p => p.teamId === t.id && !p.isDemo && (!p.employeeType || p.employeeType === "agent") && !["resigned", "terminated", "blacklisted"].includes(String(p.agentStatus ?? ""))).length,
+    })).sort((a, b) => a.name.localeCompare(b.name));
+  }),
+  /**
+   * Batch 55 (owner request 1 Dec 2026): switch a team to Manual Entry (or back to the uploaded file). HR and the
+   * owner. From then on the team's agents are offered on the Manual Entry form and LEFT OUT of file uploads.
+   * It changes no existing salary row; anything unusual comes back as a warning.
+   */
+  setManualPayrollTeam: roleProcedure("hr")
+    .input(z.object({ teamId: z.number().int().positive(), manual: z.boolean() }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const { teams, manualPayrollTeams, workforceAgents, payrollRecords } = await import("../drizzle/schema");
+      const { eq, and, inArray } = await import("drizzle-orm");
+      const [team] = await db.select({ id: teams.id, name: teams.name, isActive: teams.isActive }).from(teams).where(eq(teams.id, input.teamId)).limit(1);
+      if (!team) throw new TRPCError({ code: "NOT_FOUND", message: "Team not found" });
+      if (!team.isActive && input.manual) throw new TRPCError({ code: "BAD_REQUEST", message: `Team ${team.name} is switched off.` });
+      try {
+        const [existing] = await db.select({ teamId: manualPayrollTeams.teamId }).from(manualPayrollTeams).where(eq(manualPayrollTeams.teamId, input.teamId)).limit(1);
+        if (input.manual && !existing) await db.insert(manualPayrollTeams).values({ teamId: input.teamId, setByName: ctx.user.name ?? ctx.user.email ?? null, setAt: Date.now() });
+        if (!input.manual && existing) await db.delete(manualPayrollTeams).where(eq(manualPayrollTeams.teamId, input.teamId));
+      } catch (error) {
+        const text = String((error as { cause?: { message?: string } })?.cause?.message ?? "") + " " + String((error as Error)?.message ?? "");
+        if (text.includes("manual_payroll_teams") && /doesn't exist|does not exist|no such table|Unknown table/i.test(text)) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: "This needs a database table that has not been created yet (manual_payroll_teams). Run the Batch 55 database statement first." });
+        }
+        throw error;
+      }
+      // Warnings: what this month already holds for the team's people.
+      const warnings: string[] = [];
+      const members = (await db.select({ id: workforceAgents.id, agentStatus: workforceAgents.agentStatus }).from(workforceAgents).where(eq(workforceAgents.teamId, input.teamId)))
+        .filter(m => !["resigned", "terminated", "blacklisted"].includes(String(m.agentStatus ?? "")));
+      const month = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit" }).format(new Date()).slice(0, 7);
+      if (members.length) {
+        const rows = await db.select({ id: payrollRecords.id }).from(payrollRecords).where(and(eq(payrollRecords.month, month), inArray(payrollRecords.workforceAgentId, members.map(m => m.id))));
+        if (rows.length && input.manual) warnings.push(`${rows.length} of ${team.name}'s agents already have a salary row for ${month}. Those rows stay exactly as they are — edit them on Payment Status if needed. Manual Entry will refuse a second row for the same person and month.`);
+        if (rows.length && !input.manual) warnings.push(`${rows.length} of ${team.name}'s agents already have a salary row for ${month}. The next file upload will UPDATE those rows with the file's figures, unless they are already paid.`);
+      } else if (input.manual) {
+        warnings.push(`Team ${team.name} has no agents yet, so nobody new appears on Manual Entry until agents are added to it.`);
+      }
+      await auditEntry(ctx.user, input.manual ? "manual_payroll_team_on" : "manual_payroll_team_off", "team", String(input.teamId), JSON.stringify({ name: team.name, agents: members.length }));
+      return { ok: true, manual: input.manual, warnings };
+    }),
+
   listManualPayrollAgents: staffProcedure.query(async ({ ctx }) => {
     if (!["owner", "admin", "hr", "finance"].includes(ctx.user.role)) {
       throw new TRPCError({ code: "FORBIDDEN", message: "Not authorised for manual payroll" });
@@ -4776,6 +4840,25 @@ const payrollV2Router = router({
           if (!uploadRows.length) throw new TRPCError({ code: "FORBIDDEN", message: "Every row in this file belongs to management staff. Management salaries are uploaded by HR or the owner — nothing was saved." });
         }
       }
+      // Batch 55 (owner request 1 Dec 2026): a team paid by Manual Entry is left out of the file upload and listed
+      // back — otherwise its people would get a file row and a hand-entered row for the same month.
+      const manualTeamSkipped: string[] = [];
+      {
+        const dbt = await (await import("./db")).getDb();
+        if (dbt) {
+          const mp = await import("./manualPayrollEligibility");
+          const manualTeams = await mp.manualPayrollTeamIds(dbt);
+          if (manualTeams.size) {
+            const { workforceAgents: wa } = await import("../drizzle/schema");
+            const roster = await dbt.select({ crdts: wa.crdts, teamId: wa.teamId, agentStatus: wa.agentStatus }).from(wa);
+            const { keep, skipped } = mp.rowsOfManualTeams(uploadRows, roster, manualTeams);
+            manualTeamSkipped.push(...skipped.map(r => r.crdts));
+            uploadRows = keep;
+            if (skipped.length) await auditEntry(ctx.user, "upload_payroll_manual_team_skipped", "payroll_month", input.month, JSON.stringify({ rows: skipped.length, crdts: manualTeamSkipped.slice(0, 200) }));
+            if (!uploadRows.length) throw new TRPCError({ code: "BAD_REQUEST", message: "Every row in this file belongs to a team that is paid by Manual Entry — nothing was saved. Enter them in Payroll → Manual Entry, or switch the team back to the file there." });
+          }
+        }
+      }
       const batch = await upsertPayrollRecordsV2Batch(uploadRows.map(row => ({ ...row, month: input.month, uploadedBy, uploadedAt })), { skipManagement });
       managementSkipped.push(...batch.skippedManagement);
       await auditEntry(ctx.user, "upload_payroll", "payroll_month", input.month, JSON.stringify({ rows: uploadRows.length, ...batch, skippedPartPaid: batch.skippedPartPaid.length, skippedManagement: undefined, managementSkipped: managementSkipped.length }));
@@ -4814,6 +4897,9 @@ const payrollV2Router = router({
       }
       for (const c of batch.skippedPartPaid) {
         warnings.push({ crdts: c, type: "skipped_part_paid", message: "Row left unchanged: part of this month is already paid, and the file would lower the total below the amount paid. Recover the difference as a deduction next month, or reverse the payment first." });
+      }
+      if (manualTeamSkipped.length) {
+        warnings.push({ crdts: "—", type: "manual_team_skipped", message: `${manualTeamSkipped.length} row(s) were NOT saved because their team is paid by Manual Entry (${manualTeamSkipped.slice(0, 10).join(", ")}${manualTeamSkipped.length > 10 ? "…" : ""}). Enter them in Payroll → Manual Entry.` });
       }
       if (managementSkipped.length) {
         warnings.push({ crdts: "—", type: "management_skipped", message: `${managementSkipped.length} row(s) for management staff were not saved (${managementSkipped.slice(0, 10).join(", ")}${managementSkipped.length > 10 ? ", …" : ""}). Management salaries are uploaded by HR or the owner.` });

@@ -21,6 +21,15 @@ import { SELF_SERVICE_PROCEDURES } from "./modulePermissions";
 export const MONEY_PAGES = ["/payroll", "/commission", "/payment-preferences", "/advances"] as const;
 /** Routers whose calls are all about pay. */
 export const PAY_ROUTERS: ReadonlySet<string> = new Set(["payrollV2", "commission", "adjustments", "advances", "paymentMethods"]);
+/**
+ * Batch 55 (self-audit): the hand-entry payroll endpoints live in the `auth` group for historical reasons, so the
+ * group test above did not cover them. They are pay endpoints and a pay-blocked login is refused on each of them.
+ */
+export const PAY_PROCEDURES: ReadonlySet<string> = new Set([
+  "auth.listManualPayrollAgents", "auth.manualPayrollMonth", "auth.createManualPayrollRecord",
+  "auth.manualPayrollTeams", "auth.setManualPayrollTeam",
+  "auth.listManagementPayrollStaff", "auth.createManagementPayroll",
+]);
 export const PAY_BLOCKED_MSG = "Payroll is not available on your login.";
 
 type PayUser = { role?: string | null; permissions?: unknown } | null | undefined;
@@ -49,5 +58,5 @@ export function assertPayAccess(user: PayUser, path: string): void {
   if (!isPayBlocked(user)) return;
   if (SELF_SERVICE_PROCEDURES.has(path)) return;
   const router = path.includes(".") ? path.slice(0, path.indexOf(".")) : path;
-  if (PAY_ROUTERS.has(router)) throw new TRPCError({ code: "FORBIDDEN", message: PAY_BLOCKED_MSG });
+  if (PAY_ROUTERS.has(router) || PAY_PROCEDURES.has(path)) throw new TRPCError({ code: "FORBIDDEN", message: PAY_BLOCKED_MSG });
 }

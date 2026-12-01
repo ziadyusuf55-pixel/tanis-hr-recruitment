@@ -1615,6 +1615,15 @@ export const clientFeedback = mysqlTable("client_feedback", {
 }, (t) => ({ uniqAgentWeekClient: uniqueIndex("client_feedback_agent_week_client").on(t.workforceAgentId, t.weekOf, t.clientId) })); // Batch 49: per client
 export type ClientFeedback = typeof clientFeedback.$inferSelect;
 
+// ─── Teams paid by Manual Entry (Batch 55) ──────────────────────────────────
+/** A team listed here is paid through Payroll → Manual Entry, not the uploaded file — even under the file-paid
+ *  client. One row per team switched on; no row = paid the normal way for its client. */
+export const manualPayrollTeams = mysqlTable("manual_payroll_teams", {
+  teamId:    int("teamId").primaryKey(),
+  setByName: varchar("setByName", { length: 255 }),
+  setAt:     bigint("setAt", { mode: "number" }).notNull(),
+});
+
 // ─── Default team settings (Batch 47) ───────────────────────────────────────
 /** The default team of a client ("Tanis" — everyone not put in another team) has its own minimum headcount, team
  *  lead and off days, like any other team. One row per client; no row = nothing set. */

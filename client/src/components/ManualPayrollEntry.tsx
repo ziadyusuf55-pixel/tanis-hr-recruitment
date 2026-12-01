@@ -42,6 +42,17 @@ export function ManualPayrollEntry() {
     onError: error => toast.error(error.message),
   });
   const busy = submit.isPending;
+  // Batch 55 (owner request 1 Dec 2026): teams paid by hand instead of the uploaded file (first: MEM).
+  const teamSwitches = trpc.auth.manualPayrollTeams.useQuery();
+  const setTeam = trpc.auth.setManualPayrollTeam.useMutation({
+    onSuccess: (res, vars) => {
+      void utils.auth.manualPayrollTeams.invalidate(); void utils.auth.listManualPayrollAgents.invalidate(); void utils.auth.manualPayrollMonth.invalidate();
+      const name = teamSwitches.data?.find(t => t.id === vars.teamId)?.name ?? "The team";
+      toast.success(res.manual ? `${name} is now paid by Manual Entry` : `${name} is back on the uploaded file`);
+      for (const w of res.warnings) toast.warning(w, { duration: Infinity, closeButton: true });
+    },
+    onError: (e) => toast.error(e.message),
+  });
   const inputClass = "w-full border border-input bg-background text-foreground rounded-md px-3 py-2 text-sm mt-1";
 
   return (
@@ -97,6 +108,25 @@ export function ManualPayrollEntry() {
             });
           }}>{busy ? "Saving..." : "Save Payroll Record"}</Button>
         </fieldset>
+      </CardContent>
+    </Card>
+    <Card>
+      <CardHeader className="pb-3">
+        <CardTitle className="text-base">Teams paid by Manual Entry</CardTitle>
+        <p className="text-xs text-muted-foreground">Tick a team to enter its salaries by hand instead of taking them from the uploaded file. Its agents then appear on this page, and the file upload leaves their rows out and tells you so. Unticking puts the team back on the file. Existing salary rows are never changed by this switch.</p>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        <QueryError error={teamSwitches.error} onRetry={() => teamSwitches.refetch()} />
+        {teamSwitches.data && teamSwitches.data.length === 0 && <p className="text-sm text-muted-foreground">No teams yet. Create them in Operations.</p>}
+        {teamSwitches.data?.some(t => !t.canChange) && <p className="text-xs text-muted-foreground">Only HR and the owner can change these.</p>}
+        {(teamSwitches.data ?? []).map(t => (
+          <label key={t.id} className={`flex items-start gap-2 text-sm ${t.alwaysManual ? "opacity-70" : "cursor-pointer"}`}>
+            <input type="checkbox" className="mt-1" checked={t.manual || t.alwaysManual} disabled={t.alwaysManual || !t.canChange || setTeam.isPending}
+              onChange={(e) => { const on = e.target.checked; if (confirm(on ? `Pay team ${t.name} by Manual Entry? Its ${t.agents} agent${t.agents === 1 ? "" : "s"} will be left out of the uploaded file from now on.` : `Put team ${t.name} back on the uploaded file? Its agents will no longer be offered on Manual Entry.`)) setTeam.mutate({ teamId: t.id, manual: on }); }} />
+            <span><span className="font-medium">{t.name}</span> <span className="text-xs text-muted-foreground">· {t.clientName ?? "no client"} · {t.agents} agent{t.agents === 1 ? "" : "s"}</span>
+              {t.alwaysManual && <span className="block text-[11px] text-muted-foreground">Always entered by hand: {t.clientName ?? "this client"} has no uploaded file.</span>}</span>
+          </label>
+        ))}
       </CardContent>
     </Card>
     <Card>
