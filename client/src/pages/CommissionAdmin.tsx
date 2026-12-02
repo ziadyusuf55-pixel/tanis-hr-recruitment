@@ -465,7 +465,9 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
     const example = ["67164", "Alex", 800, "March 2026"];
     const ws = XLSX.utils.aoa_to_sheet([headers, example]);
     const wb2 = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb2, ws, "Commission");
+    // Batch 57: the upload reads payments from a tab named "Manus Upload" — the template used to name its tab
+    // "Commission", so a filled-in template was answered with "No valid data found".
+    XLSX.utils.book_append_sheet(wb2, ws, "Manus Upload");
     XLSX.writeFile(wb2, "commission_template.xlsx");
   }
 
@@ -871,11 +873,11 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                 <li>Fill the yellow Commission column for eligible agents</li>
                 <li>For training bonus — fill the same column for ALL agents equally</li>
                 <li>Click "Upload Commission" above — select Pay Cycle and Performance Month</li>
-                <li>Upload the file — commission appears on the agent's payslip labeled "Commission (Month performance)"</li>
+                <li>Upload the file — the agent sees it in their portal as upcoming commission. It is NOT added to payroll: type the amount on the salary row; the Payroll page warns when the two differ</li>
                 <li>Backdating is supported — you can attach commission to any past pay cycle</li>
               </ol>
               <p className="text-xs mt-3 font-medium">
-                Required columns: CRDTS, Commission (EGP) | Optional: Alias, Performance Month
+                The tab must be named "Manus Upload". Required columns: CRDTS, Commission (EGP) | Optional: Alias, Performance Month
               </p>
             </div>
           </div>

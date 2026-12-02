@@ -15,6 +15,7 @@ import {
 import { useLocation } from "wouter";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { canAccessPath } from "@/lib/roleTabs";
+import { HeadcountCard } from "@/components/HeadcountCard";
 
 type Period = "week" | "month" | "all";
 
@@ -241,6 +242,9 @@ export default function Dashboard() {
           </div>
         </section>
       )}
+
+      {/* ═══ COMPANY HEADCOUNT (Batch 57) ═══ */}
+      <HeadcountCard />
 
       {/* ═══ BUSINESS AT A GLANCE ═══ */}
       <section className="space-y-3">

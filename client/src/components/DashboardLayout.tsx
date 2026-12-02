@@ -34,6 +34,7 @@ import {
 import { CSSProperties, useEffect, useRef, useState, useCallback } from "react";
 import React from "react";
 import { useLocation } from "wouter";
+import { useLang } from "@/lib/i18n";
 import { DashboardLayoutSkeleton } from "./DashboardLayoutSkeleton";
 import { Button } from "./ui/button";
 
@@ -269,6 +270,8 @@ function DashboardLayoutContent({
     enabled: !!user,
   });
 
+  // Batch 57: the menu follows the chosen language (العربية / English). Pages are translated batch by batch.
+  const { lang, setLang, t } = useLang();
   const renderLeaf = (item: NavLeaf, indent = false) => {
     const isActive = location === item.path || (item.path !== "/" && location.startsWith(item.path));
     const isRequests = item.path === "/requests";
@@ -278,7 +281,7 @@ function DashboardLayoutContent({
         <SidebarMenuButton
           isActive={isActive}
           onClick={() => setLocation(item.path)}
-          tooltip={item.label}
+          tooltip={t(item.label)}
           className={`h-9 rounded-lg font-normal text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent data-[active=true]:bg-white/10 data-[active=true]:text-sidebar-foreground${indent && !isCollapsed ? " pl-7" : ""}`}
         >
           <div className="relative shrink-0">
@@ -289,7 +292,7 @@ function DashboardLayoutContent({
               </span>
             )}
           </div>
-          <span className="text-sm flex-1">{item.label}</span>
+          <span className="text-sm flex-1">{t(item.label)}</span>
           {showBadge && !isCollapsed && (
             <span className="ml-auto text-[10px] font-bold text-red-400">{Number(unreadCount) > 9 ? "9+" : unreadCount} new</span>
           )}
@@ -319,11 +322,11 @@ function DashboardLayoutContent({
           <SidebarMenuButton
             isActive={isAnyChildActive && !isOpen}
             onClick={toggle}
-            tooltip={group.label}
+            tooltip={t(group.label)}
             className={`h-9 rounded-lg font-normal text-sidebar-foreground/70 hover:text-sidebar-foreground hover:bg-sidebar-accent${isAnyChildActive ? " text-sidebar-foreground" : ""}`}
           >
             <group.icon className="h-4 w-4 shrink-0" />
-            <span className="text-sm flex-1">{group.label}</span>
+            <span className="text-sm flex-1">{t(group.label)}</span>
             {isOpen
               ? <ChevronDown className="h-3.5 w-3.5 text-sidebar-foreground/40 shrink-0" />
               : <ChevronRight className="h-3.5 w-3.5 text-sidebar-foreground/40 shrink-0" />
@@ -417,9 +420,12 @@ function DashboardLayoutContent({
                   <p className="text-xs text-muted-foreground truncate">{user?.email}</p>
                 </div>
                 <DropdownMenuSeparator />
+                <DropdownMenuItem onClick={() => setLang(lang === "ar" ? "en" : "ar")} className="cursor-pointer" data-testid="language-switch">
+                  {lang === "ar" ? "English" : "العربية"}
+                </DropdownMenuItem>
                 <DropdownMenuItem onClick={logout} className="text-destructive focus:text-destructive cursor-pointer">
                   <LogOut className="mr-2 h-3.5 w-3.5" />
-                  Sign out
+                  {t("Sign out")}
                 </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>

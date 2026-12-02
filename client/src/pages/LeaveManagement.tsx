@@ -8,6 +8,7 @@ import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { toast } from "sonner";
 import { CalendarDays, Plus, Check, X } from "lucide-react";
+import { useLang } from "@/lib/i18n";
 
 const BRAND = "#FF6A13";
 
@@ -252,6 +253,73 @@ export default function LeaveManagement() {
   );
 }
 
+/**
+ * Batch 57 (re-audit N05, second half): leave still recorded under the old "STAFF-" code. HR checks each line and
+ * moves the used days onto the employee record — one person, one year, with the numbers in front of them.
+ */
+type OldStaffRow = {
+  staffCode: string; year: number; name: string | null; link: "one" | "none" | "many"; employeeCode: string | null; linkedCodes: string[];
+  old: { casualTotal: number; casualUsed: number; annualTotal: number; annualUsed: number } | null;
+  target: { casualTotal: number; casualUsed: number; annualTotal: number; annualUsed: number } | null;
+  requests: number; pendingRequests: number;
+};
+function OldStaffBalances() {
+  const { t } = useLang();
+  const utils = trpc.useUtils();
+  const { data: rows = [], isError } = trpc.leave.staffBalances.useQuery(undefined, { retry: false });
+  const [days, setDays] = useState<Record<string, { casual: string; annual: string }>>({});
+  const merge = trpc.leave.mergeStaffBalance.useMutation({
+    onSuccess: (res) => {
+      toast.success(`Moved to ${res.employeeCode}`);
+      for (const w of res.warnings) toast.warning(w, { duration: Infinity, closeButton: true });
+      utils.leave.staffBalances.invalidate(); utils.leave.listBalances.invalidate(); utils.leave.listRequests.invalidate();
+    },
+    onError: (e: { message?: string }) => toast.error(e.message ?? "Error", { duration: Infinity, closeButton: true }),
+  });
+  if (isError) return null;
+  const list = rows as OldStaffRow[];
+  return (
+    <div className="rounded-xl border p-4 space-y-3" data-testid="old-staff-balances">
+      <div>
+        <p className="text-sm font-semibold">{t("Old staff balances")}</p>
+        <p className="text-xs text-muted-foreground">{t("Leave that staff took before their requests were moved onto their employee record. Check each line, then move the used days across.")}</p>
+      </div>
+      {list.length === 0 && <p className="text-xs text-muted-foreground">{t("Nothing to move.")}</p>}
+      {list.map(r => {
+        const key = `${r.staffCode}|${r.year}`;
+        const typed = days[key] ?? { casual: String(r.old?.casualUsed ?? 0), annual: String(r.old?.annualUsed ?? 0) };
+        const needsTarget = Number(typed.casual) + Number(typed.annual) > 0 && !r.target;
+        return (
+          <div key={key} className="rounded-lg border p-3 space-y-2 text-xs">
+            <p className="text-sm font-medium">{r.name ?? r.staffCode} · {r.year}{r.employeeCode ? <span className="font-normal text-muted-foreground"> → {r.employeeCode}</span> : null}</p>
+            <div className="grid sm:grid-cols-2 gap-2">
+              <p><span className="text-muted-foreground">{t("Old balance")}:</span> {r.old ? `${r.old.casualUsed}/${r.old.casualTotal} ${t("Casual used")} · ${r.old.annualUsed}/${r.old.annualTotal} ${t("Annual used")}` : "—"}</p>
+              <p><span className="text-muted-foreground">{t("Employee record")}:</span> {r.target ? `${r.target.casualUsed}/${r.target.casualTotal} ${t("Casual used")} · ${r.target.annualUsed}/${r.target.annualTotal} ${t("Annual used")}` : "—"}</p>
+            </div>
+            {r.requests > 0 && <p className="text-muted-foreground">{r.requests} {t("requests filed under the old code")}{r.pendingRequests ? ` (${r.pendingRequests} pending)` : ""}</p>}
+            {r.link === "none" && <p role="alert" className="text-amber-800">{t("No employee record is linked to this login — nothing to move it to.")}</p>}
+            {r.link === "many" && <p role="alert" className="text-amber-800">{t("This login is linked to more than one employee record. Fix the link first.")} ({r.linkedCodes.join(", ")})</p>}
+            {r.link === "one" && needsTarget && <p role="alert" className="text-amber-800">{t("The employee has no balance for this year yet. Seed it first on the Balances tab.")}</p>}
+            {r.link === "one" && (
+              <div className="flex items-end gap-2 flex-wrap">
+                <label className="space-y-1"><span className="block text-muted-foreground">{t("Casual used")}</span>
+                  <Input type="number" min={0} max={r.old?.casualUsed ?? 0} className="h-8 w-24" value={typed.casual} onChange={e => setDays(d => ({ ...d, [key]: { ...typed, casual: e.target.value } }))} /></label>
+                <label className="space-y-1"><span className="block text-muted-foreground">{t("Annual used")}</span>
+                  <Input type="number" min={0} max={r.old?.annualUsed ?? 0} className="h-8 w-24" value={typed.annual} onChange={e => setDays(d => ({ ...d, [key]: { ...typed, annual: e.target.value } }))} /></label>
+                <Button size="sm" disabled={merge.isPending || needsTarget} onClick={() => {
+                  const casual = Math.max(0, Math.floor(Number(typed.casual) || 0)), annual = Math.max(0, Math.floor(Number(typed.annual) || 0));
+                  if (!window.confirm(`Add ${casual} casual and ${annual} annual used day(s) to ${r.employeeCode} for ${r.year}, clear the old balance, and move ${r.requests} request(s)?`)) return;
+                  merge.mutate({ staffCode: r.staffCode, year: r.year, addCasualUsed: casual, addAnnualUsed: annual });
+                }}>{t("Move to employee record")}</Button>
+              </div>
+            )}
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
 function StaffLeaveSection() {
   const utils = trpc.useUtils();
   const { data: allReqs = [] } = trpc.leave.listRequests.useQuery({});
@@ -266,6 +334,7 @@ function StaffLeaveSection() {
   const fmtDate = (d: unknown) => d ? new Date(String(d)).toLocaleDateString("en-EG") : "—";
   return (
     <div className="space-y-4">
+      <OldStaffBalances />
       <p className="text-sm text-muted-foreground">{staffReqs.length} staff leave request(s) — {pending.length} pending</p>
       {pending.length === 0 && <p className="text-center py-8 text-sm text-muted-foreground">No pending staff leave requests</p>}
       {pending.map(r => (

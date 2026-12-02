@@ -1297,6 +1297,76 @@ const interviewsRouter = router({
 });
 
 const dashboardRouter = router({
+    /**
+     * Batch 57 (owner request 2 Dec 2026): how many employees the company has, and how that changed month by month.
+     * Everyone on the books counts — agents, team leads and management — demo accounts never.
+     */
+    headcount: roleProcedure("hr", "manager", "ops_manager", "finance")
+      .input(z.object({ months: z.number().int().min(1).max(36).default(12) }).optional())
+      .query(async ({ input }) => {
+        const { getDb } = await import("./db");
+        const { workforceAgents, campaigns, clients, teams, agentSeparations } = await import("../drizzle/schema");
+        const { headcountSeries, isFormerStatus } = await import("@shared/headcount");
+        const cairoDateKey = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+        const db = await getDb();
+        if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+        const [rows, campRows, clientRows, teamRows, sepRows] = await Promise.all([
+          db.select({
+            id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, agentStatus: workforceAgents.agentStatus,
+            employeeType: workforceAgents.employeeType, isDemo: workforceAgents.isDemo, joinDate: workforceAgents.joinDate, createdAt: workforceAgents.createdAt,
+            campaignId: workforceAgents.campaignId, teamId: workforceAgents.teamId,
+          }).from(workforceAgents),
+          db.select({ id: campaigns.id, clientId: campaigns.clientId }).from(campaigns),
+          db.select({ id: clients.id, name: clients.name }).from(clients),
+          db.select({ id: teams.id, name: teams.name, isActive: teams.isActive }).from(teams),
+          db.select({ agentCode: agentSeparations.agentCode, lastWorkingDay: agentSeparations.lastWorkingDay, effectiveAt: agentSeparations.effectiveAt, appliedAt: agentSeparations.appliedAt }).from(agentSeparations),
+        ]);
+        const todayKey = cairoDateKey(Date.now());
+        const dayOf = (ms: number | Date | null | undefined) => (ms == null ? null : cairoDateKey(typeof ms === "number" ? ms : new Date(ms).getTime()));
+        const lastDay = new Map<string, string>();
+        for (const sp of sepRows) {
+          const d = sp.lastWorkingDay ?? dayOf(sp.effectiveAt) ?? dayOf(sp.appliedAt);
+          if (d && (!lastDay.has(sp.agentCode) || d > lastDay.get(sp.agentCode)!)) lastDay.set(sp.agentCode, d);
+        }
+        const real = rows.filter(r => !r.isDemo);
+        const people = real.map(r => ({
+          code: r.traineeCode, name: r.fullName, status: r.agentStatus,
+          startKey: dayOf(r.joinDate) ?? dayOf(r.createdAt) ?? todayKey,
+          startIsGuess: r.joinDate == null,
+          leftKey: isFormerStatus(r.agentStatus) ? (lastDay.get(r.traineeCode) ?? null) : null,
+        }));
+        const series = headcountSeries(people, { todayKey, months: input?.months ?? 12 });
+
+        const clientOfCampaign = new Map(campRows.map(c => [c.id, c.clientId]));
+        const clientName = new Map(clientRows.map(c => [c.id, c.name]));
+        const teamName = new Map(teamRows.filter(t => t.isActive).map(t => [t.id, t.name]));
+        const working = real.filter(r => r.agentStatus === "active");
+        const onHold = real.filter(r => r.agentStatus === "frozen" || r.agentStatus === "inactive");
+        const kind = (t: string | null) => (t === "agent" || !t ? "agents" : t === "team_lead" ? "teamLeads" : "management");
+        const byType = { agents: 0, teamLeads: 0, management: 0 };
+        const groups = new Map<string, { client: string; team: string; count: number }>();
+        for (const r of working) {
+          byType[kind(r.employeeType)]++;
+          const cid = r.campaignId != null ? clientOfCampaign.get(r.campaignId) : null;
+          const client = kind(r.employeeType) === "management" ? "Management" : cid != null ? (clientName.get(cid) ?? "No client") : "No client";
+          const team = kind(r.employeeType) === "management" ? "—" : (r.teamId != null ? teamName.get(r.teamId) : undefined) ?? "Tanis";
+          const key = `${client}\u0000${team}`;
+          const g = groups.get(key) ?? { client, team, count: 0 };
+          g.count++; groups.set(key, g);
+        }
+        // Anything unusual is said, never hidden (owner rule).
+        const names = (list: Array<{ code: string; name: string | null }>) => list.slice(0, 15).map(p => `${p.name ?? "?"} (${p.code})`).join(", ") + (list.length > 15 ? ` and ${list.length - 15} more` : "");
+        const warnings: string[] = [];
+        if (series.unknownLeft.length) warnings.push(`${series.unknownLeft.length} former employee${series.unknownLeft.length === 1 ? " has" : "s have"} no last working day, so the monthly history leaves them out: ${names(series.unknownLeft)}.`);
+        if (series.guessedStart.length) warnings.push(`${series.guessedStart.length} employee${series.guessedStart.length === 1 ? " has" : "s have"} no join date. The day their record was created is used instead — type the real date on their profile if it differs: ${names(series.guessedStart)}.`);
+        return {
+          asOf: todayKey,
+          working: working.length, onHold: onHold.length, byType,
+          groups: Array.from(groups.values()).sort((a, b) => a.client.localeCompare(b.client) || a.team.localeCompare(b.team)),
+          months: series.months, warnings,
+        };
+      }),
+
     pipelineCounts: staffProcedure
       .input(z.object({ period: z.enum(["week", "month", "all"]).default("month") }))
       .query(({ input }) => getPipelineCounts(input.period)),
@@ -9862,6 +9932,105 @@ const leaveRouter = router({
     }),
 
   /** Batch 47: everyone's unused annual leave for a year, the most the policy lets HR carry, and what is approved. */
+  /**
+   * Batch 57 (re-audit N05, second half): leave that staff took under the old "STAFF-<login>" code. Batch 56 moved
+   * NEW requests onto the employee record; this lists what is still on the old code so HR can move it across,
+   * one person and one year at a time. Nothing is added up automatically.
+   */
+  staffBalances: roleProcedure("hr")
+    .query(async () => {
+      const { getDb } = await import("./db");
+      const { leaveBalances, leaveRequests, workforceAgents, users } = await import("../drizzle/schema");
+      const { like, inArray } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) return [];
+      const [balances, requests, people, logins] = await Promise.all([
+        db.select().from(leaveBalances).where(like(leaveBalances.traineeCode, "STAFF-%")),
+        db.select({ id: leaveRequests.id, traineeCode: leaveRequests.traineeCode, startDate: leaveRequests.startDate, status: leaveRequests.status }).from(leaveRequests).where(like(leaveRequests.traineeCode, "STAFF-%")),
+        db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, openId: workforceAgents.openId }).from(workforceAgents),
+        db.select({ openId: users.openId, name: users.name }).from(users),
+      ]);
+      const staffBalances = balances.filter(b => b.traineeCode.startsWith("STAFF-"));
+      const staffRequests = requests.filter(r => r.traineeCode.startsWith("STAFF-"));
+      const keys = new Set<string>([...staffBalances.map(b => `${b.traineeCode}|${b.year}`), ...staffRequests.map(r => `${r.traineeCode}|${String(r.startDate).slice(0, 4)}`)]);
+      const employeeCodes = Array.from(new Set(people.filter(p => p.openId).map(p => p.traineeCode)));
+      const employeeBalances = employeeCodes.length ? await db.select().from(leaveBalances).where(inArray(leaveBalances.traineeCode, employeeCodes)) : [];
+      const out = Array.from(keys).map(key => {
+        const [staffCode, yearText] = key.split("|") as [string, string];
+        const year = Number(yearText);
+        const openId = staffCode.slice("STAFF-".length);
+        const linked = people.filter(p => p.openId === openId);
+        const old = staffBalances.find(b => b.traineeCode === staffCode && b.year === year) ?? null;
+        const mine = staffRequests.filter(r => r.traineeCode === staffCode && String(r.startDate).slice(0, 4) === yearText);
+        const employee = linked.length === 1 ? linked[0]! : null;
+        const target = employee ? employeeBalances.find(b => b.traineeCode === employee.traineeCode && b.year === year) ?? null : null;
+        return {
+          staffCode, year,
+          name: logins.find(u => u.openId === openId)?.name ?? employee?.fullName ?? null,
+          link: (linked.length === 1 ? "one" : linked.length === 0 ? "none" : "many") as "one" | "none" | "many",
+          employeeCode: employee?.traineeCode ?? null,
+          linkedCodes: linked.map(p => p.traineeCode),
+          old: old ? { casualTotal: old.casualTotal, casualUsed: old.casualUsed, annualTotal: old.annualTotal, annualUsed: old.annualUsed } : null,
+          target: target ? { casualTotal: target.casualTotal, casualUsed: target.casualUsed, annualTotal: target.annualTotal, annualUsed: target.annualUsed } : null,
+          requests: mine.length, pendingRequests: mine.filter(r => r.status === "pending").length,
+        };
+      })
+        // A line is finished when no used days and no requests remain on the old code.
+        .filter(r => (r.old?.casualUsed ?? 0) + (r.old?.annualUsed ?? 0) > 0 || r.requests > 0)
+        .sort((a, b) => String(a.name ?? "").localeCompare(String(b.name ?? "")) || a.year - b.year);
+      return out;
+    }),
+
+  /** Move one person's old staff leave for one year onto their employee record. HR confirms the days to add. */
+  mergeStaffBalance: roleProcedure("hr")
+    .input(z.object({ staffCode: z.string().regex(/^STAFF-.+/), year: z.number().int().min(2020).max(2100), addCasualUsed: z.number().int().min(0).max(366), addAnnualUsed: z.number().int().min(0).max(366) }))
+    .mutation(async ({ input, ctx }) => {
+      const { getDb, carriedDays } = await import("./db");
+      const { leaveBalances, leaveRequests } = await import("../drizzle/schema");
+      const { ledgerProblem } = await import("@shared/leaveCarryOver");
+      const { and, eq, inArray } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const openId = input.staffCode.slice("STAFF-".length);
+      if (ctx.user.role !== "owner" && openId === ctx.user.openId) throw new TRPCError({ code: "FORBIDDEN", message: "You cannot move your own leave balance. Ask another HR user or the owner." });
+      const linked = await allWorkforceRowsForLogin(openId);
+      if (linked.length === 0) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "No employee record is linked to this login, so there is nothing to move the leave to." });
+      if (linked.length > 1) throw new TRPCError({ code: "PRECONDITION_FAILED", message: `This login is linked to ${linked.length} employee records (${linked.map(l => l.traineeCode).join(", ")}). Fix the link first.` });
+      const employee = linked[0]!;
+      const result = await db.transaction(async (tx) => {
+        const [old] = await tx.select().from(leaveBalances).where(and(eq(leaveBalances.traineeCode, input.staffCode), eq(leaveBalances.year, input.year))).for("update").limit(1);
+        const [target] = await tx.select().from(leaveBalances).where(and(eq(leaveBalances.traineeCode, employee.traineeCode), eq(leaveBalances.year, input.year))).for("update").limit(1);
+        const oldCasual = old?.casualUsed ?? 0, oldAnnual = old?.annualUsed ?? 0;
+        if (input.addCasualUsed > oldCasual || input.addAnnualUsed > oldAnnual) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: `The old balance shows ${oldCasual} casual and ${oldAnnual} annual day(s) used in ${input.year}. You cannot move more than that.` });
+        }
+        const adding = input.addCasualUsed + input.addAnnualUsed > 0;
+        if (adding && !target) throw new TRPCError({ code: "PRECONDITION_FAILED", message: `${employee.traineeCode} has no leave balance for ${input.year} yet. Create it on the Balances tab first, then move the days.` });
+        if (adding && target) {
+          const casualUsed = target.casualUsed + input.addCasualUsed, annualUsed = target.annualUsed + input.addAnnualUsed;
+          if (casualUsed > target.casualTotal || annualUsed > target.annualTotal) {
+            throw new TRPCError({ code: "BAD_REQUEST", message: `That would make ${employee.traineeCode} use ${casualUsed} of ${target.casualTotal} casual and ${annualUsed} of ${target.annualTotal} annual days in ${input.year} — more than the allowance. Raise the allowance first, or move fewer days.` });
+          }
+          const [carriedIn, carriedOut] = await Promise.all([carriedDays(tx as never, employee.traineeCode, input.year - 1), carriedDays(tx as never, employee.traineeCode, input.year)]);
+          const problem = ledgerProblem({ year: input.year, annualTotal: target.annualTotal, annualUsed, carriedOut, carriedIn });
+          if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem });
+          await tx.update(leaveBalances).set({ casualUsed, annualUsed, updatedAt: Date.now() }).where(eq(leaveBalances.id, target.id));
+        }
+        if (old) await tx.update(leaveBalances).set({ casualUsed: 0, annualUsed: 0, updatedAt: Date.now() }).where(eq(leaveBalances.id, old.id));
+        // The requests of that year follow the person: history stays readable in one place, and a pending one is
+        // decided against the employee balance.
+        const moved = (await tx.select({ id: leaveRequests.id, startDate: leaveRequests.startDate }).from(leaveRequests).where(eq(leaveRequests.traineeCode, input.staffCode)))
+          .filter(r => String(r.startDate).slice(0, 4) === String(input.year)).map(r => r.id);
+        if (moved.length) await tx.update(leaveRequests).set({ traineeCode: employee.traineeCode, workforceAgentId: employee.id }).where(inArray(leaveRequests.id, moved));
+        return { oldCasual, oldAnnual, moved: moved.length, before: target ? { casualUsed: target.casualUsed, annualUsed: target.annualUsed } : null };
+      });
+      const warnings: string[] = [];
+      const dropped = (result.oldCasual - input.addCasualUsed) + (result.oldAnnual - input.addAnnualUsed);
+      if (dropped > 0) warnings.push(`${dropped} day(s) used on the old balance were NOT added to ${employee.traineeCode} (${result.oldCasual - input.addCasualUsed} casual, ${result.oldAnnual - input.addAnnualUsed} annual). The old balance is now cleared, so they are no longer counted anywhere.`);
+      await auditEntry(ctx.user, "staff_leave_balance_moved", "agent", employee.traineeCode, JSON.stringify({ staffCode: input.staffCode, year: input.year, added: { casual: input.addCasualUsed, annual: input.addAnnualUsed }, oldUsed: { casual: result.oldCasual, annual: result.oldAnnual }, before: result.before, requestsMoved: result.moved }));
+      return { ok: true, employeeCode: employee.traineeCode, requestsMoved: result.moved, warnings };
+    }),
+
   carryOverList: roleProcedure("hr", "manager")
     .input(z.object({ fromYear: z.number().int().min(2020).max(2099) }))
     .query(async ({ input }) => {
