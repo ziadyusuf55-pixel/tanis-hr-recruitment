@@ -89,6 +89,16 @@ function DialogOverlay({
 
 DialogOverlay.displayName = "DialogOverlay";
 
+/**
+ * Batch 58 (owner report 2 Dec 2026: "the screen shows as minimized when I upload payroll or commission").
+ * The dialog's default width is `sm:max-w-lg`. A page asking for a wider dialog wrote `max-w-3xl`, which does not
+ * replace a `sm:` rule — so on a computer every "wide" dialog stayed narrow and scrolled sideways. A plain `max-w-*`
+ * is now applied from the `sm` size up; on a phone the dialog keeps its margin from the screen edge.
+ */
+export function dialogWidthClasses(className: string | undefined): string | undefined {
+  return className?.replace(/(^|\s)max-w-(\S+)/g, "$1sm:max-w-$2");
+}
+
 function DialogContent({
   className,
   children,
@@ -125,7 +135,7 @@ function DialogContent({
         data-slot="dialog-content"
         className={cn(
           "bg-background data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0 data-[state=closed]:zoom-out-95 data-[state=open]:zoom-in-95 fixed top-[50%] left-[50%] z-50 grid w-full max-w-[calc(100%-2rem)] translate-x-[-50%] translate-y-[-50%] gap-4 rounded-lg border p-6 shadow-lg duration-200 sm:max-w-lg",
-          className
+          dialogWidthClasses(className)
         )}
         onEscapeKeyDown={handleEscapeKeyDown}
         {...props}
