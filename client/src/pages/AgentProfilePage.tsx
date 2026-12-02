@@ -23,6 +23,7 @@ import {
   DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
+import { IssueWarningForm, PolicyLine } from "@/components/IssueWarningForm";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Eye } from "lucide-react";
 import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
@@ -1833,21 +1834,16 @@ function AgentHistoryTab({ crdts, traineeCode }: { crdts: string; traineeCode: s
 }
 
 // ─── Warnings Tab ─────────────────────────────────────────────────────────────
-type WarningKind = "verbal" | "written" | "final" | "investigation" | "deduction";
 function WarningsTab({ traineeCode, agentName, canDelete }: { traineeCode: string; agentName: string; canDelete: boolean }) {
   const utils = trpc.useUtils();
   const { data: warnings = [], isLoading } = trpc.warnings.list.useQuery({ traineeCode });
   const [showForm, setShowForm] = useState(false);
-  const [type, setType] = useState<WarningKind>("verbal");
-  const [reason, setReason] = useState("");
-  const [note, setNote] = useState("");
-
-  const issue = trpc.warnings.issue.useMutation({
-    onSuccess: () => { utils.warnings.list.invalidate(); utils.warnings.countFor.invalidate(); setShowForm(false); setReason(""); setNote(""); toast.success("Warning issued"); },
-    onError: (e) => toast.error(e.message),
-  });
+  // Batch 59: the form (date it happened, Quantum violation, action, KPI) is the shared IssueWarningForm.
   const del = trpc.warnings.delete.useMutation({
-    onSuccess: () => { utils.warnings.list.invalidate(); utils.warnings.countFor.invalidate(); toast.success("Warning deleted"); },
+    onSuccess: (res) => {
+      utils.warnings.invalidate(); toast.success("Warning deleted");
+      for (const w of res.warnings) toast.warning(w, { duration: Infinity, closeButton: true });
+    },
     onError: (e) => toast.error(e.message),
   });
 
@@ -1862,7 +1858,7 @@ function WarningsTab({ traineeCode, agentName, canDelete }: { traineeCode: strin
   };
   const typeOf = (t: string) => TYPE_CONFIG[t] ?? { label: t || "Warning", color: "bg-muted text-foreground border-border" };
 
-  type Warning = { id: number; warningType: string; reason: string; issuedBy: string | null; issuedAt: number; note: string | null };
+  type Warning = { id: number; warningType: string; reason: string; issuedBy: string | null; issuedAt: number; note: string | null; policy?: Parameters<typeof PolicyLine>[0]["policy"] };
 
   return (
     <div className="space-y-4">
@@ -1880,36 +1876,7 @@ function WarningsTab({ traineeCode, agentName, canDelete }: { traineeCode: strin
       {showForm && (
         <div className="rounded-xl border border-red-200 bg-red-50 p-4 space-y-3">
           <p className="text-sm font-semibold text-red-800">Issue Warning to {agentName}</p>
-          <div>
-            <label className="text-xs font-medium text-muted-foreground block mb-1">Warning Type *</label>
-            <select value={type} onChange={e => setType(e.target.value as WarningKind)}
-              className="w-full h-9 rounded-lg border px-2 text-sm bg-background">
-              <option value="verbal">Verbal Warning</option>
-              <option value="written">Written Warning</option>
-              <option value="final">Final Warning</option>
-              <option value="investigation">Investigation</option>
-              <option value="deduction">Deduction</option>
-            </select>
-          </div>
-          <div>
-            <label className="text-xs font-medium text-muted-foreground block mb-1">Reason * (minimum 10 characters)</label>
-            <textarea rows={3} value={reason} onChange={e => setReason(e.target.value)}
-              placeholder="Describe the reason for this warning in detail..."
-              className="w-full rounded-lg border px-3 py-2 text-sm bg-background resize-none" />
-          </div>
-          <div>
-            <label className="text-xs font-medium text-muted-foreground block mb-1">Additional Notes (optional)</label>
-            <input value={note} onChange={e => setNote(e.target.value)} placeholder="Follow-up actions, conditions, etc."
-              className="w-full h-9 rounded-lg border px-2 text-sm bg-background" />
-          </div>
-          <div className="flex gap-2">
-            <button onClick={() => issue.mutate({ traineeCode, warningType: type, reason, note: note || undefined })}
-              disabled={issue.isPending || reason.length < 10}
-              className="flex-1 py-2 rounded-lg text-sm font-semibold bg-red-600 text-white hover:bg-red-700 disabled:opacity-50">
-              {issue.isPending ? "Issuing…" : "Issue Warning"}
-            </button>
-            <button onClick={() => setShowForm(false)} className="px-4 py-2 rounded-lg text-sm border hover:bg-muted/50">Cancel</button>
-          </div>
+          <IssueWarningForm traineeCode={traineeCode} onDone={() => setShowForm(false)} onCancel={() => setShowForm(false)} />
         </div>
       )}
 
@@ -1936,6 +1903,7 @@ function WarningsTab({ traineeCode, agentName, canDelete }: { traineeCode: strin
               </button>}
             </div>
             <p className="text-sm">{w.reason}</p>
+            <PolicyLine policy={w.policy} />
             {w.note && <p className="text-xs text-muted-foreground italic">Note: {w.note}</p>}
           </div>
         ))}

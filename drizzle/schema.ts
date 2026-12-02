@@ -1667,6 +1667,23 @@ export const agentWarnings = mysqlTable("agent_warnings", {
 });
 export type AgentWarning = typeof agentWarnings.$inferSelect;
 
+// ─── Quantum conduct policy details of a warning (Batch 59) ─────────────────
+/** One row per warning that was issued for a violation in the Quantum deduction list: which violation, on which
+ *  day, which time that month, what the list suggested and what the person confirmed. Payroll is never written. */
+export const warningViolations = mysqlTable("warning_violations", {
+  warningId:       int("warningId").primaryKey(),
+  traineeCode:     varchar("traineeCode", { length: 100 }).notNull(),
+  violation:       varchar("violation", { length: 40 }).notNull(),
+  incidentDate:    varchar("incidentDate", { length: 10 }).notNull(),   // YYYY-MM-DD
+  occurrence:      int("occurrence").notNull(),                          // 1 = first time that month
+  suggestedAction: varchar("suggestedAction", { length: 120 }),
+  actionTaken:     varchar("actionTaken", { length: 200 }).notNull(),
+  suggestedKpiPct: int("suggestedKpiPct"),
+  kpiPct:          int("kpiPct").notNull().default(0),                   // percent of the 5,000 conduct KPI
+  createdAt:       bigint("createdAt", { mode: "number" }).notNull(),
+}, (t) => ({ byPersonMonth: index("warning_violations_person_date").on(t.traineeCode, t.incidentDate) }));
+export type WarningViolation = typeof warningViolations.$inferSelect;
+
 // ─── Agent Presence ───────────────────────────────────────────────────────────
 export const agentPresence = mysqlTable("agent_presence", {
   traineeCode: varchar("traineeCode", { length: 100 }).primaryKey(),

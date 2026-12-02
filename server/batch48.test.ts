@@ -208,7 +208,7 @@ describe("comments and warnings leave a trace when removed", () => {
     await expect(appRouter.createCaller(staff("team_lead")).warnings.issue(input)).rejects.toMatchObject({ code: "FORBIDDEN" });
     expect(writes).toHaveLength(0);
     tables.set(workforceAgents, someoneElse());
-    expect(await appRouter.createCaller(staff("team_lead")).warnings.issue(input)).toEqual({ ok: true });
+    expect(await appRouter.createCaller(staff("team_lead")).warnings.issue(input)).toEqual({ ok: true, warnings: [] });
   });
 });
 

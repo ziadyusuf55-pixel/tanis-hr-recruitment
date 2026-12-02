@@ -14,6 +14,8 @@ import {
 // Only pure frontend helpers and source are loaded; no router or database imports.
 const source = (path: string) => readFileSync(resolve(import.meta.dirname, "..", path), "utf8");
 const warnings = source("client/src/pages/WarningsAdmin.tsx");
+// Batch 59: the issue form (date, type, Quantum violation, reason) moved into one shared component.
+const issueForm = source("client/src/components/IssueWarningForm.tsx");
 const operations = source("client/src/pages/Operations.tsx");
 const roleTabs = source("client/src/lib/roleTabs.ts");
 
@@ -134,7 +136,7 @@ describe("Batch 29 existing WarningsAdmin action visibility and states", () => {
   });
 
   it("gates both the issue launcher and the existing form", () => {
-    expect(warnings).toMatch(/\{canIssueWarnings && \(\s*<Button[^>]*disabled=\{issueMut\.isPending\}/);
+    expect(warnings).toMatch(/\{canIssueWarnings && \(\s*<Button className="gap-1.5" onClick/);
     expect(warnings).toContain("{canIssueWarnings && showForm && (");
     expect(warnings).toContain("onClick={() => setShowForm(!showForm)}");
   });
@@ -147,12 +149,12 @@ describe("Batch 29 existing WarningsAdmin action visibility and states", () => {
     expect(action).toContain("aria-label=");
   });
 
-  it("freezes the form, launcher, cancel and submission while an issue is pending", () => {
-    expect(warnings).toContain("<fieldset disabled={issueMut.isPending}");
-    expect(warnings).toContain('<Button variant="outline" disabled={issueMut.isPending} onClick={() => setShowForm(false)}>Cancel</Button>');
-    expect(warnings).toContain("disabled={!form.traineeCode || form.reason.length < 10 || agentsLoading || !!agentsError || issueMut.isPending}");
-    expect(warnings).toContain("if (!canIssueWarnings || issueMut.isPending || agentsLoading || agentsError || !form.traineeCode || form.reason.length < 10) return;");
-    expect(warnings).toContain('{issueMut.isPending ? "Issuing..." : "Issue Warning"}');
+  it("freezes the form and its submission while an issue is pending", () => {
+    expect(issueForm).toContain("<fieldset disabled={issue.isPending}");
+    expect(issueForm).toContain("disabled={!ready || issue.isPending}");
+    expect(issueForm).toContain("const ready = !!traineeCode && dateOk && reason.trim().length >= 10");
+    expect(issueForm).toContain('{issue.isPending ? "Issuing…" : "Issue Warning"}');
+    expect(warnings).toContain("{form.traineeCode && (");
   });
 
   it("infers form/type contracts, preserves nullable query inference, and avoids casts", () => {
@@ -161,7 +163,7 @@ describe("Batch 29 existing WarningsAdmin action visibility and states", () => {
     expect(warnings).toContain("useState<WarningForm>(EMPTY_FORM)");
     expect(warnings).toContain("const filtered = warnings.filter");
     expect(warnings).toContain("agents.filter(a => a.isActive)");
-    expect(warnings).toContain("if (isWarningType(warningType)) setForm");
+    expect(issueForm).toContain("(Object.keys(WARNING_KIND_LABEL) as WarningKind[]).map");
     expect(warnings).not.toMatch(/\bas\s+(?:any|unknown|string|WarningRow|Array|"verbal")\b/);
     expect(warnings).not.toContain("type WarningRow");
     expect(warnings).toContain('(w.agentName ?? "").toLowerCase()');
@@ -169,13 +171,14 @@ describe("Batch 29 existing WarningsAdmin action visibility and states", () => {
     expect(warnings).toContain('w.issuedBy ?? "—"');
   });
 
-  it("keeps the draft on failure and resets it only after successful issuance", () => {
-    const mutation = between(warnings, "const issueMut =", "const deleteMut =");
-    expect(mutation).toContain("onSuccess: () => { utils.warnings.listAll.invalidate(); setShowForm(false); setForm(EMPTY_FORM);");
-    expect(mutation).toContain("onError: e => toast.error(e.message)");
-    expect(mutation.slice(mutation.indexOf("onError:"))).not.toContain("setForm");
-    expect(mutation.slice(mutation.indexOf("onError:"))).not.toContain("setShowForm");
-    expect(warnings).toContain("note: form.note || undefined");
+  it("keeps the draft on failure and closes the form only after successful issuance", () => {
+    const mutation = between(issueForm, "const issue = trpc.warnings.issue.useMutation", "const kpiNumber");
+    expect(mutation).toContain("utils.warnings.invalidate();");
+    expect(mutation.indexOf("onDone();")).toBeLessThan(mutation.indexOf("onError:"));
+    expect(mutation.slice(mutation.indexOf("onError:"))).not.toContain("onDone");
+    expect(mutation.slice(mutation.indexOf("onError:"))).not.toContain("setReason");
+    expect(warnings).toContain("onDone={() => { setShowForm(false); setForm(EMPTY_FORM); }}");
+    expect(issueForm).toContain("note: note.trim() || undefined");
   });
 
   it("does not query warning data for unauthorized roles or agent choices for a closed form", () => {
@@ -197,7 +200,7 @@ describe("Batch 29 existing WarningsAdmin action visibility and states", () => {
 
   it("preserves the existing five warning types and agent/type/reason search", () => {
     for (const type of ["verbal", "written", "final", "investigation", "deduction"]) {
-      expect(warnings).toContain(`<option value="${type}">`);
+      expect(between(issueForm, "export const WARNING_KIND_LABEL", "};")).toContain(`${type}:`);
     }
     const search = between(warnings, "const filtered =", "\n  return (");
     for (const field of ["agentName", "agentAlias", "traineeCode", "reason", "warningType"]) {

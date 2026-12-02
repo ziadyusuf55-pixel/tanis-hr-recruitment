@@ -7,6 +7,7 @@ import { useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { recentMonths } from "@/lib/cycle";
 import { toast } from "sonner";
+import { FEEDBACK_SECTIONS, parseFeedback } from "@shared/feedbackFormat";
 import { Button } from "@/components/ui/button";
 import { Label } from "@/components/ui/label";
 import { Input } from "@/components/ui/input";
@@ -3149,6 +3150,11 @@ function MyWarningsCard({ theme }: { theme: Theme }) {
                 </span>
               </div>
               <p className="text-sm mt-1 whitespace-pre-wrap" style={{ color: theme.text }}>{w.reason}</p>
+              {w.policy && (
+                <p className="text-xs mt-1" style={{ color: theme.textMuted }}>
+                  {w.policy.violationLabel} · time number {w.policy.occurrence} that month · {w.policy.actionTaken}{w.policy.kpiPct > 0 ? ` · conduct KPI −${w.policy.kpiPct}%` : ""}
+                </p>
+              )}
               {w.acknowledged ? (
                 <p className="text-xs mt-2" style={{ color: theme.textMuted }}>
                   ✓ Acknowledged{w.acknowledgedAt ? ` on ${new Date(Number(w.acknowledgedAt)).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}` : ""}
@@ -3202,7 +3208,17 @@ function MyClientFeedbackCard({ theme }: { theme: Theme }) {
                 <span className="text-xs font-semibold" style={{ color: theme.text }}>Week of {new Date(`${r.weekOf}T00:00:00`).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}</span>
                 <span className="text-[11px] font-medium px-2 py-0.5 rounded-full border" style={{ borderColor: tone.color, color: tone.color }}>{tone.label}</span>
               </div>
-              <p className="text-sm mt-1 whitespace-pre-wrap" style={{ color: theme.text }}>{r.feedback}</p>
+              {(() => {
+                // Batch 59: constructive format — Overview, Areas of strength, Areas of improvement.
+                const parts = parseFeedback(r.feedback);
+                if (!parts.structured) return <p className="text-sm mt-1 whitespace-pre-wrap" style={{ color: theme.text }}>{r.feedback}</p>;
+                return FEEDBACK_SECTIONS.filter(sec => parts[sec.key]).map(sec => (
+                  <div key={sec.key} className="mt-2">
+                    <p className="text-xs font-semibold" style={{ color: theme.textMuted }}>{sec.heading}</p>
+                    <p className="text-sm whitespace-pre-wrap" style={{ color: theme.text }}>{parts[sec.key]}</p>
+                  </div>
+                ));
+              })()}
             </div>
           );
         })}

@@ -4633,6 +4633,16 @@ const clientFeedbackRouter = router({
       const where = and(eq(clientFeedback.workforceAgentId, input.workforceAgentId), eq(clientFeedback.weekOf, weekOf), eq(clientFeedback.clientId, input.clientId));
       const [existing] = await db.select({ id: clientFeedback.id }).from(clientFeedback).where(where).limit(1);
       const now = Date.now();
+      // Batch 59 (owner decision 2 Dec 2026): Quantum feedback is constructive — Overview, Areas of strength and
+      // Areas of improvement are all required, whichever screen or file it comes from.
+      if (input.feedback) {
+        const { clients } = await import("../drizzle/schema");
+        const { isPolicyClient } = await import("@shared/quantumPolicy");
+        const { parseFeedback, feedbackFormatProblem } = await import("@shared/feedbackFormat");
+        const [client] = await db.select({ name: clients.name }).from(clients).where(eq(clients.id, input.clientId)).limit(1);
+        const problem = isPolicyClient(client?.name) ? feedbackFormatProblem(parseFeedback(input.feedback)) : null;
+        if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: `${client?.name} feedback has three parts — Overview, Areas of strength, Areas of improvement. ${problem}` });
+      }
       if (!input.feedback) {
         if (existing) {
           await db.delete(clientFeedback).where(eq(clientFeedback.id, existing.id));
@@ -4648,6 +4658,91 @@ const clientFeedbackRouter = router({
       }
       await auditEntry(ctx.user, existing ? "client_feedback_update" : "client_feedback_create", "agent", String(agent.id), JSON.stringify({ weekOf, agent: agent.fullName ?? null, sentiment: input.sentiment }));
       return { ok: true, saved: true } as const;
+    }),
+
+  /**
+   * Batch 59: load a whole week of constructive feedback in one go (Overview / Areas of strength / Areas of
+   * improvement per agent). Each agent must work for the client; anything that cannot be saved is returned with
+   * the reason — nothing is skipped silently.
+   */
+  importWeek: feedbackWriteProcedure
+    .input(z.object({
+      clientId: z.number().int().positive(), weekOf: WEEK_KEY,
+      rows: z.array(z.object({
+        traineeCode: z.string().trim().max(100), // a line with no code is reported back, it does not fail the file
+        sentiment: z.enum(["positive", "neutral", "needs_improvement"]).default("neutral"),
+        overview: z.string().trim().max(1500), strengths: z.string().trim().max(1500), improvements: z.string().trim().max(1500),
+      })).min(1).max(300),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { clientFeedback, workforceAgents, campaigns } = await import("../drizzle/schema");
+      const { composeFeedback, feedbackFormatProblem } = await import("@shared/feedbackFormat");
+      const { and, eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const weekOf = mondayOf(input.weekOf);
+      if (weekOf > mondayOf(cairoDayKey(Date.now()))) throw new TRPCError({ code: "BAD_REQUEST", message: "That week has not started yet. Feedback is loaded for the current week or an earlier one." });
+      const people = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, campaignId: workforceAgents.campaignId }).from(workforceAgents);
+      const clientOfCampaign = new Map((await db.select({ id: campaigns.id, clientId: campaigns.clientId }).from(campaigns)).map(c => [c.id, c.clientId]));
+      const skipped: Array<{ traineeCode: string; why: string }> = [];
+      const seen = new Set<string>();
+      let saved = 0;
+      const writtenByName = ctx.user?.name ?? ctx.user?.email ?? null;
+      for (const row of input.rows) {
+        const code = row.traineeCode.toUpperCase();
+        const agent = people.find(p => p.traineeCode.toUpperCase() === code);
+        const problem = !code ? "No code on this line."
+          : !agent ? "No employee with this code."
+          : seen.has(code) ? "Listed twice in the file — only the first line was used."
+          : (agent.campaignId == null || clientOfCampaign.get(agent.campaignId) !== input.clientId) ? "Does not work for this client."
+          : feedbackFormatProblem(row);
+        if (problem || !agent) { skipped.push({ traineeCode: row.traineeCode, why: problem ?? "No employee with this code." }); continue; }
+        seen.add(code);
+        const feedback = composeFeedback(row);
+        const [existing] = await db.select({ id: clientFeedback.id }).from(clientFeedback)
+          .where(and(eq(clientFeedback.workforceAgentId, agent.id), eq(clientFeedback.weekOf, weekOf), eq(clientFeedback.clientId, input.clientId))).limit(1);
+        const now = Date.now();
+        if (existing) await db.update(clientFeedback).set({ sentiment: row.sentiment, feedback, writtenByName, updatedAt: now }).where(eq(clientFeedback.id, existing.id));
+        else await db.insert(clientFeedback).values({ clientId: input.clientId, workforceAgentId: agent.id, weekOf, sentiment: row.sentiment, feedback, writtenByName, createdAt: now, updatedAt: now });
+        saved++;
+      }
+      await auditEntry(ctx.user, "client_feedback_import", "client", String(input.clientId), JSON.stringify({ weekOf, saved, skipped }));
+      return { ok: true, weekOf, saved, skipped };
+    }),
+
+  /**
+   * Batch 59 (owner request 3 Dec 2026): insights over the weekly notes of one client — each week's tone counts,
+   * each agent's tone week by week, and who needs attention (two "needs improvement" in a row, a tone that
+   * dropped, the same point raised again, no note for two weeks). Read only.
+   */
+  insights: feedbackWriteProcedure
+    .input(z.object({ clientId: z.number().int().positive(), weeks: z.number().int().min(2).max(26).default(8), upTo: WEEK_KEY.optional() }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const { clientFeedback, workforceAgents, campaigns } = await import("../drizzle/schema");
+      const { feedbackInsights, weekRange } = await import("@shared/feedbackInsights");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const weeks = weekRange(mondayOf(input.upTo ?? cairoDayKey(Date.now())), input.weeks);
+      const [entries, people, camps] = await Promise.all([
+        db.select({ workforceAgentId: clientFeedback.workforceAgentId, weekOf: clientFeedback.weekOf, sentiment: clientFeedback.sentiment, feedback: clientFeedback.feedback, clientId: clientFeedback.clientId })
+          .from(clientFeedback).where(eq(clientFeedback.clientId, input.clientId)),
+        db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, campaignId: workforceAgents.campaignId, agentStatus: workforceAgents.agentStatus, employeeType: workforceAgents.employeeType, isDemo: workforceAgents.isDemo, joinDate: workforceAgents.joinDate, createdAt: workforceAgents.createdAt }).from(workforceAgents),
+        db.select({ id: campaigns.id, clientId: campaigns.clientId }).from(campaigns),
+      ]);
+      const clientOfCampaign = new Map(camps.map(c => [c.id, c.clientId]));
+      const mine = entries.filter(e => e.clientId === input.clientId);
+      const noted = new Set(mine.map(e => e.workforceAgentId));
+      const dayOf = (v: number | Date | null | undefined) => (v == null ? null : cairoDayKey(typeof v === "number" ? v : new Date(v).getTime()));
+      const list = people.filter(p => !p.isDemo).map(p => ({
+        id: p.id, traineeCode: p.traineeCode, fullName: p.fullName,
+        // the same people the weekly page lists: active agents working for this client today
+        active: p.agentStatus === "active" && p.employeeType === "agent" && p.campaignId != null && clientOfCampaign.get(p.campaignId) === input.clientId,
+        startKey: dayOf(p.joinDate) ?? dayOf(p.createdAt),
+      })).filter(p => p.active || noted.has(p.id));
+      return feedbackInsights(list, mine, weeks);
     }),
 
   /** Every week recorded for one agent, newest first. */
@@ -9426,7 +9521,101 @@ const presenceRouter = router({
 });
 
 // ─── Warnings Router ─────────────────────────────────────────────────────────
+// ── Batch 59: Quantum conduct policy helpers ────────────────────────────────────────────────────────────────────
+const cairoDayKey = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
+const DAY_KEY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-12-02").refine(d => !Number.isNaN(Date.parse(`${d}T00:00:00Z`)), "That date does not exist");
+
+/** The client an employee works for today (through their campaign), or null. */
+async function clientNameOfEmployee(traineeCode: string): Promise<string | null> {
+  const { getDb } = await import("./db");
+  const { workforceAgents, campaigns, clients } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  const db = await getDb();
+  if (!db) return null;
+  const [me] = await db.select({ campaignId: workforceAgents.campaignId }).from(workforceAgents).where(eq(workforceAgents.traineeCode, traineeCode)).limit(1);
+  if (me?.campaignId == null) return null;
+  const [camp] = await db.select({ clientId: campaigns.clientId }).from(campaigns).where(eq(campaigns.id, me.campaignId)).limit(1);
+  if (camp?.clientId == null) return null;
+  const [client] = await db.select({ name: clients.name }).from(clients).where(eq(clients.id, camp.clientId)).limit(1);
+  return client?.name ?? null;
+}
+
+/** Violation details, tolerant of the table not existing yet (then: no details, and `ready` is false). */
+async function loadWarningViolations(filter?: { traineeCode?: string }) {
+  const { getDb } = await import("./db");
+  const { warningViolations } = await import("../drizzle/schema");
+  const { eq } = await import("drizzle-orm");
+  const { isMissingTable } = await import("./defaultTeam");
+  const db = await getDb();
+  if (!db) return { ready: false, rows: [] as Array<typeof warningViolations.$inferSelect> };
+  try {
+    const rows = filter?.traineeCode
+      ? await db.select().from(warningViolations).where(eq(warningViolations.traineeCode, filter.traineeCode))
+      : await db.select().from(warningViolations);
+    return { ready: true, rows };
+  } catch (error) {
+    if (isMissingTable(error, "warning_violations")) return { ready: false, rows: [] as Array<typeof warningViolations.$inferSelect> };
+    throw error;
+  }
+}
+/** The policy part of a warning as the screens show it. */
+function policyView(d: { violation: string; incidentDate: string; occurrence: number; suggestedAction: string | null; actionTaken: string; suggestedKpiPct: number | null; kpiPct: number } | undefined, labelOf: (code: string) => string) {
+  return d ? { violation: d.violation, violationLabel: labelOf(d.violation), incidentDate: d.incidentDate, occurrence: d.occurrence, suggestedAction: d.suggestedAction, actionTaken: d.actionTaken, suggestedKpiPct: d.suggestedKpiPct, kpiPct: d.kpiPct } : null;
+}
+
 const warningsRouter = router({
+  /**
+   * Batch 59: what the Quantum lists say for THIS person, THIS violation, on THIS day — before anything is saved.
+   * `applies` is false for anyone who does not work for Quantum.
+   */
+  policyFor: roleProcedure("hr", "manager", "ops_manager", "team_lead")
+    .input(z.object({ traineeCode: z.string().min(1), violation: z.string().optional(), date: DAY_KEY.optional() }))
+    .query(async ({ input }) => {
+      const { isPolicyClient, suggestFor, conductKpi, violationByCode } = await import("@shared/quantumPolicy");
+      const clientName = await clientNameOfEmployee(input.traineeCode);
+      if (!isPolicyClient(clientName)) return { applies: false as const, clientName };
+      const date = input.date ?? cairoDayKey(Date.now());
+      const month = date.slice(0, 7);
+      const { ready, rows } = await loadWarningViolations({ traineeCode: input.traineeCode });
+      const thisMonth = rows.filter(r => r.traineeCode === input.traineeCode && r.incidentDate.startsWith(month));
+      const kpi = conductKpi(thisMonth.map(r => r.kpiPct));
+      const same = input.violation ? thisMonth.filter(r => r.violation === input.violation) : [];
+      const suggestion = input.violation && violationByCode(input.violation) ? suggestFor(input.violation, same.length + 1) : null;
+      const notes = [...(suggestion?.notes ?? [])];
+      if (!ready) notes.unshift("The violation list is not switched on in the database yet (table warning_violations). Ask the owner to run the Batch 59 statement.");
+      if (same.some(r => r.incidentDate > date)) notes.push(`There is already a later "${violationByCode(input.violation!)?.label}" this month. Adding an earlier one changes which was the first — check the other entry too.`);
+      if (suggestion?.kpiPct && kpi.rawPct + suggestion.kpiPct > 100) notes.push(`This month's KPI deductions already total ${kpi.rawPct}%. The conduct KPI cannot go below zero, so only ${Math.max(0, 100 - kpi.rawPct)}% is left to lose.`);
+      return { applies: true as const, clientName, ready, date, month, suggestion, notes, monthSoFar: { violations: thisMonth.length, ...kpi } };
+    }),
+
+  /**
+   * Batch 59: the month's conduct KPI for every Quantum employee with a recorded violation — a REMINDER for whoever
+   * types payroll. It is never written to a salary row (owner rule).
+   */
+  kpiMonth: roleProcedure("hr", "manager", "ops_manager", "finance")
+    .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/) }))
+    .query(async ({ input }) => {
+      const { getDb } = await import("./db");
+      const { workforceAgents } = await import("../drizzle/schema");
+      const { conductKpi, violationByCode, KPI_CONDUCT_EGP, KPI_PERFORMANCE_EGP } = await import("@shared/quantumPolicy");
+      const db = await getDb();
+      const { ready, rows } = await loadWarningViolations();
+      const inMonth = rows.filter(r => r.incidentDate.startsWith(input.month));
+      const people = db && inMonth.length ? await db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName }).from(workforceAgents) : [];
+      const nameOf = new Map(people.map(p => [p.traineeCode, p.fullName]));
+      const codes = Array.from(new Set(inMonth.map(r => r.traineeCode)));
+      return {
+        ready, month: input.month, conductEgp: KPI_CONDUCT_EGP, performanceEgp: KPI_PERFORMANCE_EGP,
+        people: codes.map(code => {
+          const mine = inMonth.filter(r => r.traineeCode === code).sort((a, b) => a.incidentDate.localeCompare(b.incidentDate));
+          return {
+            traineeCode: code, fullName: nameOf.get(code) ?? null, ...conductKpi(mine.map(r => r.kpiPct)),
+            items: mine.map(r => ({ date: r.incidentDate, violation: violationByCode(r.violation)?.label ?? r.violation, occurrence: r.occurrence, action: r.actionTaken, kpiPct: r.kpiPct })),
+          };
+        }).sort((a, b) => b.pct - a.pct || String(a.fullName ?? "").localeCompare(String(b.fullName ?? ""))),
+      };
+    }),
+
   /** List all warnings for an agent */
   list: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({ traineeCode: z.string() }))
@@ -9436,7 +9625,10 @@ const warningsRouter = router({
       const { eq, desc } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) return [];
-      return db.select().from(agentWarnings).where(eq(agentWarnings.traineeCode, input.traineeCode)).orderBy(desc(agentWarnings.issuedAt));
+      const rows = await db.select().from(agentWarnings).where(eq(agentWarnings.traineeCode, input.traineeCode)).orderBy(desc(agentWarnings.issuedAt));
+      const { violationByCode } = await import("@shared/quantumPolicy");
+      const details = new Map((await loadWarningViolations({ traineeCode: input.traineeCode })).rows.map(d => [d.warningId, d]));
+      return rows.map(r => ({ ...r, policy: policyView(details.get(r.id), c => violationByCode(c)?.label ?? c) }));
     }),
 
   /** Batch 38: how many formal warnings an employee has — a number only, for the profile header and tab. */
@@ -9460,11 +9652,15 @@ const warningsRouter = router({
     const { eq, desc } = await import("drizzle-orm");
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-    return db.select({
+    const rows = await db.select({
       id: agentWarnings.id, warningType: agentWarnings.warningType, reason: agentWarnings.reason,
       issuedBy: agentWarnings.issuedBy, issuedAt: agentWarnings.issuedAt,
       acknowledged: agentWarnings.acknowledged, acknowledgedAt: agentWarnings.acknowledgedAt,
     }).from(agentWarnings).where(eq(agentWarnings.traineeCode, ctx.agent.traineeCode)).orderBy(desc(agentWarnings.issuedAt));
+    // Batch 59: the employee also sees which violation it was, which time that month, the action and the KPI share.
+    const { violationByCode } = await import("@shared/quantumPolicy");
+    const details = new Map((await loadWarningViolations({ traineeCode: ctx.agent.traineeCode })).rows.filter(d => d.traineeCode === ctx.agent.traineeCode).map(d => [d.warningId, d]));
+    return rows.map(r => ({ ...r, policy: policyView(details.get(r.id), c => violationByCode(c)?.label ?? c) }));
   }),
 
   /** Batch 38: the agent confirms they have read one of THEIR OWN warnings. Someone else's id changes nothing. */
@@ -9506,7 +9702,9 @@ const warningsRouter = router({
     }).from(agentWarnings)
       .leftJoin(workforceAgents, eq(agentWarnings.traineeCode, workforceAgents.traineeCode))
       .orderBy(desc(agentWarnings.issuedAt));
-    return rows;
+    const { violationByCode } = await import("@shared/quantumPolicy");
+    const details = new Map((await loadWarningViolations()).rows.map(d => [d.warningId, d]));
+    return rows.map(r => ({ ...r, policy: policyView(details.get(r.id), c => violationByCode(c)?.label ?? c) }));
   }),
 
   /** Issue a warning — HR/manager only */
@@ -9516,25 +9714,75 @@ const warningsRouter = router({
       warningType: z.enum(["verbal", "written", "final", "investigation", "deduction"]),
       reason: z.string().min(10),
       note: z.string().optional(),
+      // Batch 59 (owner, 2 Dec 2026): the day it HAPPENED — the Hub no longer assumes today.
+      date: DAY_KEY.optional(),
+      // Batch 59: a violation from the Quantum lists, with what the person confirmed. Never applied to payroll.
+      violation: z.string().optional(),
+      actionTaken: z.string().trim().max(200).optional(),
+      kpiPct: z.number().int().min(0).max(100).optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       const { getDb } = await import("./db");
-      const { agentWarnings } = await import("../drizzle/schema");
+      const { agentWarnings, warningViolations } = await import("../drizzle/schema");
+      const { isPolicyClient, suggestFor, violationByCode, conductKpi, POLICY_CLIENT_NAME } = await import("@shared/quantumPolicy");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR" });
       // AP-06: the warning must be for a real employee, and nobody issues one to themselves.
       if (!(await getWorkforceAgentByCode(input.traineeCode))) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
       await assertNotOwnRecord(ctx.user, input.traineeCode, "issue a warning to yourself");
-      await db.insert(agentWarnings).values({
-        traineeCode: input.traineeCode,
-        warningType: input.warningType,
-        reason: input.reason,
-        issuedBy: ctx.user?.name ?? ctx.user?.email ?? "HR",
-        issuedAt: Date.now(),
-        note: input.note ?? null,
+      const today = cairoDayKey(Date.now());
+      const date = input.date ?? today;
+      if (date > today) throw new TRPCError({ code: "BAD_REQUEST", message: "The date is in the future. A warning is recorded for a day that has already happened." });
+      const issuedAt = date === today ? Date.now() : Date.parse(`${date}T10:00:00Z`); // midday in Cairo on that day
+      const warnings: string[] = [];
+
+      // The policy part is worked out and checked BEFORE anything is saved.
+      let detail: null | { violation: string; occurrence: number; suggestedAction: string | null; actionTaken: string; suggestedKpiPct: number | null; kpiPct: number } = null;
+      if (input.violation) {
+        const v = violationByCode(input.violation);
+        if (!v) throw new TRPCError({ code: "BAD_REQUEST", message: "That violation is not in the deduction list." });
+        const clientName = await clientNameOfEmployee(input.traineeCode);
+        if (!isPolicyClient(clientName)) throw new TRPCError({ code: "BAD_REQUEST", message: `The deduction list is for ${POLICY_CLIENT_NAME} employees only. This employee works for ${clientName ?? "no client"} — issue an ordinary warning instead.` });
+        const { ready, rows } = await loadWarningViolations({ traineeCode: input.traineeCode });
+        if (!ready) throw new TRPCError({ code: "PRECONDITION_FAILED", message: "The violation list is not switched on in the database yet (table warning_violations). Ask the owner to run the Batch 59 statement, then try again." });
+        const thisMonth = rows.filter(r => r.traineeCode === input.traineeCode && r.incidentDate.startsWith(date.slice(0, 7)));
+        const same = thisMonth.filter(r => r.violation === v.code);
+        const suggestion = suggestFor(v.code, same.length + 1)!;
+        const actionTaken = (input.actionTaken ?? "").trim();
+        if (!actionTaken) throw new TRPCError({ code: "BAD_REQUEST", message: "Write the action taken (the list's suggestion, or your own decision)." });
+        const kpiPct = input.kpiPct ?? 0;
+        const before = conductKpi(thisMonth.map(r => r.kpiPct));
+        warnings.push(...suggestion.notes);
+        if (suggestion.action && suggestion.action !== "Manager judgment" && actionTaken.toLowerCase() !== suggestion.action.toLowerCase()) warnings.push(`Recorded action "${actionTaken}" is different from the list (${suggestion.action}) for a ${suggestion.occurrence === 1 ? "first" : `number ${suggestion.occurrence}`} "${v.label}" this month.`);
+        if (suggestion.kpiPct !== null && kpiPct !== suggestion.kpiPct) warnings.push(`Recorded KPI deduction ${kpiPct}% is different from the list (${suggestion.kpiPct}%).`);
+        if (before.rawPct + kpiPct > 100) warnings.push(`KPI deductions for ${date.slice(0, 7)} now add up to ${before.rawPct + kpiPct}%. The conduct KPI stops at zero (100%).`);
+        if (same.some(r => r.incidentDate > date)) warnings.push(`There is already a later "${v.label}" this month, recorded as an earlier step. Check that entry.`);
+        if (kpiPct > 0 || /day/i.test(actionTaken)) warnings.push("Nothing was changed in payroll. Type the day deduction on the salary row yourself; the KPI figure is on Warnings → Quantum KPI this month.");
+        detail = { violation: v.code, occurrence: suggestion.occurrence, suggestedAction: suggestion.action, actionTaken, suggestedKpiPct: suggestion.kpiPct, kpiPct };
+      } else if (input.actionTaken || input.kpiPct) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: "Choose the violation first: an action and a KPI deduction belong to a violation from the list." });
+      }
+
+      // The warning and its violation details are saved together or not at all — a failure half-way used to be
+      // possible, and a retry would then have counted the same violation twice.
+      await db.transaction(async (tx) => {
+        const inserted = await tx.insert(agentWarnings).values({
+          traineeCode: input.traineeCode,
+          warningType: input.warningType,
+          reason: input.reason,
+          issuedBy: ctx.user?.name ?? ctx.user?.email ?? "HR",
+          issuedAt,
+          note: input.note ?? null,
+        });
+        if (!detail) return;
+        const warningId = Number((inserted as unknown as Array<{ insertId?: number }>)[0]?.insertId ?? 0);
+        if (!warningId) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The warning could not be linked to its violation details, so nothing was saved. Try again; if it repeats, tell the owner." });
+        await tx.insert(warningViolations).values({ warningId, traineeCode: input.traineeCode, incidentDate: date, createdAt: Date.now(), ...detail });
       });
-      await auditEntry(ctx.user, `warning_issued_${input.warningType}`, "agent", input.traineeCode, JSON.stringify({ reason: input.reason, issuedBy: ctx.user?.name }));
-      return { ok: true };
+      if (date !== today) warnings.push(`Recorded for ${date}, not today.`);
+      if (Date.parse(`${today}T00:00:00Z`) - Date.parse(`${date}T00:00:00Z`) > 60 * 86400000) warnings.push(`${date} is more than 60 days ago. Check the year and month are right.`);
+      await auditEntry(ctx.user, `warning_issued_${input.warningType}`, "agent", input.traineeCode, JSON.stringify({ reason: input.reason, issuedBy: ctx.user?.name, date, recordedOn: today, ...(detail ?? {}) }));
+      return { ok: true, warnings };
     }),
 
   /** Delete a warning — admin/owner only */
@@ -9551,8 +9799,18 @@ const warningsRouter = router({
       const [before] = await db.select().from(agentWarnings).where(eq(agentWarnings.id, input.id)).limit(1);
       if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Warning not found" });
       await db.delete(agentWarnings).where(eq(agentWarnings.id, input.id));
-      await auditEntry(ctx.user, "warning_deleted", "agent", before.traineeCode, undefined, { before });
-      return { ok: true };
+      // Batch 59: its violation details go with it, so the month's count and KPI figure stay right.
+      const { warningViolations } = await import("../drizzle/schema");
+      const violation = (await loadWarningViolations({ traineeCode: before.traineeCode })).rows.find(d => d.warningId === input.id) ?? null;
+      if (violation) await db.delete(warningViolations).where(eq(warningViolations.warningId, input.id));
+      await auditEntry(ctx.user, "warning_deleted", "agent", before.traineeCode, undefined, { before: { ...before, violation } });
+      const warnings: string[] = [];
+      if (violation) {
+        const { violationByCode } = await import("@shared/quantumPolicy");
+        const later = (await loadWarningViolations({ traineeCode: before.traineeCode })).rows.filter(d => d.warningId !== input.id && d.traineeCode === before.traineeCode && d.violation === violation.violation && d.incidentDate.startsWith(violation.incidentDate.slice(0, 7)) && d.occurrence > violation.occurrence);
+        if (later.length) warnings.push(`${later.length} later "${violationByCode(violation.violation)?.label ?? violation.violation}" entr${later.length === 1 ? "y" : "ies"} in ${violation.incidentDate.slice(0, 7)} still show${later.length === 1 ? "s" : ""} the step recorded at the time (${later.map(d => `${d.incidentDate}: time ${d.occurrence}`).join(", ")}). Delete and re-enter them if the action or KPI should change.`);
+      }
+      return { ok: true, warnings };
     }),
 });
 

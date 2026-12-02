@@ -9,6 +9,8 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { AlertTriangle, Plus, Search, Trash2 } from "lucide-react";
+import { IssueWarningForm, PolicyLine } from "@/components/IssueWarningForm";
+import { QuantumPolicyPanel } from "@/components/QuantumPolicyPanel";
 
 type WarningIssueInput = inferRouterInputs<AppRouter>["warnings"]["issue"];
 type WarningType = WarningIssueInput["warningType"];
@@ -32,10 +34,6 @@ const WARNING_COLORS: Record<WarningType, string> = {
   deduction: "bg-purple-100 text-purple-800",
 };
 
-function isWarningType(value: string): value is WarningType {
-  return Object.prototype.hasOwnProperty.call(WARNING_LABELS, value);
-}
-
 function isPathPermissions(value: unknown): value is string[] {
   return Array.isArray(value) && value.every(path => typeof path === "string");
 }
@@ -58,19 +56,14 @@ export default function WarningsAdmin() {
   const { data: warnings = [], isLoading, error: warningsError, refetch: refetchWarnings, isFetching: warningsFetching } = trpc.warnings.listAll.useQuery(undefined, { enabled: canIssueWarnings });
   const { data: agents = [], isLoading: agentsLoading, error: agentsError } = trpc.workforce.list.useQuery({}, { enabled: canIssueWarnings && showForm });
 
-  const issueMut = trpc.warnings.issue.useMutation({
-    onSuccess: () => { utils.warnings.listAll.invalidate(); setShowForm(false); setForm(EMPTY_FORM); toast.success("Warning issued"); },
-    onError: e => toast.error(e.message),
-  });
+  // Batch 59: the form itself (date it happened, Quantum violation, action, KPI) is the shared IssueWarningForm.
   const deleteMut = trpc.warnings.delete.useMutation({
-    onSuccess: () => { utils.warnings.listAll.invalidate(); toast.success("Warning deleted"); },
+    onSuccess: (res) => {
+      utils.warnings.invalidate(); toast.success("Warning deleted");
+      for (const w of res.warnings) toast.warning(w, { duration: Infinity, closeButton: true });
+    },
     onError: e => toast.error(e.message),
   });
-
-  function issueWarning() {
-    if (!canIssueWarnings || issueMut.isPending || agentsLoading || agentsError || !form.traineeCode || form.reason.length < 10) return;
-    issueMut.mutate({ traineeCode: form.traineeCode, warningType: form.warningType, reason: form.reason, note: form.note || undefined });
-  }
 
   const filtered = warnings.filter(w => {
     if (!search) return true;
@@ -79,6 +72,7 @@ export default function WarningsAdmin() {
       (w.agentAlias ?? "").toLowerCase().includes(q) ||
       w.traineeCode.toLowerCase().includes(q) ||
       w.reason.toLowerCase().includes(q) ||
+      (w.policy?.violationLabel ?? "").toLowerCase().includes(q) ||
       w.warningType.toLowerCase().includes(q);
   });
 
@@ -90,7 +84,7 @@ export default function WarningsAdmin() {
           <p className="text-sm text-muted-foreground">Issue and track warnings, investigations, and deductions across all agents.</p>
         </div>
         {canIssueWarnings && (
-          <Button className="gap-1.5" disabled={issueMut.isPending} onClick={() => setShowForm(!showForm)}>
+          <Button className="gap-1.5" onClick={() => setShowForm(!showForm)}>
             <Plus className="h-4 w-4" /> Issue Warning
           </Button>
         )}
@@ -103,9 +97,8 @@ export default function WarningsAdmin() {
             <CardTitle className="text-sm">Issue New Warning</CardTitle>
           </CardHeader>
           <CardContent>
-            <fieldset disabled={issueMut.isPending} className="space-y-3 min-w-0">
+            <fieldset className="space-y-3 min-w-0">
               {agentsError && <p role="alert" className="text-sm text-destructive">Unable to load agents: {agentsError.message}</p>}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label htmlFor="warning-agent" className="text-xs font-medium text-muted-foreground">Agent</label>
                   <select id="warning-agent" disabled={agentsLoading || !!agentsError} className="w-full border rounded-md px-3 py-2 text-sm mt-1 bg-background" value={form.traineeCode} onChange={e => setForm(f => ({ ...f, traineeCode: e.target.value }))}>
@@ -115,38 +108,15 @@ export default function WarningsAdmin() {
                     ))}
                   </select>
                 </div>
-                <div>
-                  <label htmlFor="warning-type" className="text-xs font-medium text-muted-foreground">Type</label>
-                  <select id="warning-type" className="w-full border rounded-md px-3 py-2 text-sm mt-1 bg-background" value={form.warningType} onChange={e => {
-                    const warningType = e.target.value;
-                    if (isWarningType(warningType)) setForm(f => ({ ...f, warningType }));
-                  }}>
-                    <option value="verbal">Verbal Warning</option>
-                    <option value="written">Written Warning</option>
-                    <option value="final">Final Warning</option>
-                    <option value="investigation">Investigation</option>
-                    <option value="deduction">Deduction</option>
-                  </select>
-                </div>
-              </div>
-              <div>
-                <label htmlFor="warning-reason" className="text-xs font-medium text-muted-foreground">Reason (min 10 characters)</label>
-                <textarea id="warning-reason" className="w-full border rounded-md px-3 py-2 text-sm mt-1" rows={3} value={form.reason} onChange={e => setForm(f => ({ ...f, reason: e.target.value }))} placeholder="Describe the reason for this warning..." />
-              </div>
-              <div>
-                <label htmlFor="warning-note" className="text-xs font-medium text-muted-foreground">Notes (optional)</label>
-                <input id="warning-note" className="w-full border rounded-md px-3 py-2 text-sm mt-1" value={form.note} onChange={e => setForm(f => ({ ...f, note: e.target.value }))} placeholder="Follow-up notes..." />
-              </div>
-              <div className="flex gap-2 justify-end">
-                <Button variant="outline" disabled={issueMut.isPending} onClick={() => setShowForm(false)}>Cancel</Button>
-                <Button disabled={!form.traineeCode || form.reason.length < 10 || agentsLoading || !!agentsError || issueMut.isPending} onClick={issueWarning}>
-                  {issueMut.isPending ? "Issuing..." : "Issue Warning"}
-                </Button>
-              </div>
+              {form.traineeCode && (
+                <IssueWarningForm traineeCode={form.traineeCode} onDone={() => { setShowForm(false); setForm(EMPTY_FORM); }} onCancel={() => setShowForm(false)} />
+              )}
             </fieldset>
           </CardContent>
         </Card>
       )}
+
+      {canIssueWarnings && <QuantumPolicyPanel canSeeKpi={["owner", "admin", "hr", "manager", "ops_manager", "finance"].includes(role)} />}
 
       {/* Search */}
       <div className="relative">
@@ -182,6 +152,7 @@ export default function WarningsAdmin() {
                   </Badge>
                 </div>
                 <p className="text-sm text-muted-foreground line-clamp-2">{w.reason}</p>
+                <PolicyLine policy={w.policy} />
                 <div className="flex items-center gap-3 mt-1 text-xs text-muted-foreground flex-wrap">
                   <span>By {w.issuedBy ?? "—"}</span>
                   <span>{new Date(w.issuedAt).toLocaleDateString("en-GB", { day: "numeric", month: "short", year: "numeric" })}</span>
