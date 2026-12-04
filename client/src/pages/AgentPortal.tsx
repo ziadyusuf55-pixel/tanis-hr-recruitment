@@ -362,6 +362,9 @@ export default function AgentPortal() {
     { id: "payroll",     label: "Payroll",      icon: <CreditCard className="w-4 h-4" /> },
     ...(positionBased || isRestricted ? [] : [{ id: "commission" as Tab,  label: "Commission",   icon: <BarChart2 className="w-4 h-4" /> }]),
     { id: "requests",    label: "Requests",     icon: <MessageSquare className="w-4 h-4" /> },
+    // Batch 61 (owner report 4 Dec 2026): a restricted portal (Quantum) had NO Feedback tab, so the weekly client
+    // feedback and the employee's own warnings — both written for exactly these agents — could not be seen.
+    ...(isRestricted ? [{ id: "comments" as Tab, label: "Feedback", icon: <MessageCircle className="w-4 h-4" /> }] : []),
     ...(isRestricted ? [] : [{ id: "notifications" as Tab, label: "Alerts", icon: <Bell className="w-4 h-4" /> }]),
     ...(isRestricted ? [] : [{ id: "documents" as Tab, label: "Documents", icon: <FileText className="w-4 h-4" /> }]),
     // AUX tracker — only visible when time tracking is enabled
@@ -587,7 +590,7 @@ export default function AgentPortal() {
         {activeTab === "payment" && <PaymentMethodsTab theme={theme} />}
         {activeTab === "referrals" && <ReferralTab referrerCandidateId={agent.candidateId} theme={theme} />}
         {activeTab === "notifications" && <AgentNotificationsTab theme={theme} candidateId={agent.candidateId} />}
-        {activeTab === "comments" && <AgentCommentsTab theme={theme} />}
+        {activeTab === "comments" && <AgentCommentsTab theme={theme} restricted={isRestricted} />}
         {activeTab === "aux" && <AuxTrackerTab theme={theme} goToRequests={() => setActiveTab("requests")} />}
       </main>
 
@@ -3183,7 +3186,7 @@ const FEEDBACK_TONE: Record<string, { label: string; color: string }> = {
   neutral: { label: "Neutral", color: "#64748b" },
   needs_improvement: { label: "Needs improvement", color: "#d97706" },
 };
-function MyClientFeedbackCard({ theme }: { theme: Theme }) {
+function MyClientFeedbackCard({ theme, showEmpty = false }: { theme: Theme; showEmpty?: boolean }) {
   const { data: rows = [], isLoading, isError, refetch } = trpc.clientFeedback.mine.useQuery();
   if (isLoading) return null;
   if (isError) {
@@ -3194,7 +3197,17 @@ function MyClientFeedbackCard({ theme }: { theme: Theme }) {
       </div>
     );
   }
-  if (rows.length === 0) return null; // only shown once the client has said something about them
+  if (rows.length === 0) {
+    // On a full portal the card appears once the client has said something. On a restricted portal this tab can
+    // otherwise be blank, so it says plainly that nothing has been written yet.
+    if (!showEmpty) return null;
+    return (
+      <div className="rounded-xl p-4 border mb-4" style={{ background: theme.cardBg, borderColor: theme.cardBorder }}>
+        <p className="text-sm font-semibold" style={{ color: theme.text }}>Client feedback</p>
+        <p className="text-xs mt-1" style={{ color: theme.textMuted }}>No client feedback has been written for you yet. It appears here week by week.</p>
+      </div>
+    );
+  }
   return (
     <div className="rounded-xl p-4 border mb-4" style={{ background: theme.cardBg, borderColor: theme.cardBorder }}>
       <p className="text-sm font-semibold" style={{ color: theme.text }}>Client feedback</p>
@@ -3227,12 +3240,13 @@ function MyClientFeedbackCard({ theme }: { theme: Theme }) {
   );
 }
 
-function AgentCommentsTab({ theme }: { theme: Theme }) {
+function AgentCommentsTab({ theme, restricted = false }: { theme: Theme; restricted?: boolean }) {
   return (
     <>
-      <MyClientFeedbackCard theme={theme} />
+      <MyClientFeedbackCard theme={theme} showEmpty={restricted} />
       <MyWarningsCard theme={theme} />
-      <AgentCommentsList theme={theme} />
+      {/* A restricted portal shows what is addressed to the employee (client feedback, warnings) and nothing more. */}
+      {!restricted && <AgentCommentsList theme={theme} />}
     </>
   );
 }
