@@ -25,13 +25,25 @@ export const MODULE_DENIED_MSG = "You don't have access to this section. Ask the
  *  - A CHANGE is never exempt just because the page frame imports it: the portal lock belongs to Settings.
  *  - A sensitive read that no page uses is listed here instead of inheriting "any page of its group".
  */
+/** Pages that already show the list of employees. */
+export const EMPLOYEE_LIST_PAGES: readonly string[] = ["/operations", "/agent-profiles", "/management-profiles", "/former-agents", "/payroll", "/leave-management", "/warnings", "/time-tracking"];
 export const EXPLICIT_PAGES: Readonly<Record<string, readonly string[]>> = {
   "documents.setPortalLock": ["/settings"],
   "payrollV2.paymentHistory": ["/payroll", "/agent-profiles"],
+  // Batch 60 (audit): the search box sits in the page frame, so it was open to EVERY signed-in role — a login
+  // that may open My Profile only (IT, office support) could look up any employee's name, alias, CRDTS and
+  // status. It now needs a page that already lists employees.
+  "workforce.globalSearch": EMPLOYEE_LIST_PAGES,
 };
 /** Self-service calls (a person reading their OWN data). Allowed by their own page, but they never widen the
  *  fallback of the group they live in — being allowed to see your own payslip says nothing about Payroll. */
-export const SELF_SERVICE_PROCEDURES: ReadonlySet<string> = new Set(["payrollV2.getMyStaffMonths", "payrollV2.getMyStaffRecord", "appraisals.mine", "employees.myHistory"]);
+export const SELF_SERVICE_PROCEDURES: ReadonlySet<string> = new Set([
+  "payrollV2.getMyStaffMonths", "payrollV2.getMyStaffRecord", "appraisals.mine", "employees.myHistory",
+  // Batch 60 (audit): the rest of My Profile. Without these, opening My Profile unlocked every call of the `hr`
+  // and `employees` groups that no page uses — a My-Profile-only login could read hr.listBalances,
+  // hr.listLeaveRequests and hr.getExit (everyone's leave and exit records) by calling them directly.
+  "employees.myProfile", "employees.updateMyProfile", "hr.getMyLeaves", "hr.requestMyLeave",
+]);
 
 const SHARED = new Set(SHARED_PROCEDURES);
 const ROUTER_PAGES = new Map<string, Set<string>>();

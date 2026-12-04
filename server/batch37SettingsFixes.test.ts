@@ -277,7 +277,7 @@ describe("R19 — a payslip that fails to load says so", () => {
     expect(page).toContain("Your payslip could not be loaded.");
     expect(page).toContain("Try again");
     expect(page).toContain("{!failed && !loadingMonths && (months as string[]).length === 0");
-    expect(page).toContain('aria-label="Payslip month"');
+    expect(page).toContain('aria-label={t("Payslip month")}'); // Batch 60: the label goes through the Arabic lookup
   });
   it("the staff payslip calls ask the lookup to fail loudly; the agent portal's calls are unchanged", () => {
     const src = readFileSync(new URL("./routers.ts", import.meta.url), "utf8");

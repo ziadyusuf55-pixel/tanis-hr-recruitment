@@ -93,7 +93,8 @@ describe("A02 — page permissions are enforced by the server", () => {
   it("the signed-in shell is never page-restricted, even with an empty list", () => {
     // Batch 37: a CHANGE is never exempt just because the page frame imports it — the portal lock needs Settings.
     for (const p of SHARED_PROCEDURES) {
-      expect(moduleAccessAllowed({ role: "team_lead", permissions: [] }, p)).toBe(p !== "documents.setPortalLock");
+      // Batch 60: the employee search in the frame needs a page that already lists employees.
+      expect(moduleAccessAllowed({ role: "team_lead", permissions: [] }, p)).toBe(p !== "documents.setPortalLock" && p !== "workforce.globalSearch");
     }
   });
 

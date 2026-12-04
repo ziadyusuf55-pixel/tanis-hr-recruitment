@@ -1,5 +1,5 @@
 import { useAuth } from "@/_core/hooks/useAuth";
-import { canAccessPath, hasAnyAccess, isFullAccess } from "@/lib/roleTabs";
+import { canAccessPath, canSearchEmployees, hasAnyAccess, isFullAccess } from "@/lib/roleTabs";
 import { trpc } from "@/lib/trpc";
 import { useLocation as useWouter } from "wouter";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
@@ -34,7 +34,7 @@ import {
 import { CSSProperties, useEffect, useRef, useState, useCallback } from "react";
 import React from "react";
 import { useLocation } from "wouter";
-import { useLang } from "@/lib/i18n";
+import { useLang, applyDefaultLanguage } from "@/lib/i18n";
 import { DashboardLayoutSkeleton } from "./DashboardLayoutSkeleton";
 import { Button } from "./ui/button";
 
@@ -272,6 +272,8 @@ function DashboardLayoutContent({
 
   // Batch 57: the menu follows the chosen language (العربية / English). Pages are translated batch by batch.
   const { lang, setLang, t } = useLang();
+  // Batch 60: office support staff get Arabic without having to find the switch.
+  useEffect(() => { applyDefaultLanguage(userRole); }, [userRole]);
   const renderLeaf = (item: NavLeaf, indent = false) => {
     const isActive = location === item.path || (item.path !== "/" && location.startsWith(item.path));
     const isRequests = item.path === "/requests";
@@ -446,13 +448,14 @@ function DashboardLayoutContent({
             <SidebarTrigger className="h-8 w-8 rounded-lg" />
             <span className="ml-auto"><BellBadge /></span>
             <span className="text-sm font-medium">
-              {allLeaves(NAV).find((m) => location === m.path || (m.path !== "/" && location.startsWith(m.path)))?.label ?? "Menu"}
+              {t(allLeaves(NAV).find((m) => location === m.path || (m.path !== "/" && location.startsWith(m.path)))?.label ?? "Menu")}
             </span>
           </div>
         )}
         {!isMobile && (
           <div className="flex justify-between items-center px-6 pt-3 -mb-6">
-            <GlobalSearch />
+            {/* Batch 60: no employee search for a login that cannot open any page listing employees */}
+            {canSearchEmployees(userRole, userPerms) ? <GlobalSearch /> : <span />}
             <BellBadge />
           </div>
         )}

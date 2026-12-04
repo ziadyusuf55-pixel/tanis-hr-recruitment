@@ -373,7 +373,7 @@ const authRouter = router({
 
   // Owner/admin sets another user's role. Can't demote yourself out of full access by accident.
   setUserRole: roleProcedure("hr")
-    .input(z.object({ openId: z.string(), role: z.enum(["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "viewer", "user"]) }))
+    .input(z.object({ openId: z.string(), role: z.enum(["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "office_admin", "viewer", "user"]) }))
     .mutation(async ({ ctx, input }) => {
       if (ctx.user?.role !== "admin" && ctx.user?.role !== "owner") throw new TRPCError({ code: "FORBIDDEN" });
       // Only an owner may create another owner, and only an owner may change an owner's role.

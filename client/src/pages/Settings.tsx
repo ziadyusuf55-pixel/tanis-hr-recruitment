@@ -840,7 +840,7 @@ export default function Settings() {
           </CardHeader>
           <CardContent>
             <div className="space-y-3">
-              {(["admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it"] as const).map((role) => {
+              {(["admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "office_admin"] as const).map((role) => {
                 const rd = (roleDefaults as Array<{ role: string; permissions: unknown }>).find(r => r.role === role);
                 const perms: string[] = Array.isArray(rd?.permissions) ? rd.permissions as string[] : [];
                 const isWild = perms.includes("*");
@@ -1208,8 +1208,8 @@ function ManagementCard() {
   });
   type Login = { openId: string; name: string | null; email: string | null; role?: string | null };
   const logins = appUsers as unknown as Login[];
-  const STAFF_ROLES = ["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it"];
-  const ROLE_TO_TYPE: Record<string, string> = { manager: "manager", team_lead: "team_lead", hr: "hr", ops_manager: "ops_manager", finance: "finance", it: "it" };
+  const STAFF_ROLES = ["owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "office_admin"];
+  const ROLE_TO_TYPE: Record<string, string> = { manager: "manager", team_lead: "team_lead", hr: "hr", ops_manager: "ops_manager", finance: "finance", it: "it", office_admin: "office_admin" };
   const loginLabel = (u: Login) => `${u.name || "No name"} — ${u.email || "no email"}`;
   // A login that already belongs to an employee is not offered again: one login, one employee.
   const takenLogins = new Set((staff as { openId: string | null }[]).map(e => e.openId).filter(Boolean) as string[]);
@@ -1222,7 +1222,8 @@ function ManagementCard() {
   const linkedAnywhere = new Set((staff as Emp[]).map(e => e.openId).filter(Boolean) as string[]);
   const withoutRecord = logins.filter(u => STAFF_ROLES.includes(String(u.role ?? "")) && !linkedAnywhere.has(u.openId));
 
-  // Batch 38: "Admin" is the office-support position (no Hub access). A System admin is a Hub role, set above.
+  // Batch 38: "Admin" is the office-support position. Batch 60: it has its own Hub role (My Profile only).
+  // A System admin is a different, powerful Hub role, set above.
   const TYPES = ["manager", "team_lead", "hr", "ops_manager", "finance", "it", "office_admin"];
 
   return (

@@ -22,7 +22,7 @@ export const users = mysqlTable("users", {
   name: text("name"),
   email: varchar("email", { length: 320 }),
   loginMethod: varchar("loginMethod", { length: 64 }),
-  role: mysqlEnum("role", ["user", "admin", "owner", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "viewer", "it"]).default("user").notNull(),
+  role: mysqlEnum("role", ["user", "admin", "owner", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "viewer", "it", "office_admin"]).default("user").notNull(),
   /** Hub JWTs issued BEFORE this instant are rejected — set by "revoke sessions" / password events. */
   sessionsRevokedAt: bigint("sessionsRevokedAt", { mode: "number" }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),

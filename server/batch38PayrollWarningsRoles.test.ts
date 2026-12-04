@@ -211,7 +211,7 @@ describe("IT role, and the IT and Admin (office support) positions", () => {
 
   it("the database lists accept the new values, with a migration that only adds to them", async () => {
     const schema = readFileSync(new URL("../drizzle/schema.ts", import.meta.url), "utf8");
-    expect(schema).toContain('"bd", "viewer", "it"])');
+    expect(schema).toContain('"bd", "viewer", "it", "office_admin"])'); // Batch 60 added the office-support login role
     expect(schema).toContain('"finance", "admin", "it", "office_admin"])');
     const sql = readFileSync(new URL("../drizzle/0038_it_role_office_admin.sql", import.meta.url), "utf8");
     expect(sql).toContain("'viewer','it') NOT NULL DEFAULT 'user'");

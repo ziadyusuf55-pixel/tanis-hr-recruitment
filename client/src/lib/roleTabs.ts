@@ -11,7 +11,7 @@
 export type AppRole =
   | "owner" | "admin"
   | "manager"
-  | "hr" | "ops_manager" | "team_lead" | "finance" | "bd" | "it"
+  | "hr" | "ops_manager" | "team_lead" | "finance" | "bd" | "it" | "office_admin"
   | "user" | "viewer";
 
 // ── Path groups ──────────────────────────────────────────────────
@@ -36,6 +36,9 @@ export const ROLE_PATHS: Record<string, string[]> = {
   bd: ["/business-development", ...OPERATIONS, "/my-profile"],
   // Batch 38 (owner decision 23 Nov 2026): IT is a label for a person, not a set of responsibilities.
   it: ["/my-profile", "/management-aux"],
+  // Batch 60 (owner decision 3 Dec 2026): office support staff ("Admin") sign in to see their own profile,
+  // appraisals and leave — nothing else. The Hub opens in Arabic for them.
+  office_admin: ["/my-profile"],
 };
 
 // ── Module groups for the Settings UI ────────────────────────────
@@ -114,6 +117,13 @@ export function firstAllowedPath(role?: string | null, permissions?: string[] | 
   return "/";
 }
 
+/** Batch 60: pages that already list employees — the frame's search box is for people who can open one of them.
+ *  Must match EMPLOYEE_LIST_PAGES in server/_core/modulePermissions.ts (a test compares the two). */
+export const EMPLOYEE_LIST_PAGES: readonly string[] = ["/operations", "/agent-profiles", "/management-profiles", "/former-agents", "/payroll", "/leave-management", "/warnings", "/time-tracking"];
+export function canSearchEmployees(role?: string | null, permissions?: string[] | null): boolean {
+  return EMPLOYEE_LIST_PAGES.some(p => canAccessPath(role, p, permissions));
+}
+
 // ── Labels ───────────────────────────────────────────────────────
 
 export const ROLE_LABELS: Record<string, string> = {
@@ -126,13 +136,14 @@ export const ROLE_LABELS: Record<string, string> = {
   finance: "Finance",
   bd: "Business Dev",
   it: "IT",
+  office_admin: "Admin (office support)",
   user: "Unassigned",
   viewer: "No access",
 };
 
 /** Roles an owner can assign from Settings. */
 export const ASSIGNABLE_ROLES: AppRole[] = [
-  "owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "viewer",
+  "owner", "admin", "manager", "hr", "ops_manager", "team_lead", "finance", "bd", "it", "office_admin", "viewer",
 ];
 
 /** Plain-English summary for Settings. */
@@ -146,12 +157,13 @@ export const ROLE_SUMMARY: Record<string, string> = {
   finance: "The pages ticked for them below",
   bd: "The pages ticked for them below",
   it: "My Profile and Management AUX only, unless you tick more below",
+  office_admin: "My Profile only (their own details, appraisals, leave and payslip), in Arabic — unless you tick more below",
   viewer: "Locked out",
   user: "Locked out — waiting for access",
 };
 
 /** Batch 38: names for the POSITION on an employee record (not the Hub role). "Admin" here is office support
- *  staff with no Hub access; the powerful Hub role of the same internal name is shown as "System admin". */
+ *  staff (Batch 60: a Hub login that opens My Profile only); the powerful Hub role is shown as "System admin". */
 export const EMPLOYEE_TYPE_LABELS: Record<string, string> = {
   agent: "Agent",
   team_lead: "Team Lead",
