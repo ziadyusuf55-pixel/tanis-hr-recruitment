@@ -37,6 +37,8 @@ export function setLang(lang: Lang) {
 const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn); }; };
 
 export const AR: Record<string, string> = {
+  // Batch 65
+  "Your login is not linked to an employee record yet, so your personal details cannot be saved here. Ask HR or the owner to link it (Settings → Management).": "حسابك غير مربوط بسجل موظف حتى الآن، لذلك لا يمكن حفظ بياناتك الشخصية هنا. اطلب من الموارد البشرية أو المالك ربط الحساب (الإعدادات ← الإدارة).",
   // menu
   "Dashboard": "الرئيسية", "Training": "التدريب", "Operations": "التشغيل", "Agents": "الموظفون",
   "Adherence Log": "سجل الالتزام", "Quality Log": "سجل الجودة", "Coaching": "التوجيه", "Client Logouts": "خروج العملاء",
@@ -114,6 +116,11 @@ export const AR: Record<string, string> = {
  * not listed is shown as it came, after a short Arabic lead-in, so nothing is hidden.
  */
 const SERVER_AR: Array<[RegExp, (m: RegExpExecArray) => string]> = [
+  // Batch 65: saving your own details
+  [/^Your login is not linked to an employee record yet/, () => "حسابك غير مربوط بسجل موظف حتى الآن، لذلك لا يوجد مكان لحفظ هذه البيانات. اطلب من الموارد البشرية أو المالك ربط الحساب (الإعدادات ← الإدارة)."],
+  [/^Your login is linked to more than one employee record/, () => "حسابك مربوط بأكثر من سجل موظف، لذلك لا يمكن حفظ بياناتك. اطلب من الموارد البشرية تصحيح الربط (الإعدادات ← الإدارة)."],
+  [/^That date of birth is not a real date/, () => "تاريخ الميلاد غير صحيح."],
+  [/^Your details were not saved/, () => "لم تُحفظ بياناتك — تغيّر سجلك قبل لحظة. حدّث الصفحة وحاول مرة أخرى."],
   [/^Leave requests are capped at 60 days$/, () => "أقصى مدة لطلب الإجازة 60 يوماً."],
   [/^Invalid leave dates$/, () => "تاريخ الإجازة غير صحيح."],
   [/^End date is before start date$/, () => "تاريخ النهاية قبل تاريخ البداية."],

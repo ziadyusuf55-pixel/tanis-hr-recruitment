@@ -46,7 +46,8 @@ export default function MyProfile() {
 
   const save = trpc.employees.updateMyProfile.useMutation({
     onSuccess: () => { utils.employees.myProfile.invalidate(); toast.success(t("Profile updated")); },
-    onError: (e) => toast.error(serverText(e.message)),
+    // A save that fails stays on screen until it is closed (owner rule: anything unusual is a visible warning).
+    onError: (e) => toast.error(serverText(e.message), { duration: Infinity, closeButton: true }),
   });
 
   if (isLoading) return <p dir={dir} className="p-6 text-sm text-muted-foreground">{t("Loading…")}</p>;
@@ -110,8 +111,15 @@ export default function MyProfile() {
         </p>
       </CardContent></Card>
 
+      {/* Batch 65: a login with no employee record has nowhere to save — say so instead of offering boxes that do nothing */}
+      {isAdminSource && (
+        <p role="alert" data-testid="profile-not-linked" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+          {t("Your login is not linked to an employee record yet, so your personal details cannot be saved here. Ask HR or the owner to link it (Settings → Management).")}
+        </p>
+      )}
+
       {/* Editable */}
-      <Card><CardContent className="p-4 space-y-3">
+      {!isAdminSource && <Card><CardContent className="p-4 space-y-3">
         <p className="text-sm font-semibold">{t("Personal details")}</p>
         <div className="grid sm:grid-cols-2 gap-3">
           {F({ label: t("Phone"), k: "phone" })}
@@ -135,7 +143,7 @@ export default function MyProfile() {
           <Save className="w-3.5 h-3.5 me-1.5" />
           {save.isPending ? t("Saving…") : t("Save changes")}
         </Button>
-      </CardContent></Card>
+      </CardContent></Card>}
 
       {/* Batch 63 (owner decision 7 Dec 2026): office support staff see their details and their appraisals only —
           no payslip, leave or history boxes. Everyone else keeps the whole page. */}

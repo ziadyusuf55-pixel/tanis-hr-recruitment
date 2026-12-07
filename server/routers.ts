@@ -5634,6 +5634,7 @@ const orientationRouter = router({
  *  - Approved overtime is a reminder for payroll. Nothing here writes to a salary row.
  */
 const DAY_KEY_LATE = () => z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-12-02").refine(isRealDay, "That date does not exist");
+const NOT_LINKED_PROFILE_MSG = "Your login is not linked to an employee record yet, so there is nowhere to save these details. Ask HR or the owner to link it (Settings → Management).";
 const OVERTIME_TABLE_MISSING = "Overtime requests are not switched on in the database yet (table overtime_requests). Ask the owner to run the Batch 63 statement.";
 async function overtimeRows<T>(run: () => Promise<T>, whenMissing: T): Promise<{ ready: boolean; value: T }> {
   try { return { ready: true, value: await run() }; }
@@ -6564,13 +6565,26 @@ const employeesRouter = router({
     }))
     .mutation(async ({ ctx, input }) => {
       const openId = ctx.user?.openId;
-      if (!openId) throw new TRPCError({ code: "FORBIDDEN", message: "Your login isn't linked to an employee record yet." });
+      if (!openId) throw new TRPCError({ code: "FORBIDDEN", message: NOT_LINKED_PROFILE_MSG });
       const { getDb } = await import("./db");
       const { eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       const { workforceAgents } = await import("../drizzle/schema");
-      await db.update(workforceAgents).set(input).where(eq(workforceAgents.openId, openId));
+      // Batch 65 (owner report 7 Dec 2026: "it doesn't save"): a login with NO employee record linked to it was
+      // told "Profile updated" while nothing was written — the UPDATE simply matched no row. It is now refused
+      // with the reason, and a login linked to several records is refused instead of overwriting all of them.
+      const mine = (await db.select({ id: workforceAgents.id, openId: workforceAgents.openId }).from(workforceAgents).where(eq(workforceAgents.openId, openId))).filter(r => r.openId === openId);
+      if (mine.length === 0) throw new TRPCError({ code: "PRECONDITION_FAILED", message: NOT_LINKED_PROFILE_MSG });
+      if (mine.length > 1) throw new TRPCError({ code: "CONFLICT", message: "Your login is linked to more than one employee record, so your details cannot be saved. Ask HR to fix the link (Settings → Management)." });
+      const clean = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined).map(([k, v]) => [k, String(v).trim() || null]));
+      if (clean.dateOfBirth && !isRealDay(String(clean.dateOfBirth))) throw new TRPCError({ code: "BAD_REQUEST", message: "That date of birth is not a real date." });
+      if (Object.keys(clean).length === 0) return { ok: true } as const;
+      const result = await db.update(workforceAgents).set(clean).where(eq(workforceAgents.id, mine[0]!.id));
+      const matched = Number((Array.isArray(result) ? (result[0] as { affectedRows?: number } | undefined)?.affectedRows : (result as { affectedRows?: number }).affectedRows) ?? 0);
+      // affectedRows counts MATCHED rows on this connection; 0 means the record disappeared between the two steps.
+      if (matched < 1) throw new TRPCError({ code: "CONFLICT", message: "Your details were not saved — your employee record changed a moment ago. Refresh the page and try again." });
+      await auditEntry(ctx.user, "own_profile_updated", "employee", String(mine[0]!.id), JSON.stringify({ fields: Object.keys(clean) }));
       return { ok: true } as const;
     }),
 });
