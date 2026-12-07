@@ -22,6 +22,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { OvertimeRequestsPanel } from "@/components/OvertimeRequestsPanel";
+import { requestColor } from "@/lib/requestColors";
 import { Inbox, Clock, CheckCircle, XCircle, Loader2, BarChart3, TrendingUp, Users, Calendar, Paperclip } from "lucide-react";
 
 const REQUEST_TYPE_LABELS: Record<string, string> = {
@@ -226,7 +228,7 @@ export default function Requests() {
                       <div className="flex-1 bg-muted rounded-full h-1.5 overflow-hidden">
                         <div
                           className="h-full rounded-full"
-                          style={{ width: `${(count / reqs.length) * 100}%`, background: BRAND }}
+                          style={{ width: `${(count / reqs.length) * 100}%`, background: requestColor(type).hex }}
                         />
                       </div>
                       <span className="text-xs font-semibold text-foreground w-5 text-right">{count}</span>
@@ -258,6 +260,9 @@ export default function Requests() {
         })}
       </div>
 
+      {/* Batch 63: overtime requests — asked by the employee, decided by their team lead */}
+      <OvertimeRequestsPanel />
+
       {/* Type filter */}
       <div className="flex items-center gap-2 flex-wrap">
         <span className="text-xs text-muted-foreground">Filter by type:</span>
@@ -272,6 +277,7 @@ export default function Requests() {
             }`}
             style={filterType === t ? { background: BRAND } : {}}
           >
+            {t !== "all" && <span aria-hidden className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle" style={{ background: requestColor(t).hex }} />}
             {t === "all" ? "All Types" : REQUEST_TYPE_LABELS[t]}
           </button>
         ))}
@@ -296,7 +302,7 @@ export default function Requests() {
             return (
               <Card
                 key={req.id}
-                className="cursor-pointer hover:shadow-sm transition-shadow"
+                className={`cursor-pointer hover:shadow-sm transition-shadow border-l-4 ${requestColor(req.type).bar}`}
                 onClick={() => openRequest(req)}
               >
                 <CardContent className="py-4 px-5">
@@ -305,7 +311,7 @@ export default function Requests() {
                       <div className="flex items-center gap-2 mb-1">
                         <span className="text-xs font-semibold text-muted-foreground">{req.fullName ? `${req.fullName}${req.alias ? ` (${req.alias})` : ""} — ${req.traineeCode}` : req.traineeCode}</span>
                         <span className="text-xs text-muted-foreground">·</span>
-                        <span className="text-xs text-muted-foreground">{REQUEST_TYPE_LABELS[req.type] ?? req.type}</span>
+                        <span className={`text-xs font-medium rounded-full border px-2 py-0.5 ${requestColor(req.type).chip}`}>{REQUEST_TYPE_LABELS[req.type] ?? req.type}</span>
                         {req.requestedDate && (
                           <>
                             <span className="text-xs text-muted-foreground">·</span>
@@ -354,7 +360,7 @@ export default function Requests() {
               {/* Meta */}
               <div className="flex flex-wrap gap-2 text-xs text-muted-foreground">
                 <span className="bg-muted rounded px-2 py-0.5 font-medium">{selected.fullName ? `${selected.fullName}${selected.alias ? ` (${selected.alias})` : ""} — ${selected.traineeCode}` : selected.traineeCode}</span>
-                <span className="bg-muted rounded px-2 py-0.5">{REQUEST_TYPE_LABELS[selected.type] ?? selected.type}</span>
+                <span className={`rounded border px-2 py-0.5 font-medium ${requestColor(selected.type).chip}`}>{REQUEST_TYPE_LABELS[selected.type] ?? selected.type}</span>
                 <span className="bg-muted rounded px-2 py-0.5">
                   {new Date(selected.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
                 </span>

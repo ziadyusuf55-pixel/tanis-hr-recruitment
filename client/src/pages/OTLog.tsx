@@ -4,6 +4,7 @@ import { trpc } from "@/lib/trpc";
 import { Card, CardContent } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
+import { OvertimeRequestsPanel } from "@/components/OvertimeRequestsPanel";
 import { Clock, Users, TrendingUp, Search, Zap } from "lucide-react";
 
 const BRAND = "#FF6A13";
@@ -81,6 +82,8 @@ export default function OTLog() {
           Synced nightly from the OT sheet. Reference only — payroll is calculated separately.
         </p>
       </div>
+
+      <OvertimeRequestsPanel />
 
       <div className="flex flex-wrap gap-2 items-center">
         <div className="flex items-center gap-2">

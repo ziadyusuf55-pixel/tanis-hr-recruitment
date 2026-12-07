@@ -719,6 +719,27 @@ export const overtimeAvailability = mysqlTable("overtime_availability", {
   createdAt: timestamp("createdAt").defaultNow().notNull(),
 });
 export type OvertimeAvailability = typeof overtimeAvailability.$inferSelect;
+
+/**
+ * Batch 63 (owner decisions 7 Dec 2026): OVERTIME = WORKING ON YOUR DAY OFF (the day off is cancelled) — never
+ * extra hours on a working day. The employee asks, their team lead decides. An approved request turns that day
+ * into a working day on the operation plan, and is a reminder for whoever prepares pay — the Hub never adds it
+ * to a salary by itself.
+ */
+export const overtimeRequests = mysqlTable("overtime_requests", {
+  id:              int("id").autoincrement().primaryKey(),
+  traineeCode:     varchar("traineeCode", { length: 100 }).notNull(),
+  workforceAgentId: int("workforceAgentId"),
+  workDate:        varchar("workDate", { length: 10 }).notNull(),        // YYYY-MM-DD — the day off to be worked
+  reason:          varchar("reason", { length: 500 }).notNull(),
+  status:          varchar("status", { length: 12 }).notNull().default("pending"), // pending | approved | rejected | cancelled
+  decidedByName:   varchar("decidedByName", { length: 255 }),
+  decidedByOpenId: varchar("decidedByOpenId", { length: 255 }),
+  decidedAt:       bigint("decidedAt", { mode: "number" }),
+  decisionNote:    varchar("decisionNote", { length: 500 }),
+  createdAt:       bigint("createdAt", { mode: "number" }).notNull(),
+}, (t) => ({ byPersonDay: index("overtime_requests_person_day").on(t.traineeCode, t.workDate), byStatus: index("overtime_requests_status").on(t.status) }));
+export type OvertimeRequest = typeof overtimeRequests.$inferSelect;
 export type InsertOvertimeAvailability = typeof overtimeAvailability.$inferInsert;
 
 /**

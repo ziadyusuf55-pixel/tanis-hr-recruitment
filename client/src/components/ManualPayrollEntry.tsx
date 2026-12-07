@@ -39,7 +39,18 @@ export function ManualPayrollEntry() {
       void utils.payrollV2.invalidate();
       void utils.auth.manualPayrollMonth.invalidate();
     },
-    onError: error => toast.error(error.message),
+    onError: error => {
+      // Batch 63 (audit F03): an older salary row with this dialer number and no owner. The person must say whose it is.
+      if (error.message.startsWith("UNOWNED_SALARY_ROW:")) { setUnowned(error.message.slice("UNOWNED_SALARY_ROW:".length).trim()); return; }
+      toast.error(error.message);
+    },
+  });
+  const [unowned, setUnowned] = useState<string | null>(null);
+  const payload = () => ({
+    agentCode, month, baseSalary: Number(baseSalary).toFixed(2),
+    commissionEgp: Number(commissionEgp).toFixed(2), coachingBonus: Number(coachingBonus).toFixed(2),
+    totalDeductions: Number(totalDeductions).toFixed(2), netPay: netPay.toFixed(2),
+    notes: notes.trim() || undefined,
   });
   const busy = submit.isPending;
   // Batch 55 (owner request 1 Dec 2026): teams paid by hand instead of the uploaded file (first: MEM).
@@ -100,13 +111,19 @@ export function ManualPayrollEntry() {
           </div>
           <Button className="w-full" disabled={!valid || busy} onClick={() => {
             if (!valid || busy) return;
-            submit.mutate({
-              agentCode, month, baseSalary: Number(baseSalary).toFixed(2),
-              commissionEgp: Number(commissionEgp).toFixed(2), coachingBonus: Number(coachingBonus).toFixed(2),
-              totalDeductions: Number(totalDeductions).toFixed(2), netPay: netPay.toFixed(2),
-              notes: notes.trim() || undefined,
-            });
+            setUnowned(null);
+            submit.mutate(payload());
           }}>{busy ? "Saving..." : "Save Payroll Record"}</Button>
+          {unowned && (
+            <div role="alert" className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 space-y-2" data-testid="unowned-salary-row">
+              <p className="font-semibold">Nothing was saved.</p>
+              <p>{unowned}</p>
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => setUnowned(null)}>Stop — I will check the uploaded row first</Button>
+                <Button size="sm" disabled={busy || !valid} onClick={() => { submit.mutate({ ...payload(), unownedRowIsSomeoneElse: true }); setUnowned(null); }}>That row is someone else's — save a new record</Button>
+              </div>
+            </div>
+          )}
         </fieldset>
       </CardContent>
     </Card>

@@ -8,6 +8,7 @@ import { and, isNull, sql as drizzleSql } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { isRealDay } from "@shared/realDay";
 import { parse as parseCookieHeader } from "cookie";
 import { getSessionCookieOptions } from "./_core/cookies";
 import { systemRouter } from "./_core/systemRouter";
@@ -649,6 +650,8 @@ const authRouter = router({
       totalDeductions: z.string().regex(/^\d+(\.\d{1,2})?$/).default("0"),
       netPay: z.string().regex(/^\d+(\.\d{1,2})?$/),
       notes: z.string().max(1000).optional(),
+      /** Batch 63 (F03): the person saving confirms an unowned row with this dialer number is someone else's. */
+      unownedRowIsSomeoneElse: z.boolean().optional(),
     }))
     .mutation(async ({ ctx, input }) => {
       // Role check handled by roleProcedure("hr", "finance") — owner/admin pass automatically
@@ -681,6 +684,19 @@ const authRouter = router({
         .where(and(eq(payrollRecords.month, input.month), or(eq(payrollRecords.agentCode, input.agentCode), eq(payrollRecords.workforceAgentId, _mpRow.waId))))
         .limit(1);
       if (existing) throw new TRPCError({ code: "CONFLICT", message: "Payroll record already exists for " + input.agentCode + " in " + input.month + ". Edit the existing record instead." });
+      // Batch 63 (re-audit 6 Dec 2026, F03): an older salary row for the same month that carries this employee's
+      // dialer number but NO owner may be the same person's pay — saving another row would pay them twice. The
+      // Hub stops and asks. It never merges by itself: a dialer number is reused, so the row may be someone else's.
+      if (_mpRow.waCrdts) {
+        const { isNull: isNullOwner } = await import("drizzle-orm");
+        const unowned = (await db.select({ id: payrollRecords.id, crdts: payrollRecords.crdts, alias: payrollRecords.alias, netPay: payrollRecords.netPay, workforceAgentId: payrollRecords.workforceAgentId, month: payrollRecords.month })
+          .from(payrollRecords).where(and(eq(payrollRecords.month, input.month), eq(payrollRecords.crdts, _mpRow.waCrdts), isNullOwner(payrollRecords.workforceAgentId))))
+          .filter(r => r.workforceAgentId == null && r.crdts === _mpRow.waCrdts && r.month === input.month);
+        if (unowned.length && !input.unownedRowIsSomeoneElse) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: `UNOWNED_SALARY_ROW: ${input.month} already has a salary row for dialer number ${_mpRow.waCrdts} with no employee attached (${unowned.map(r => `${r.alias || "no alias"}, net EGP ${r.netPay ?? "?"}`).join("; ")}). If it is ${input.agentCode}'s pay, do not enter another salary — open Payroll and use Move on that row. If it belongs to someone who held the number before, confirm that and save again.` });
+        }
+        if (unowned.length) await auditEntry(ctx.user, "manual_payroll_unowned_row_confirmed_other", "payroll", input.agentCode, JSON.stringify({ month: input.month, crdts: _mpRow.waCrdts, rows: unowned.map(r => r.id) }));
+      }
       const now = Date.now();
       await db.insert(payrollRecords).values({
         agentCode: input.agentCode,
@@ -1305,12 +1321,13 @@ const dashboardRouter = router({
       .input(z.object({ months: z.number().int().min(1).max(36).default(12) }).optional())
       .query(async ({ input }) => {
         const { getDb } = await import("./db");
-        const { workforceAgents, campaigns, clients, teams, agentSeparations } = await import("../drizzle/schema");
+        const { workforceAgents, campaigns, clients, teams, agentSeparations, auditLog } = await import("../drizzle/schema");
         const { headcountSeries, isFormerStatus } = await import("@shared/headcount");
+        const { eq: eqAction } = await import("drizzle-orm");
         const cairoDateKey = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
         const db = await getDb();
         if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-        const [rows, campRows, clientRows, teamRows, sepRows] = await Promise.all([
+        const [rows, campRows, clientRows, teamRows, sepRows, rehireRows] = await Promise.all([
           db.select({
             id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, agentStatus: workforceAgents.agentStatus,
             employeeType: workforceAgents.employeeType, isDemo: workforceAgents.isDemo, joinDate: workforceAgents.joinDate, createdAt: workforceAgents.createdAt,
@@ -1320,28 +1337,43 @@ const dashboardRouter = router({
           db.select({ id: clients.id, name: clients.name }).from(clients),
           db.select({ id: teams.id, name: teams.name, isActive: teams.isActive }).from(teams),
           db.select({ agentCode: agentSeparations.agentCode, lastWorkingDay: agentSeparations.lastWorkingDay, effectiveAt: agentSeparations.effectiveAt, appliedAt: agentSeparations.appliedAt }).from(agentSeparations),
+          // Batch 63 (re-audit F07): the day someone was taken back is in the audit log ("rehire_agent").
+          db.select({ targetId: auditLog.targetId, createdAt: auditLog.createdAt, action: auditLog.action }).from(auditLog).where(eqAction(auditLog.action, "rehire_agent")),
         ]);
         const todayKey = cairoDateKey(Date.now());
         const dayOf = (ms: number | Date | null | undefined) => (ms == null ? null : cairoDateKey(typeof ms === "number" ? ms : new Date(ms).getTime()));
-        const lastDay = new Map<string, string>();
+        // Exits that really took effect (a scheduled resignation that has not been applied is not an exit yet).
+        // For someone who is a leaver TODAY every recorded exit counts, as before.
+        const exitsOf = new Map<string, string[]>();
+        const statusOf = new Map(rows.map(r => [r.traineeCode, r.agentStatus]));
         for (const sp of sepRows) {
+          if (sp.appliedAt == null && !isFormerStatus(statusOf.get(sp.agentCode))) continue;
           const d = sp.lastWorkingDay ?? dayOf(sp.effectiveAt) ?? dayOf(sp.appliedAt);
-          if (d && (!lastDay.has(sp.agentCode) || d > lastDay.get(sp.agentCode)!)) lastDay.set(sp.agentCode, d);
+          if (d) exitsOf.set(sp.agentCode, [...(exitsOf.get(sp.agentCode) ?? []), d]);
+        }
+        const returnsOf = new Map<string, string[]>();
+        for (const r of rehireRows) {
+          const d = r.action === "rehire_agent" && r.targetId ? dayOf(r.createdAt as unknown as Date) : null;
+          if (d && r.targetId) returnsOf.set(r.targetId, [...(returnsOf.get(r.targetId) ?? []), d]);
         }
         const real = rows.filter(r => !r.isDemo);
         const people = real.map(r => ({
           code: r.traineeCode, name: r.fullName, status: r.agentStatus,
           startKey: dayOf(r.joinDate) ?? dayOf(r.createdAt) ?? todayKey,
           startIsGuess: r.joinDate == null,
-          leftKey: isFormerStatus(r.agentStatus) ? (lastDay.get(r.traineeCode) ?? null) : null,
+          leftKey: null,
+          exits: exitsOf.get(r.traineeCode) ?? [],
+          returns: returnsOf.get(r.traineeCode) ?? [],
         }));
         const series = headcountSeries(people, { todayKey, months: input?.months ?? 12 });
 
         const clientOfCampaign = new Map(campRows.map(c => [c.id, c.clientId]));
         const clientName = new Map(clientRows.map(c => [c.id, c.name]));
         const teamName = new Map(teamRows.filter(t => t.isActive).map(t => [t.id, t.name]));
-        const working = real.filter(r => r.agentStatus === "active");
-        const onHold = real.filter(r => r.agentStatus === "frozen" || r.agentStatus === "inactive");
+        // Batch 63 (re-audit F07): someone whose first day is still ahead is PLANNED, not working now.
+        const planned = new Set(series.plannedStarters.map(p => p.code));
+        const working = real.filter(r => r.agentStatus === "active" && !planned.has(r.traineeCode));
+        const onHold = real.filter(r => (r.agentStatus === "frozen" || r.agentStatus === "inactive") && !planned.has(r.traineeCode));
         const kind = (t: string | null) => (t === "agent" || !t ? "agents" : t === "team_lead" ? "teamLeads" : "management");
         const byType = { agents: 0, teamLeads: 0, management: 0 };
         const groups = new Map<string, { client: string; team: string; count: number }>();
@@ -1359,9 +1391,11 @@ const dashboardRouter = router({
         const warnings: string[] = [];
         if (series.unknownLeft.length) warnings.push(`${series.unknownLeft.length} former employee${series.unknownLeft.length === 1 ? " has" : "s have"} no last working day, so the monthly history leaves them out: ${names(series.unknownLeft)}.`);
         if (series.guessedStart.length) warnings.push(`${series.guessedStart.length} employee${series.guessedStart.length === 1 ? " has" : "s have"} no join date. The day their record was created is used instead — type the real date on their profile if it differs: ${names(series.guessedStart)}.`);
+        if (series.guessedReturn.length) warnings.push(`${series.guessedReturn.length} employee${series.guessedReturn.length === 1 ? "" : "s"} left and came back, and the day they came back is not recorded. The day after their last working day is used: ${names(series.guessedReturn)}.`);
         return {
           asOf: todayKey,
           working: working.length, onHold: onHold.length, byType,
+          plannedStarters: series.plannedStarters.map(p => ({ code: p.code, name: p.name, startKey: p.startKey })).sort((a, b) => a.startKey.localeCompare(b.startKey)),
           groups: Array.from(groups.values()).sort((a, b) => a.client.localeCompare(b.client) || a.team.localeCompare(b.team)),
           months: series.months, warnings,
         };
@@ -1424,14 +1458,15 @@ const dashboardRouter = router({
         const whatsappResponseRate = newCandidates > 0 ? Math.min(100, Math.round(respondedToWhatsApp / newCandidates * 100)) : 0;
 
         // Voice note pass rate
-        const voiceNotePassRate = whatsappCount > 0
-          ? Math.round((voiceNoteCount + interviewCount + acceptedCount + whatsappGroupCount) / Math.max(whatsappCount + voiceNoteCount + interviewCount + acceptedCount + whatsappGroupCount, 1) * 100)
-          : 0;
+        // Batch 63 (re-audit F04): the rate exists whenever its OWN denominator has people in it. It used to be
+        // switched off when nobody was still waiting at the earlier stage — so ten accepted candidates showed 0%.
+        // With nobody to measure, the answer is "no data" (null), not 0%.
+        const passed = voiceNoteCount + interviewCount + acceptedCount + whatsappGroupCount;
+        const voiceNotePassRate = whatsappCount + passed > 0 ? Math.round(passed / (whatsappCount + passed) * 100) : null;
 
         // Interview show rate (those who reached interview stage)
-        const interviewShowRate = voiceNoteCount > 0
-          ? Math.round((interviewCount + acceptedCount + whatsappGroupCount) / Math.max(voiceNoteCount + interviewCount + acceptedCount + whatsappGroupCount, 1) * 100)
-          : 0;
+        const showed = interviewCount + acceptedCount + whatsappGroupCount;
+        const interviewShowRate = voiceNoteCount + showed > 0 ? Math.round(showed / (voiceNoteCount + showed) * 100) : null;
 
         return {
           // Top cards
@@ -2649,7 +2684,8 @@ const campaignsRouter = router({
         days: days.map(day => {
           const isOff = isOffWithOverride(agent as { traineeCode?: unknown; offDay1?: unknown; offDay2?: unknown }, day as { date: unknown; dayOfWeek: number }, __ov);
           const isCampaignOff = campaign?.workDays === "weekdays" && (day.dayOfWeek === 0 || day.dayOfWeek === 6);
-          return { date: day.date, label: day.label, dayNum: day.dayNum, status: (isOff || isCampaignOff) ? "off" : "work" as "off" | "work" };
+          const overtime = isOvertimeDay(agent, day as { date: unknown }, __ov);
+          return { date: day.date, label: day.label, dayNum: day.dayNum, status: (isOff || (isCampaignOff && !overtime)) ? "off" : "work" as "off" | "work", overtime };
         }),
       }));
       return { campaign, year: input.year, month: input.month, days, grid };
@@ -2694,7 +2730,8 @@ const campaignsRouter = router({
           const isOff = isOffWithOverride(agent as { traineeCode?: unknown; offDay1?: unknown; offDay2?: unknown }, day as { date: unknown; dayOfWeek: number }, __ov);
           // Also check campaign workDays — if weekdays only, Sat(6) and Sun(0) are off
           const isCampaignOff = campaign?.workDays === "weekdays" && (day.dayOfWeek === 0 || day.dayOfWeek === 6);
-          return { date: day.date.toISOString().split("T")[0], label: day.label, fullLabel: day.fullLabel, status: (isOff || isCampaignOff) ? "off" : "work" as "off" | "work" };
+          const overtime = isOvertimeDay(agent, day as { date: unknown }, __ov);
+          return { date: day.date.toISOString().split("T")[0], label: day.label, fullLabel: day.fullLabel, status: (isOff || (isCampaignOff && !overtime)) ? "off" : "work" as "off" | "work", overtime };
         }),
       }));
       return {
@@ -3531,7 +3568,8 @@ const workforceRouter = router({
       const days = weekDays.map(day => {
         const isOff = isOffWithOverride(agent as { traineeCode?: unknown; offDay1?: unknown; offDay2?: unknown }, day as { date: unknown; dayOfWeek: number }, __ov);
         const isCampaignOff = campaign?.workDays === "weekdays" && (day.dayOfWeek === 0 || day.dayOfWeek === 6);
-        return { date: day.date.toISOString().split("T")[0], label: day.label, fullLabel: day.fullLabel, status: (isOff || isCampaignOff) ? "off" : "work" as "off" | "work" };
+        const overtime = isOvertimeDay(agent, day as { date: unknown }, __ov);
+          return { date: day.date.toISOString().split("T")[0], label: day.label, fullLabel: day.fullLabel, status: (isOff || (isCampaignOff && !overtime)) ? "off" : "work" as "off" | "work", overtime };
       });
       return {
         weekStart: monday.toISOString().split("T")[0],
@@ -3577,7 +3615,8 @@ const workforceRouter = router({
         days: weekDays.map(day => {
           const isOff = isOffWithOverride(agent as { traineeCode?: unknown; offDay1?: unknown; offDay2?: unknown }, day as { date: unknown; dayOfWeek: number }, __ov);
           const isCampaignOff = campaign?.workDays === "weekdays" && (day.dayOfWeek === 0 || day.dayOfWeek === 6);
-          return { date: day.date, label: day.label, status: (isOff || isCampaignOff) ? "off" : "work" as "off" | "work" };
+          const overtime = isOvertimeDay(agent, day as { date: unknown }, __ov);
+          return { date: day.date, label: day.label, status: (isOff || (isCampaignOff && !overtime)) ? "off" : "work" as "off" | "work", overtime };
         }),
       }));
       return {
@@ -4022,9 +4061,34 @@ async function loadScheduleOverrideMap(fromKey?: string): Promise<Map<string, Ma
       out.set(r.traineeCode, m);
     }
   } catch { /* table absent before migration 0029 — fall back to permanent off days */ }
+  // Batch 63 (owner decision 7 Dec 2026): approved overtime = the employee works on their day off. The day is
+  // carried in the same map under "work:<date>", so EVERY screen that asks "is this day off?" (operation plan,
+  // headcount forecast, attendance, time export, dialer check) answers "no, working" without its own rule.
+  try {
+    const { getDb } = await import("./db");
+    const db = await getDb();
+    if (db) {
+      const { overtimeRequests } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const rows = await db.select({ traineeCode: overtimeRequests.traineeCode, workDate: overtimeRequests.workDate, status: overtimeRequests.status }).from(overtimeRequests).where(eq(overtimeRequests.status, "approved"));
+      for (const r of rows) {
+        if (r.status !== "approved") continue;
+        const m = out.get(r.traineeCode) ?? new Map();
+        m.set(OVERTIME_DAY(r.workDate), { offDay1: null, offDay2: null });
+        out.set(r.traineeCode, m);
+      }
+    }
+  } catch { /* table overtime_requests not created yet — nobody has overtime */ }
   return out;
 }
+const OVERTIME_DAY = (day: string) => `work:${day}`;
+/** true when this employee has APPROVED overtime on this day (their day off is cancelled). */
+function isOvertimeDay(agent: { traineeCode?: unknown }, day: { date: unknown }, ov: Map<string, Map<string, { offDay1: number | null; offDay2: number | null }>>): boolean {
+  const key = day.date instanceof Date ? day.date.toISOString().slice(0, 10) : String(day.date).slice(0, 10);
+  return !!ov.get(String(agent.traineeCode ?? ""))?.has(OVERTIME_DAY(key));
+}
 function isOffWithOverride(agent: { traineeCode?: unknown; offDay1?: unknown; offDay2?: unknown }, day: { date: unknown; dayOfWeek: number }, ov: Map<string, Map<string, { offDay1: number | null; offDay2: number | null }>>): boolean {
+  if (isOvertimeDay(agent, day, ov)) return false; // approved overtime: a working day
   const key = day.date instanceof Date ? day.date.toISOString().slice(0, 10) : String(day.date).slice(0, 10);
   const weekMap = ov.get(String(agent.traineeCode ?? ""));
   if (weekMap && weekMap.size) {
@@ -4567,7 +4631,7 @@ async function assertNotOwnLeave(user: { openId?: string | null; role?: string |
 }
 
 const feedbackWriteProcedure = roleProcedure("hr", "manager", "ops_manager", "team_lead");
-const WEEK_KEY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/);
+const WEEK_KEY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine(isRealDay, "That date does not exist");
 /** The Monday (YYYY-MM-DD) of the week a date falls in — every entry of a week is filed under it. */
 export function mondayOf(dateKey: string): string {
   const d = new Date(`${dateKey}T00:00:00Z`);
@@ -5551,6 +5615,164 @@ const orientationRouter = router({
 // payroll is calculated in Python from the same sheets, so the Hub never
 // writes any of this to a payslip.
 // ════════════════════════════════════════════════════════════════════════════
+/**
+ * Batch 63 (owner decisions 7 Dec 2026) — OVERTIME REQUESTS.
+ *  - OVERTIME MEANS WORKING ON YOUR DAY OFF: the day off is cancelled and becomes a working day. It is never
+ *    "extra hours" on a day that is already a working day.
+ *  - Only the employee asks (from their portal).
+ *  - Only their TEAM LEAD decides (the owner and system admin can too). HR, managers and finance can read.
+ *  - Approved overtime is a reminder for payroll. Nothing here writes to a salary row.
+ */
+const DAY_KEY_LATE = () => z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-12-02").refine(isRealDay, "That date does not exist");
+const OVERTIME_TABLE_MISSING = "Overtime requests are not switched on in the database yet (table overtime_requests). Ask the owner to run the Batch 63 statement.";
+async function overtimeRows<T>(run: () => Promise<T>, whenMissing: T): Promise<{ ready: boolean; value: T }> {
+  try { return { ready: true, value: await run() }; }
+  catch (error) {
+    if ((await import("./defaultTeam")).isMissingTable(error, "overtime_requests")) return { ready: false, value: whenMissing };
+    throw error;
+  }
+}
+const overtimeRequestsRouter = router({
+  /** The employee asks to work on one of their days off. */
+  request: agentProcedure
+    .input(z.object({ workDate: DAY_KEY_LATE(), reason: z.string().trim().min(3).max(500) }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { overtimeRequests, workforceAgents, campaigns, leaveRequests } = await import("../drizzle/schema");
+      const { leaveDatesOf } = await import("./leaveDates");
+      const { and, eq, inArray } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      const today = cairoDayKey(Date.now());
+      const daysAway = Math.round((Date.parse(`${input.workDate}T00:00:00Z`) - Date.parse(`${today}T00:00:00Z`)) / 86400000);
+      if (daysAway < -7) throw new TRPCError({ code: "BAD_REQUEST", message: "Overtime can be requested for the last 7 days at most. For an older day, speak to your team lead." });
+      if (daysAway > 31) throw new TRPCError({ code: "BAD_REQUEST", message: "Overtime can be requested up to one month ahead." });
+      const [me] = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, teamLeader: workforceAgents.teamLeader, offDay1: workforceAgents.offDay1, offDay2: workforceAgents.offDay2, campaignId: workforceAgents.campaignId })
+        .from(workforceAgents).where(eq(workforceAgents.traineeCode, ctx.agent.traineeCode)).limit(1);
+      if (!me) throw new TRPCError({ code: "NOT_FOUND", message: "Your employee record was not found." });
+      const existing = await overtimeRows(() => db.select({ id: overtimeRequests.id, traineeCode: overtimeRequests.traineeCode, workDate: overtimeRequests.workDate, status: overtimeRequests.status }).from(overtimeRequests)
+        .where(and(eq(overtimeRequests.traineeCode, ctx.agent.traineeCode), eq(overtimeRequests.workDate, input.workDate), inArray(overtimeRequests.status, ["pending", "approved"]))), []);
+      if (!existing.ready) throw new TRPCError({ code: "PRECONDITION_FAILED", message: OVERTIME_TABLE_MISSING });
+      // A day off can be cancelled once.
+      const live = existing.value.find(r => r.traineeCode === ctx.agent.traineeCode && r.workDate === input.workDate && (r.status === "pending" || r.status === "approved"));
+      if (live) throw new TRPCError({ code: "CONFLICT", message: live.status === "approved" ? `Your overtime for ${input.workDate} is already approved.` : `You already asked for overtime on ${input.workDate}. It is waiting for your team lead.` });
+      // Overtime is ONLY for a day off (owner decision): the employee's own off day, or a day their campaign is closed.
+      const dow = new Date(`${input.workDate}T00:00:00Z`).getUTCDay();
+      const [camp] = me.campaignId != null ? await db.select({ id: campaigns.id, workDays: campaigns.workDays }).from(campaigns).where(eq(campaigns.id, me.campaignId)).limit(1) : [];
+      const campaignClosed = camp?.workDays === "weekdays" && (dow === 0 || dow === 6);
+      const ownDayOff = isOffWithOverride(me, { date: input.workDate, dayOfWeek: dow }, await loadScheduleOverrideMap(input.workDate));
+      if (!ownDayOff && !campaignClosed) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: `${input.workDate} is a working day for you. Overtime means working on your day off — choose one of your days off.` });
+      }
+      const myLeave = await db.select().from(leaveRequests).where(and(eq(leaveRequests.traineeCode, ctx.agent.traineeCode), eq(leaveRequests.status, "approved")));
+      if (myLeave.some(l => l.traineeCode === ctx.agent.traineeCode && l.status === "approved" && leaveDatesOf(l as never).includes(input.workDate))) {
+        throw new TRPCError({ code: "BAD_REQUEST", message: `You have approved leave on ${input.workDate}. Overtime cannot be requested for a leave day.` });
+      }
+      await db.insert(overtimeRequests).values({ traineeCode: ctx.agent.traineeCode, workforceAgentId: me.id, workDate: input.workDate, reason: input.reason, status: "pending", createdAt: Date.now() });
+      // Said out loud when nobody can approve it (owner rule: anything unusual is a visible warning).
+      const warnings = me.teamLeader ? [] : ["You have no team lead on your record, so only the owner can approve this. Tell your manager."];
+      return { ok: true, warnings };
+    }),
+
+  /** The employee's own requests, newest first. */
+  myList: agentProcedure.query(async ({ ctx }) => {
+    const { getDb } = await import("./db");
+    const { overtimeRequests } = await import("../drizzle/schema");
+    const { eq, desc } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) return { ready: false, rows: [] as Array<typeof overtimeRequests.$inferSelect> };
+    const out = await overtimeRows(() => db.select().from(overtimeRequests).where(eq(overtimeRequests.traineeCode, ctx.agent.traineeCode)).orderBy(desc(overtimeRequests.workDate)).limit(60), []);
+    return { ready: out.ready, rows: out.value.filter(r => r.traineeCode === ctx.agent.traineeCode) };
+  }),
+
+  /** The employee withdraws a request that has not been decided yet. */
+  cancelMine: agentProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
+    const { getDb } = await import("./db");
+    const { overtimeRequests } = await import("../drizzle/schema");
+    const { eq } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+    const [row] = await db.select().from(overtimeRequests).where(eq(overtimeRequests.id, input.id)).limit(1);
+    if (!row || row.traineeCode !== ctx.agent.traineeCode) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+    if (row.status !== "pending") throw new TRPCError({ code: "BAD_REQUEST", message: `This request is already ${row.status}. Speak to your team lead.` });
+    await db.update(overtimeRequests).set({ status: "cancelled", decidedAt: Date.now() }).where(eq(overtimeRequests.id, input.id));
+    return { ok: true };
+  }),
+
+  /** Staff list. A team lead sees their own team only. */
+  list: roleProcedure("team_lead", "ops_manager", "hr", "manager", "finance")
+    .input(z.object({ month: z.string().regex(/^\d{4}-\d{2}$/).optional(), status: z.enum(["pending", "approved", "rejected", "cancelled"]).optional() }).optional())
+    .query(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { overtimeRequests, workforceAgents } = await import("../drizzle/schema");
+      const { desc } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) return { ready: false, canDecide: false, rows: [] as never[] };
+      const out = await overtimeRows(() => db.select().from(overtimeRequests).orderBy(desc(overtimeRequests.workDate)), []);
+      const people = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
+      const byCode = new Map(people.map(p => [p.traineeCode, p]));
+      const tl = await resolveTeamLeadFilter(ctx);
+      const rows = out.value
+        .filter(r => (!input?.month || r.workDate.startsWith(input.month)) && (!input?.status || r.status === input.status))
+        .map(r => ({ ...r, fullName: byCode.get(r.traineeCode)?.fullName ?? null, teamLeader: byCode.get(r.traineeCode)?.teamLeader ?? null }))
+        .filter(r => tl === null || (r.teamLeader ?? "") === tl);
+      return { ready: out.ready, canDecide: ["team_lead", "owner", "admin"].includes(ctx.user.role), rows };
+    }),
+
+  /**
+   * How many requests are waiting for THIS login to decide — the number on the Requests menu item.
+   * A team lead: their own team. Owner and system admin: everyone. Anyone else: 0 (they cannot decide).
+   */
+  countWaiting: staffProcedure.query(async ({ ctx }) => {
+    if (!["team_lead", "owner", "admin"].includes(ctx.user?.role ?? "")) return 0;
+    const { getDb } = await import("./db");
+    const { overtimeRequests, workforceAgents } = await import("../drizzle/schema");
+    const { eq } = await import("drizzle-orm");
+    const db = await getDb();
+    if (!db) return 0;
+    const out = await overtimeRows(() => db.select({ traineeCode: overtimeRequests.traineeCode, status: overtimeRequests.status }).from(overtimeRequests).where(eq(overtimeRequests.status, "pending")), []);
+    const waiting = out.value.filter(r => r.status === "pending");
+    if (waiting.length === 0) return 0;
+    const tl = await resolveTeamLeadFilter(ctx);
+    if (tl === null) return waiting.length;
+    const people = await db.select({ traineeCode: workforceAgents.traineeCode, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
+    const mine = new Set(people.filter(p => (p.teamLeader ?? "") === tl && p.openId !== ctx.user?.openId).map(p => p.traineeCode));
+    return waiting.filter(r => mine.has(r.traineeCode)).length;
+  }),
+
+  /**
+   * The team lead approves or refuses a waiting request, or WITHDRAWS an approval (the day goes back to a day off).
+   * Only for their own team, never for themselves.
+   */
+  decide: roleProcedure("team_lead")
+    .input(z.object({ id: z.number().int().positive(), decision: z.enum(["approved", "rejected", "withdrawn"]), note: z.string().trim().max(500).optional() }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { overtimeRequests, workforceAgents } = await import("../drizzle/schema");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      if (input.decision !== "approved" && !(input.note ?? "").trim()) throw new TRPCError({ code: "BAD_REQUEST", message: input.decision === "rejected" ? "Write why the request is refused, so the employee can read it." : "Write why the approval is withdrawn, so the employee can read it." });
+      const result = await db.transaction(async (tx) => {
+        const [row] = await tx.select().from(overtimeRequests).where(eq(overtimeRequests.id, input.id)).for("update").limit(1);
+        if (!row) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+        const needs = input.decision === "withdrawn" ? "approved" : "pending";
+        if (row.status !== needs) throw new TRPCError({ code: "CONFLICT", message: input.decision === "withdrawn" ? `Only an approved overtime can be withdrawn; this one is ${row.status}.` : `This request was already ${row.status}${row.decidedByName ? ` by ${row.decidedByName}` : ""}.` });
+        const [person] = await tx.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, teamLeader: workforceAgents.teamLeader }).from(workforceAgents).where(eq(workforceAgents.traineeCode, row.traineeCode)).limit(1);
+        await assertNotOwnRecord(ctx.user, row.traineeCode, "decide your own overtime request");
+        const tl = await resolveTeamLeadFilter(ctx);
+        if (tl !== null && (person?.teamLeader ?? "") !== tl) throw new TRPCError({ code: "FORBIDDEN", message: `${person?.fullName ?? row.traineeCode} is not in your team${person?.teamLeader ? ` (their team lead is ${person.teamLeader})` : " (no team lead is set on their record)"}.` });
+        await tx.update(overtimeRequests).set({ status: input.decision === "withdrawn" ? "cancelled" : input.decision, decidedByName: ctx.user?.name ?? ctx.user?.email ?? null, decidedByOpenId: ctx.user?.openId ?? null, decidedAt: Date.now(), decisionNote: input.note?.trim() || null }).where(eq(overtimeRequests.id, row.id));
+        return { row, name: person?.fullName ?? row.traineeCode };
+      });
+      await auditEntry(ctx.user, `overtime_request_${input.decision}`, "agent", result.row.traineeCode, JSON.stringify({ id: result.row.id, workDate: result.row.workDate, note: input.note ?? null }));
+      // Approved overtime changes the operation plan — and nothing in payroll.
+      const warnings = input.decision === "approved" ? [`${result.row.workDate} is now a WORKING day for ${result.name} on the operation plan (their day off is cancelled). Nothing was changed in payroll — whoever prepares pay adds the overtime day from the approved list.`]
+        : input.decision === "withdrawn" ? [`${result.row.workDate} is a day off again for ${result.name} on the operation plan. If the overtime day was already added to their pay, remove it by hand.`] : [] as string[];
+      return { ok: true, warnings };
+    }),
+});
+
 const otRouter = router({
   list: staffProcedure
     .input(z.object({ crdts: z.string().optional(), month: z.string().optional() }).optional())
@@ -8598,9 +8820,15 @@ const hrRouter = router({
       // Batch 49 (audit N07): the number typed here is the BASE allowance. Days HR approved to carry from last year
       // stay on top of it — a mass reset used to wipe them while the approval still showed.
       const carried = await approvedCarryByCode(db, input.year - 1);
+      // Batch 63 (re-audit F01): and days already carried OUT of this year cannot be taken back by a reset.
+      const carriedOut = await approvedCarryByCode(db, input.year);
+      const { ledgerProblem: massLedgerProblem } = await import("@shared/leaveCarryOver");
+      const blocked: Array<{ traineeCode: string; why: string }> = [];
       for (const a of agents) {
         const ex = (await db.select().from(leaveBalances).where(and(eq(leaveBalances.traineeCode, a.traineeCode), eq(leaveBalances.year, input.year))).limit(1))[0];
         const annualTotal = input.annualTotal + (carried.get(a.traineeCode) ?? 0);
+        const carryIssue = massLedgerProblem({ year: input.year, annualTotal, annualUsed: ex?.annualUsed ?? 0, carriedOut: carriedOut.get(a.traineeCode) ?? 0, carriedIn: carried.get(a.traineeCode) ?? 0 });
+        if (carryIssue) { skipped.push(a.traineeCode); blocked.push({ traineeCode: a.traineeCode, why: carryIssue }); continue; }
         // Merge, never clobber: used days survive, and an agent whose used days
         // already exceed the new totals is skipped and reported instead of going negative.
         if (ex && (ex.casualUsed > input.casualTotal || ex.annualUsed > annualTotal)) {
@@ -8611,8 +8839,8 @@ const hrRouter = router({
         else await db.insert(leaveBalances).values({ traineeCode: a.traineeCode, year: input.year, casualTotal: input.casualTotal, annualTotal, updatedAt: now });
         updated++;
       }
-      await auditEntry(ctx.user, "mass_set_leave_balances", "leave", String(input.year), JSON.stringify({ ...input, agents: updated, skipped: skipped.length }));
-      return { ok: true, agents: updated, skipped };
+      await auditEntry(ctx.user, "mass_set_leave_balances", "leave", String(input.year), JSON.stringify({ ...input, agents: updated, skipped: skipped.length, blocked }));
+      return { ok: true, agents: updated, skipped, blocked };
     }),
   setBalance: roleProcedure("hr", "manager")
     .input(z.object({ traineeCode: z.string(), year: z.number().int().min(2020).max(2100), casualTotal: z.number().min(0).max(365).optional(), annualTotal: z.number().min(0).max(365).optional(), casualUsed: z.number().min(0).max(365).optional(), annualUsed: z.number().min(0).max(365).optional() }))
@@ -8683,7 +8911,9 @@ const hrRouter = router({
       // same balance HR sees, seeds and carries over. Only a login with no employee record keeps the STAFF- code.
       const owner = await leaveOwnerForLogin(ctx.user?.openId);
       if (owner.problem) throw new TRPCError({ code: "CONFLICT", message: owner.problem });
-      await createLeaveRequestRow({ traineeCode: owner.code, requesterName: ctx.user?.name ?? null, startDate: input.startDate, endDate: input.endDate, reason: input.reason ?? null });
+      await createLeaveRequestRow({ traineeCode: owner.code, requesterName: ctx.user?.name ?? null, startDate: input.startDate, endDate: input.endDate, reason: input.reason ?? null,
+        // Batch 63 (re-audit F02): a request still under the old staff code blocks the same day here.
+        alsoCheckCodes: owner.code === owner.staffCode ? [] : [owner.staffCode] });
       return { ok: true };
     }),
 
@@ -9523,7 +9753,9 @@ const presenceRouter = router({
 // ─── Warnings Router ─────────────────────────────────────────────────────────
 // ── Batch 59: Quantum conduct policy helpers ────────────────────────────────────────────────────────────────────
 const cairoDayKey = (ms: number) => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit" }).format(new Date(ms));
-const DAY_KEY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-12-02").refine(d => !Number.isNaN(Date.parse(`${d}T00:00:00Z`)), "That date does not exist");
+// Batch 63 (re-audit F08): a real calendar day. "2026-02-31" used to pass (JavaScript reads it as 3 March), which
+// put the warning in March and its KPI deduction in February.
+const DAY_KEY = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-12-02").refine(isRealDay, "That date does not exist");
 
 /** The client an employee works for today (through their campaign), or null. */
 async function clientNameOfEmployee(traineeCode: string): Promise<string | null> {
@@ -9541,20 +9773,26 @@ async function clientNameOfEmployee(traineeCode: string): Promise<string | null>
 }
 
 /** Violation details, tolerant of the table not existing yet (then: no details, and `ready` is false). */
-async function loadWarningViolations(filter?: { traineeCode?: string }) {
+async function loadWarningViolations(filter?: { traineeCode?: string; includeOrphans?: boolean }) {
   const { getDb } = await import("./db");
-  const { warningViolations } = await import("../drizzle/schema");
-  const { eq } = await import("drizzle-orm");
+  const { warningViolations, agentWarnings } = await import("../drizzle/schema");
+  const { eq, inArray } = await import("drizzle-orm");
   const { isMissingTable } = await import("./defaultTeam");
   const db = await getDb();
-  if (!db) return { ready: false, rows: [] as Array<typeof warningViolations.$inferSelect> };
+  type Row = typeof warningViolations.$inferSelect;
+  if (!db) return { ready: false, rows: [] as Row[], orphans: [] as Row[] };
   try {
-    const rows = filter?.traineeCode
+    const all = filter?.traineeCode
       ? await db.select().from(warningViolations).where(eq(warningViolations.traineeCode, filter.traineeCode))
       : await db.select().from(warningViolations);
-    return { ready: true, rows };
+    if (filter?.includeOrphans || all.length === 0) return { ready: true, rows: all, orphans: [] as Row[] };
+    // Batch 63 (re-audit F06): details whose warning no longer exists are never counted — not in a month's
+    // step count, not in the KPI figure. They are returned apart so a screen can say they exist.
+    const ids = Array.from(new Set(all.map(r => r.warningId)));
+    const alive = new Set((await db.select({ id: agentWarnings.id }).from(agentWarnings).where(inArray(agentWarnings.id, ids))).map(w => w.id));
+    return { ready: true, rows: all.filter(r => alive.has(r.warningId)), orphans: all.filter(r => !alive.has(r.warningId)) };
   } catch (error) {
-    if (isMissingTable(error, "warning_violations")) return { ready: false, rows: [] as Array<typeof warningViolations.$inferSelect> };
+    if (isMissingTable(error, "warning_violations")) return { ready: false, rows: [] as Row[], orphans: [] as Row[] };
     throw error;
   }
 }
@@ -9599,13 +9837,16 @@ const warningsRouter = router({
       const { workforceAgents } = await import("../drizzle/schema");
       const { conductKpi, violationByCode, KPI_CONDUCT_EGP, KPI_PERFORMANCE_EGP } = await import("@shared/quantumPolicy");
       const db = await getDb();
-      const { ready, rows } = await loadWarningViolations();
+      const { ready, rows, orphans } = await loadWarningViolations();
       const inMonth = rows.filter(r => r.incidentDate.startsWith(input.month));
+      const lost = orphans.filter(r => r.incidentDate.startsWith(input.month));
       const people = db && inMonth.length ? await db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName }).from(workforceAgents) : [];
       const nameOf = new Map(people.map(p => [p.traineeCode, p.fullName]));
       const codes = Array.from(new Set(inMonth.map(r => r.traineeCode)));
       return {
         ready, month: input.month, conductEgp: KPI_CONDUCT_EGP, performanceEgp: KPI_PERFORMANCE_EGP,
+        // Anything unusual is said (owner rule): deductions whose warning was deleted are NOT counted below.
+        warnings: lost.length ? [`${lost.length} KPI deduction record(s) in ${input.month} belong to a warning that no longer exists (${lost.map(r => `${r.traineeCode} ${r.incidentDate} −${r.kpiPct}%`).join(", ")}). They are not counted here. Tell the owner so they can be cleaned up.`] : [] as string[],
         people: codes.map(code => {
           const mine = inMonth.filter(r => r.traineeCode === code).sort((a, b) => a.incidentDate.localeCompare(b.incidentDate));
           return {
@@ -9798,11 +10039,14 @@ const warningsRouter = router({
       // AP-02: a deleted warning leaves its full text in the audit log.
       const [before] = await db.select().from(agentWarnings).where(eq(agentWarnings.id, input.id)).limit(1);
       if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Warning not found" });
-      await db.delete(agentWarnings).where(eq(agentWarnings.id, input.id));
-      // Batch 59: its violation details go with it, so the month's count and KPI figure stay right.
+      // Batch 63 (re-audit F06): the warning and its violation details are removed TOGETHER or not at all. A failure
+      // between the two used to leave a KPI deduction with no warning, which a retry could not remove.
       const { warningViolations } = await import("../drizzle/schema");
-      const violation = (await loadWarningViolations({ traineeCode: before.traineeCode })).rows.find(d => d.warningId === input.id) ?? null;
-      if (violation) await db.delete(warningViolations).where(eq(warningViolations.warningId, input.id));
+      const violation = (await loadWarningViolations({ traineeCode: before.traineeCode, includeOrphans: true })).rows.find(d => d.warningId === input.id) ?? null;
+      await db.transaction(async (tx) => {
+        if (violation) await tx.delete(warningViolations).where(eq(warningViolations.warningId, input.id));
+        await tx.delete(agentWarnings).where(eq(agentWarnings.id, input.id));
+      });
       await auditEntry(ctx.user, "warning_deleted", "agent", before.traineeCode, undefined, { before: { ...before, violation } });
       const warnings: string[] = [];
       if (violation) {
@@ -10126,7 +10370,7 @@ const leaveRouter = router({
       );
       if (input.clientId) {
         const clientCamps = await db.select({ id: campaigns.id }).from(campaigns).where(eq(campaigns.clientId, input.clientId));
-        if (clientCamps.length === 0) return { ok: true, created: 0, updated: 0, skipped: 0 };
+        if (clientCamps.length === 0) return { ok: true, created: 0, updated: 0, skipped: 0, blocked: [] as Array<{ traineeCode: string; why: string }> };
         agentFilter = and(agentFilter, inArray(workforceAgents.campaignId, clientCamps.map(c => c.id)));
       }
       const agents = await db.select({
@@ -10138,6 +10382,11 @@ const leaveRouter = router({
 
       // Batch 47: annual days HR approved to carry from last year are part of this year's allowance.
       const carried = await approvedCarryByCode(db, year - 1);
+      // Batch 63 (re-audit F01): an overwrite may not cut into days already carried out of this year, nor drop
+      // below the days already used. Such a person is left as they are and listed.
+      const seedCarriedOut = await approvedCarryByCode(db, year);
+      const { ledgerProblem: seedLedgerProblem } = await import("@shared/leaveCarryOver");
+      const blocked: Array<{ traineeCode: string; why: string }> = [];
       let created = 0, updated = 0, skipped = 0;
       for (const a of agents) {
         if (!a.traineeCode) continue;
@@ -10171,8 +10420,13 @@ const leaveRouter = router({
         }
 
         if (existing) {
+          const newAnnual = proratedAnnual + (carried.get(a.traineeCode) ?? 0);
+          const why = existing.annualUsed > newAnnual || existing.casualUsed > proratedCasual
+            ? `Already used ${existing.annualUsed} annual and ${existing.casualUsed} casual days in ${year}; the new allowance (${newAnnual} annual, ${proratedCasual} casual) is lower than that.`
+            : seedLedgerProblem({ year, annualTotal: newAnnual, annualUsed: existing.annualUsed, carriedOut: seedCarriedOut.get(a.traineeCode) ?? 0, carriedIn: carried.get(a.traineeCode) ?? 0 });
+          if (why) { blocked.push({ traineeCode: a.traineeCode, why }); skipped++; continue; }
           await db.update(leaveBalances).set({
-            casualTotal: proratedCasual, annualTotal: proratedAnnual + (carried.get(a.traineeCode) ?? 0), updatedAt: Date.now(),
+            casualTotal: proratedCasual, annualTotal: newAnnual, updatedAt: Date.now(),
           }).where(eq(leaveBalances.id, existing.id));
           updated++;
         } else {
@@ -10185,8 +10439,8 @@ const leaveRouter = router({
         }
       }
       await auditEntry(ctx.user, "leave_seed_balances", "leave", String(input.clientId ?? "all"),
-        JSON.stringify({ year, annualDays, casualDays, prorateEnabled, created, updated, skipped }));
-      return { ok: true, created, updated, skipped };
+        JSON.stringify({ year, annualDays, casualDays, prorateEnabled, created, updated, skipped, blocked }));
+      return { ok: true, created, updated, skipped, blocked };
     }),
 
   /** Batch 47: everyone's unused annual leave for a year, the most the policy lets HR carry, and what is approved. */
@@ -10261,6 +10515,16 @@ const leaveRouter = router({
         const oldCasual = old?.casualUsed ?? 0, oldAnnual = old?.annualUsed ?? 0;
         if (input.addCasualUsed > oldCasual || input.addAnnualUsed > oldAnnual) {
           throw new TRPCError({ code: "BAD_REQUEST", message: `The old balance shows ${oldCasual} casual and ${oldAnnual} annual day(s) used in ${input.year}. You cannot move more than that.` });
+        }
+        // Batch 63 (re-audit F05): a request that runs across the year end belongs to BOTH years. Moving one year
+        // took the whole request with it, so cancelling it later refunded the wrong balance. Such a request is
+        // refused here with what to do; a request inside one year moves as before.
+        const { leaveDatesOf } = await import("./leaveDates");
+        const allOld = await tx.select().from(leaveRequests).where(eq(leaveRequests.traineeCode, input.staffCode));
+        const yearsOf = (r: (typeof allOld)[number]) => Array.from(new Set(leaveDatesOf(r as never).map(d => d.slice(0, 4))));
+        const crossing = allOld.filter(r => r.traineeCode === input.staffCode && r.status !== "rejected" && r.status !== "cancelled" && yearsOf(r).length > 1 && yearsOf(r).includes(String(input.year)));
+        if (crossing.length) {
+          throw new TRPCError({ code: "PRECONDITION_FAILED", message: `${crossing.length} leave request(s) on the old code run across the year end (${crossing.map(r => `${r.startDate} to ${r.endDate}`).join("; ")}). Moving one year would split the request from the balance that paid for it. Cancel and re-enter it as two requests (one per year), or ask the owner to move both years together.` });
         }
         const adding = input.addCasualUsed + input.addAnnualUsed > 0;
         if (adding && !target) throw new TRPCError({ code: "PRECONDITION_FAILED", message: `${employee.traineeCode} has no leave balance for ${input.year} yet. Create it on the Balances tab first, then move the days.` });
@@ -10369,6 +10633,15 @@ const leaveRouter = router({
         if (next && delta !== 0) {
           const total = next.annualTotal + delta;
           if (total < next.annualUsed) throw new TRPCError({ code: "BAD_REQUEST", message: `They have already used ${next.annualUsed} annual days in ${input.fromYear + 1}; lowering the carry-over to ${input.days} would leave them below that.` });
+          // Batch 63 (re-audit F01): a three-year chain. Taking days back from next year must not leave next
+          // year short of what IT has already carried on to the year after.
+          if (delta < 0) {
+            const { carriedDays } = await import("./db");
+            const { ledgerProblem } = await import("@shared/leaveCarryOver");
+            const onward = await carriedDays(tx as never, input.traineeCode, input.fromYear + 1);
+            const chain = ledgerProblem({ year: input.fromYear + 1, annualTotal: total, annualUsed: next.annualUsed, carriedOut: onward, carriedIn: input.days });
+            if (chain) throw new TRPCError({ code: "BAD_REQUEST", message: chain });
+          }
           await tx.update(leaveBalances).set({ annualTotal: total, updatedAt: Date.now() }).where(eq(leaveBalances.id, next.id));
         }
         const now = Date.now();
@@ -11230,6 +11503,72 @@ async function resolveTeamLeadFilter(ctx: { user?: { role?: string; openId?: str
   const [wf] = await db.select({ fullName: workforceAgents.fullName }).from(workforceAgents).where(eq(workforceAgents.openId, openId)).limit(1);
   return wf?.fullName ?? "__NO_MATCH__";
 }
+/**
+ * Batch 63 (owner request 7 Dec 2026): who should be on the dialer today, and who is missing. The team lead pastes
+ * what the dialer shows; nothing is saved. A team lead is given their own team only.
+ */
+const dialerCheckRouter = router({
+  run: opsReadProcedure
+    .input(z.object({ pasted: z.string().max(200000), date: DAY_KEY_LATE().optional(), teamLeader: z.string().max(255).optional(), clientId: z.number().int().positive().optional() }))
+    .mutation(async ({ ctx, input }) => {
+      const { getDb } = await import("./db");
+      const { workforceAgents, campaigns, clients, leaveRequests } = await import("../drizzle/schema");
+      const { dialerCheck } = await import("@shared/dialerCheck");
+      const { leaveDatesOf } = await import("./leaveDates");
+      const { ttDateKey } = await import("./_core/time");
+      const { eq } = await import("drizzle-orm");
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+      // The working day is the US-Eastern calendar day, the same day the time and schedule screens use.
+      const date = input.date ?? ttDateKey(Date.now());
+      const dow = new Date(`${date}T00:00:00Z`).getUTCDay();
+      const [people, camps, clientRows, leaves, overrides] = await Promise.all([
+        db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, alias: workforceAgents.alias, crdts: workforceAgents.crdts, teamLeader: workforceAgents.teamLeader,
+          shiftHours: workforceAgents.shiftHours, offDay1: workforceAgents.offDay1, offDay2: workforceAgents.offDay2, agentStatus: workforceAgents.agentStatus, isDemo: workforceAgents.isDemo,
+          campaignId: workforceAgents.campaignId, employeeType: workforceAgents.employeeType, joinDate: workforceAgents.joinDate }).from(workforceAgents),
+        db.select({ id: campaigns.id, clientId: campaigns.clientId, workDays: campaigns.workDays }).from(campaigns),
+        db.select({ id: clients.id, name: clients.name }).from(clients),
+        db.select().from(leaveRequests).where(eq(leaveRequests.status, "approved")),
+        loadScheduleOverrideMap(date),
+      ]);
+      const campById = new Map(camps.map(c => [c.id, c]));
+      const tl = await resolveTeamLeadFilter(ctx);
+      const wantLead = tl ?? (input.teamLeader?.trim() || null);
+      const onLeave = new Set(leaves.filter(l => l.status === "approved" && leaveDatesOf(l as never).includes(date)).map(l => l.traineeCode));
+      const FORMER = ["resigned", "terminated", "blacklisted"];
+      const inScope = people.filter(p => !p.isDemo && (p.employeeType ?? "agent") === "agent")
+        .filter(p => wantLead === null || (p.teamLeader ?? "") === wantLead)
+        .filter(p => input.clientId == null || (p.campaignId != null && campById.get(p.campaignId)?.clientId === input.clientId));
+      // Only some clients work on the dialer (owner rule: dialer numbers are for Apello). An employee of another
+      // client who has no number is not "unchecked" — they are simply not on the dialer, and are only counted.
+      const { isFilePaidClient } = await import("./manualPayrollEligibility");
+      const clientNameOf = (campaignId: number | null) => { const c = campaignId != null ? campById.get(campaignId) : undefined; return c ? clientRows.find(x => x.id === c.clientId)?.name ?? null : null; };
+      const offDialer = inScope.filter(p => p.agentStatus === "active" && !p.crdts && !isFilePaidClient(clientNameOf(p.campaignId)));
+      const offDialerCodes = new Set(offDialer.map(p => p.traineeCode));
+      const list = inScope.filter(p => !offDialerCodes.has(p.traineeCode))
+        // someone frozen or inactive is not expected; a leaver is kept only to catch their number still logged in
+        .filter(p => p.agentStatus === "active" || FORMER.includes(p.agentStatus ?? ""))
+        .map(p => {
+          const camp = p.campaignId != null ? campById.get(p.campaignId) : undefined;
+          const weekend = camp?.workDays === "weekdays" && (dow === 0 || dow === 6);
+          const started = !p.joinDate || ttDateKey(p.joinDate as never) <= date;
+          return {
+            traineeCode: p.traineeCode, fullName: p.fullName, alias: p.alias, crdts: p.crdts ? String(p.crdts).trim() : null, teamLeader: p.teamLeader, shiftHours: p.shiftHours,
+            former: FORMER.includes(p.agentStatus ?? ""),
+            scheduled: started && !(weekend && !isOvertimeDay(p, { date }, overrides)) && !isOffWithOverride({ traineeCode: p.traineeCode, offDay1: p.offDay1, offDay2: p.offDay2 }, { date, dayOfWeek: dow }, overrides),
+            onLeave: onLeave.has(p.traineeCode),
+          };
+        });
+      const result = dialerCheck(list, input.pasted);
+      const warnings: string[] = [];
+      if (result.numbersRead === 0) warnings.push("No numbers were found in what you pasted. Paste the list of logged-in agents from the dialer, with their user numbers.");
+      if (result.noNumber.length) warnings.push(`${result.noNumber.length} scheduled employee(s) have no dialer number in the Hub, so they cannot be checked: ${result.noNumber.slice(0, 12).map(p => p.fullName ?? p.traineeCode).join(", ")}.`);
+      if (result.sharedNumbers.length) warnings.push(`The same dialer number is on more than one current employee: ${result.sharedNumbers.map(x => `${x.crdts} (${x.people.join(", ")})`).join("; ")}. Fix it in Operations.`);
+      if (result.formerLoggedIn.length) warnings.push(`A dialer number of someone who has LEFT is logged in: ${result.formerLoggedIn.map(p => `${p.crdts} (${p.fullName ?? p.traineeCode})`).join(", ")}.`);
+      return { date, scope: { teamLeader: wantLead, clientName: input.clientId != null ? clientRows.find(c => c.id === input.clientId)?.name ?? null : null }, notOnDialer: offDialer.length, ...result, warnings };
+    }),
+});
+
 const timeTrackingRouter = router({
   /** Whether the current agent's client has time tracking enabled. */
   checkAccess: publicProcedure.query(async ({ ctx }) => {
@@ -13193,6 +13532,8 @@ export const appRouter = router({
   orientation: orientationRouter,
   violations: violationsRouter,
   ot: otRouter,
+  overtimeRequests: overtimeRequestsRouter,
+  dialerCheck: dialerCheckRouter,
   employees: employeesRouter,
   academy: academyRouter,
   performanceV2: performanceV2Router,

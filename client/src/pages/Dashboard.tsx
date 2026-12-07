@@ -492,17 +492,19 @@ function KPICard({ title, value, icon, isLoading, color, bgColor }: {
 }
 
 function RateCard({ title, value, icon, isLoading, description, color, bgColor }: {
-  title: string; value: number | undefined; icon: React.ReactNode;
+  title: string; value: number | null | undefined; icon: React.ReactNode;
   isLoading: boolean; description: string; color: string; bgColor: string;
 }) {
+  // Batch 63 (re-audit F04): null = nobody to measure in this period. That is "no data", not 0%.
+  const noData = value === null;
   return (
     <div className="bg-card border border-border rounded-xl p-5">
       <div className="flex items-center justify-between mb-2">
         <p className="text-xs font-medium text-muted-foreground">{title}</p>
         <div className={`h-6 w-6 rounded-md ${bgColor} flex items-center justify-center ${color}`}>{icon}</div>
       </div>
-      {isLoading ? <Skeleton className="h-8 w-14" /> : <p className={`text-2xl font-bold ${color}`}>{value ?? 0}%</p>}
-      <p className="text-xs text-muted-foreground mt-1">{description}</p>
+      {isLoading ? <Skeleton className="h-8 w-14" /> : <p className={`text-2xl font-bold ${noData ? "text-muted-foreground" : color}`}>{noData ? "—" : `${value ?? 0}%`}</p>}
+      <p className="text-xs text-muted-foreground mt-1">{noData ? "No data in this period" : description}</p>
       <div className="mt-2 h-1.5 bg-muted rounded-full overflow-hidden">
         <div className={`h-full rounded-full ${bgColor.replace("-100", "-400")}`} style={{ width: `${Math.min(value ?? 0, 100)}%` }} />
       </div>

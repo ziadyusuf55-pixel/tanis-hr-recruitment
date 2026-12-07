@@ -33,7 +33,9 @@ beforeEach(() => {
   stored.mockResolvedValue([{ insertId: 1 }]);
   // Batch 38: eligibility is "an agent who is not paid from the Apello file" (no campaign switch needed).
   limit.mockResolvedValue([]).mockResolvedValueOnce([{ id: 5, traineeCode: "T-TEST", fullName: "Test", candidateId: 7, crdts: "114000", employeeType: "agent", isDemo: false, campaignName: "Quantum Sales", clientName: "Quantum", manualPayroll: false }]);
-  const chain = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), leftJoin: vi.fn().mockReturnThis(), orderBy: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit };
+  const chain = { from: vi.fn().mockReturnThis(), innerJoin: vi.fn().mockReturnThis(), leftJoin: vi.fn().mockReturnThis(), orderBy: vi.fn().mockReturnThis(), where: vi.fn().mockReturnThis(), limit,
+    // Batch 63: the unowned-row check awaits a query with no limit — it finds nothing here.
+    then: (ok: (rows: unknown[]) => unknown) => Promise.resolve([]).then(ok) };
   vi.mocked(getDb).mockResolvedValue({ select: vi.fn(() => chain), insert: vi.fn(() => ({ values: stored })) } as never);
 });
 

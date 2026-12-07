@@ -106,6 +106,13 @@ const today = () => new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo",
 const dayInThisMonth = (n: number) => `${today().slice(0, 8)}${String(n).padStart(2, "0")}`;
 const violation = (id: number, code: string, v: string, date: string, occurrence: number, kpiPct: number, actionTaken = "Warning"): Row =>
   ({ warningId: id, traineeCode: code, violation: v, incidentDate: date, occurrence, suggestedAction: actionTaken, actionTaken, suggestedKpiPct: kpiPct, kpiPct, createdAt: 1 });
+/** Batch 63: a detail only counts while its warning exists, so the fake gets a warning for each detail. */
+function seedViolations(list: Row[]) {
+  tables.set(warningViolations, list);
+  const have = tables.get(agentWarnings) ?? [];
+  const ids = new Set(have.map(w => w.id));
+  tables.set(agentWarnings, have.concat(list.filter(v => !ids.has(v.warningId)).map(v => ({ id: v.warningId, traineeCode: v.traineeCode, warningType: "written", reason: "seeded", issuedAt: 1 }))));
+}
 const base = { traineeCode: "Q-1", warningType: "written" as const, reason: "Came back late from the second break" };
 
 describe("the two lists, exactly as sent to the team", () => {
@@ -173,7 +180,7 @@ describe("warnings.policyFor — before anything is saved", () => {
   });
 
   it("counts the same violation in the SAME month only, for the same person only", async () => {
-    tables.set(warningViolations, [
+    seedViolations([
       violation(1, "Q-1", "lateness", "2026-10-03", 1, 50), violation(2, "Q-1", "lateness", "2026-10-20", 2, 50, "Half day"),
       violation(3, "Q-1", "lateness", "2026-11-05", 1, 50),
       violation(4, "Q-1", "exceeding_break", "2026-11-06", 1, 25),
@@ -191,7 +198,7 @@ describe("warnings.policyFor — before anything is saved", () => {
   });
 
   it("warns when an earlier date is added behind a later entry", async () => {
-    tables.set(warningViolations, [violation(1, "Q-1", "lateness", "2026-11-20", 1, 50)]);
+    seedViolations([violation(1, "Q-1", "lateness", "2026-11-20", 1, 50)]);
     const out = await appRouter.createCaller(staff("hr")).warnings.policyFor({ traineeCode: "Q-1", violation: "lateness", date: "2026-11-03" });
     expect((out as { notes: string[] }).notes.join(" ")).toMatch(/already a later "Lateness" this month/);
   });
@@ -243,7 +250,7 @@ describe("warnings.issue — a listed violation", () => {
   });
 
   it("the person may decide differently — it is saved, and the difference is said out loud", async () => {
-    tables.set(warningViolations, [violation(1, "Q-1", "lateness", dayInThisMonth(1), 1, 50)]);
+    seedViolations([violation(1, "Q-1", "lateness", dayInThisMonth(1), 1, 50)]);
     const out = await appRouter.createCaller(staff("hr")).warnings.issue({ ...base, date: dayInThisMonth(2), violation: "lateness", actionTaken: "Written warning only", kpiPct: 10 });
     expect(written(warningViolations, "insert")[0]!.values).toMatchObject({ occurrence: 2, suggestedAction: "Half day", actionTaken: "Written warning only", suggestedKpiPct: 50, kpiPct: 10 });
     expect(out.warnings.join(" | ")).toMatch(/Recorded action "Written warning only" is different from the list \(Half day\)/);
@@ -251,7 +258,7 @@ describe("warnings.issue — a listed violation", () => {
   });
 
   it("says when the month's KPI passes 100%, and when the list says termination", async () => {
-    tables.set(warningViolations, [1, 2, 3].map(n => violation(n, "Q-1", "exceeding_break", dayInThisMonth(1), n, 25)).concat([violation(4, "Q-1", "lateness", dayInThisMonth(1), 1, 50)]));
+    seedViolations([1, 2, 3].map(n => violation(n, "Q-1", "exceeding_break", dayInThisMonth(1), n, 25)).concat([violation(4, "Q-1", "lateness", dayInThisMonth(1), 1, 50)]));
     const out = await appRouter.createCaller(staff("hr")).warnings.issue({ ...base, date: dayInThisMonth(2), violation: "exceeding_break", actionTaken: "Termination", kpiPct: 25 });
     expect(out.warnings.join(" | ")).toMatch(/now add up to 150%\. The conduct KPI stops at zero/);
     expect(out.warnings.join(" | ")).toMatch(/does not end anyone's employment by itself/);
@@ -296,7 +303,7 @@ describe("reading it back — every list shows the same details", () => {
       { id: 12, traineeCode: "Q-1", warningType: "verbal", reason: "Ordinary", issuedBy: "TL", issuedAt: 4, acknowledged: false, note: null },
       { id: 13, traineeCode: "Q-2", warningType: "written", reason: "Other person", issuedBy: "TL", issuedAt: 3, acknowledged: false, note: null },
     ]);
-    tables.set(warningViolations, [violation(11, "Q-1", "lateness", "2026-12-02", 2, 50, "Half day"), violation(13, "Q-2", "abusing_aux", "2026-12-02", 1, 25)]);
+    seedViolations([violation(11, "Q-1", "lateness", "2026-12-02", 2, 50, "Half day"), violation(13, "Q-2", "abusing_aux", "2026-12-02", 1, 25)]);
   });
   const expected = { violation: "lateness", violationLabel: "Lateness", incidentDate: "2026-12-02", occurrence: 2, actionTaken: "Half day", kpiPct: 50 };
 
@@ -322,7 +329,7 @@ describe("reading it back — every list shows the same details", () => {
   });
 
   it("the month's KPI reminder adds each person up, worst first", async () => {
-    tables.set(warningViolations, [
+    seedViolations([
       violation(11, "Q-1", "lateness", "2026-12-02", 1, 50), violation(14, "Q-1", "exceeding_break", "2026-12-05", 1, 25),
       violation(13, "Q-2", "no_show_no_call", "2026-12-03", 1, 100, "1 day + final warning"), violation(15, "Q-2", "lateness", "2026-12-04", 1, 50),
       violation(16, "Q-1", "lateness", "2026-11-28", 1, 50),
@@ -553,7 +560,7 @@ describe("audit fixes made before release", () => {
 
   it("deleting a first-time entry says that later entries keep the step recorded at the time", async () => {
     tables.set(agentWarnings, [{ id: 11, traineeCode: "Q-1", warningType: "written", reason: "first", issuedAt: 1 }, { id: 12, traineeCode: "Q-1", warningType: "deduction", reason: "second", issuedAt: 2 }]);
-    tables.set(warningViolations, [violation(11, "Q-1", "lateness", "2026-12-01", 1, 50), violation(12, "Q-1", "lateness", "2026-12-02", 2, 50, "Half day"), violation(13, "Q-1", "lateness", "2026-11-02", 2, 50)]);
+    seedViolations([violation(11, "Q-1", "lateness", "2026-12-01", 1, 50), violation(12, "Q-1", "lateness", "2026-12-02", 2, 50, "Half day"), violation(13, "Q-1", "lateness", "2026-11-02", 2, 50)]);
     const out = await appRouter.createCaller(staff("owner")).warnings.delete({ id: 11 });
     expect(out.warnings).toHaveLength(1);
     expect(out.warnings[0]).toMatch(/1 later "Lateness" entry in 2026-12 still shows the step recorded at the time \(2026-12-02: time 2\)/);
@@ -562,7 +569,7 @@ describe("audit fixes made before release", () => {
   });
 
   it("the Payroll page carries the KPI as a reminder only, hidden when nobody has a violation", () => {
-    expect(read("../client/src/pages/Payroll.tsx")).toContain("<QuantumKpiMonth key={statusMonth} initialMonth={statusMonth} quietWhenEmpty boxed />");
+    expect(read("../client/src/pages/Payroll.tsx")).toContain("<QuantumKpiMonth key={statusMonth} initialMonth={violationMonthForPayroll(statusMonth)} payrollMonth={statusMonth} quietWhenEmpty boxed />"); // Batch 63: the month before the payroll month
     const box = read("../client/src/components/QuantumKpiMonth.tsx");
     expect(box).toContain("Reminder only. The Hub never adds or removes anything on a salary row");
     expect(box).toContain("if (isError) return null;");

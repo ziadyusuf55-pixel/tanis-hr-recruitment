@@ -346,7 +346,8 @@ describe("leave carries over with HR approval only", () => {
   it("setting up a year's balances includes the approved days — and nothing else adds them", () => {
     const src = read("./routers.ts");
     expect(src).toContain("const carried = await approvedCarryByCode(db, year - 1);");
-    expect(src.match(/annualTotal: proratedAnnual \+ \(carried\.get\(a\.traineeCode\) \?\? 0\)/g)).toHaveLength(2);
+    // Batch 63: the update path names the figure first so it can be checked against carried days before it is saved.
+    expect(src.match(/proratedAnnual \+ \(carried\.get\(a\.traineeCode\) \?\? 0\)/g)).toHaveLength(2);
     // The only writers of the carry-over table are the approval itself.
     expect(src.match(/\.insert\(leaveCarryOvers\)/g)).toHaveLength(1);
     const page = read("../client/src/pages/LeaveManagement.tsx");

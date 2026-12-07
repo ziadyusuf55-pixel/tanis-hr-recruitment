@@ -265,10 +265,13 @@ function DashboardLayoutContent({
     ? user.name.split(" ").map((n: string) => n[0]).join("").toUpperCase().slice(0, 2)
     : "R";
 
-  const { data: unreadCount = 0 } = trpc.requests.countUnread.useQuery(undefined, {
+  // Batch 63: overtime requests waiting for this login's decision are part of the same number.
+  const { data: overtimeWaiting = 0 } = trpc.overtimeRequests.countWaiting.useQuery(undefined, { refetchInterval: 30000, enabled: !!user, retry: false });
+  const { data: unreadRequests = 0 } = trpc.requests.countUnread.useQuery(undefined, {
     refetchInterval: 30000,
     enabled: !!user,
   });
+  const unreadCount = Number(unreadRequests) + Number(overtimeWaiting);
 
   // Batch 57: the menu follows the chosen language (العربية / English). Pages are translated batch by batch.
   const { lang, setLang, t } = useLang();

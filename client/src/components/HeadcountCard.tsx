@@ -25,6 +25,11 @@ export function HeadcountCard() {
           <p className="text-xs font-medium text-muted-foreground">{t("Working now")}</p>
           <p className="text-3xl font-bold mt-1 tabular-nums">{data.working}</p>
           {data.onHold > 0 && <p className="text-xs text-amber-700 mt-1">+ {data.onHold} {t("On hold")} — {t("frozen or inactive — not counted as working")}</p>}
+          {data.plannedStarters.length > 0 && (
+            <p className="text-xs text-blue-700 mt-1" title={data.plannedStarters.map(p => `${p.name ?? p.code} — ${p.startKey}`).join("\n")}>
+              + {data.plannedStarters.length} {t("starting soon — not counted yet")}
+            </p>
+          )}
         </div>
         {([["Operations agents", data.byType.agents], ["Team leads", data.byType.teamLeads], ["Management", data.byType.management]] as const).map(([label, n]) => (
           <div key={label} className="bg-card border border-border rounded-xl p-5">

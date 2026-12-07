@@ -15,7 +15,7 @@ import { Badge } from "@/components/ui/badge";
 import { Upload, Download, ChevronDown, ChevronUp, FileSpreadsheet, CheckCircle2, Clock, Trash2, Pencil, AlertTriangle, Info, PlusCircle, X } from "lucide-react";
 import { Input } from "@/components/ui/input";
 import { toast } from "sonner";
-import { QuantumKpiMonth } from "@/components/QuantumKpiMonth";
+import { QuantumKpiMonth, violationMonthForPayroll } from "@/components/QuantumKpiMonth";
 import * as XLSX from "xlsx";
 import { toDecimalHours, round2 } from "@shared/hours";
 import { finalPay, sumAdjustments } from "@shared/pay";
@@ -751,7 +751,7 @@ export default function PayrollPage() {
           })()}
 
           {/* Batch 59: a REMINDER of the Quantum conduct KPI — the Hub never writes it to a salary row. */}
-          <QuantumKpiMonth key={statusMonth} initialMonth={statusMonth} quietWhenEmpty boxed />
+          <QuantumKpiMonth key={statusMonth} initialMonth={violationMonthForPayroll(statusMonth)} payrollMonth={statusMonth} quietWhenEmpty boxed />
 
           {/* Batch 51: teams told apart — pick one to see only its salaries; the totals below follow the pick. */}
           {hasTeams && (

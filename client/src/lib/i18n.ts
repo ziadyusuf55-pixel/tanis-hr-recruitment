@@ -54,6 +54,7 @@ export const AR: Record<string, string> = {
   "By client and team": "حسب العميل والفريق", "Client": "العميل", "Team": "الفريق", "Employees": "الموظفون",
   "Growth by month": "النمو شهرياً", "Month": "الشهر", "Start": "أول الشهر", "Joined": "انضم", "Left": "غادر", "End": "آخر الشهر", "Change": "التغيّر",
   "Check these records": "راجع هذه السجلات",
+  "starting soon — not counted yet": "سيبدأون قريباً — غير محسوبين بعد",
   "frozen or inactive — not counted as working": "مجمّد أو غير نشط — لا يُحسب ضمن العاملين",
   "Counts everyone on the books: agents, team leads and management. Demo accounts are never counted.": "يشمل كل المسجلين: موظفو التشغيل وقادة الفرق والإدارة. الحسابات التجريبية لا تُحسب.",
   "The split by client and team uses where each person is today.": "التقسيم حسب العميل والفريق يعتمد على مكان كل موظف اليوم.",

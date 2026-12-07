@@ -2141,11 +2141,13 @@ export default function Operations() {
                             <span
                               className="inline-flex items-center justify-center w-8 h-8 rounded-full text-xs font-semibold"
                               style={{
-                                background: day.status === "off" ? "#ef444422" : "#22c55e22",
-                                color: day.status === "off" ? "#ef4444" : "#22c55e",
+                                background: day.status === "off" ? "#ef444422" : day.overtime ? "#059669" : "#22c55e22",
+                                color: day.status === "off" ? "#ef4444" : day.overtime ? "#ffffff" : "#22c55e",
                               }}
+                              title={day.overtime ? "Approved overtime — working on a day off" : undefined}
                             >
-                              {day.status === "off" ? "Off" : "On"}
+                              {/* Batch 63: approved overtime = a day off that is worked */}
+                              {day.status === "off" ? "Off" : day.overtime ? "OT" : "On"}
                             </span>
                           </td>
                         ))}

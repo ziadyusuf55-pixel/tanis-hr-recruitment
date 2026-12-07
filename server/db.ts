@@ -5055,8 +5055,10 @@ export async function cancelLeaveRequest(input: { id: number; cancelledBy: strin
 export async function carriedDays(exec: DbExec, traineeCode: string, fromYear: number): Promise<number> {
   const { leaveCarryOvers } = await import("../drizzle/schema");
   try {
-    const [row] = await exec.select({ days: leaveCarryOvers.days }).from(leaveCarryOvers)
+    const rows = await exec.select({ days: leaveCarryOvers.days, traineeCode: leaveCarryOvers.traineeCode, fromYear: leaveCarryOvers.fromYear }).from(leaveCarryOvers)
       .where(and(eq(leaveCarryOvers.traineeCode, traineeCode), eq(leaveCarryOvers.fromYear, fromYear))).limit(1);
+    // Batch 63: the answer is checked again here, so a row of another year can never be counted.
+    const row = rows.find(r => r.traineeCode === traineeCode && r.fromYear === fromYear);
     return Number(row?.days ?? 0);
   } catch (error) {
     const { isMissingTable } = await import("./defaultTeam");
@@ -5073,6 +5075,8 @@ type LeaveRequestRowInput = {
    * 2 days, not 5. The dates themselves are validated and re-derive start/end,
    * so this is no more spoofable than the span: the dates ARE the request. */
   dates?: string[];
+  /** Batch 63: other codes the SAME person's requests may be filed under (their old "STAFF-" code). */
+  alsoCheckCodes?: string[];
 };
 /**
  * Batch 35 (audit A18): the overlap check and the insert are ONE locked step per employee. Two submissions for the
@@ -5103,6 +5107,10 @@ async function createLeaveRequestRowLocked(input: LeaveRequestRowInput, db: DbEx
   let days: number;
   let exactDates: string[] | null = null;
   const { normalizeLeaveDates, leaveDatesOf, leaveDatesIntersect, spanDates } = await import("./leaveDates");
+  // Batch 63 (re-audit F08): every date must be a real calendar day ("2026-02-31" is not).
+  const { isRealDay } = await import("../shared/realDay");
+  const typed = input.dates && input.dates.length > 0 ? input.dates : [input.startDate, input.endDate];
+  if (typed.some(d => !isRealDay(String(d).slice(0, 10)))) throw new TRPCError({ code: "BAD_REQUEST", message: "Invalid leave dates" });
   if (input.dates && input.dates.length > 0) {
     const uniq = normalizeLeaveDates(input.dates);
     exactDates = uniq;
@@ -5129,7 +5137,9 @@ async function createLeaveRequestRowLocked(input: LeaveRequestRowInput, db: DbEx
     .from(leaveRequests)
     .where(
       and(
-        eq(leaveRequests.traineeCode, input.traineeCode),
+        // Batch 63 (re-audit F02): one person, one absence. A request still filed under the person's old
+        // "STAFF-" code blocks the same day on their employee code, and the other way round.
+        inArray(leaveRequests.traineeCode, [input.traineeCode, ...(input.alsoCheckCodes ?? [])]),
         inArray(leaveRequests.status, ["pending", "approved"]),
         lte(leaveRequests.startDate, input.endDate),
         gte(leaveRequests.endDate, input.startDate),

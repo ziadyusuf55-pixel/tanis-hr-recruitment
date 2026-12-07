@@ -3,6 +3,7 @@ import { AUX_TYPE_LABELS, AUX_TYPE_OPTIONS, type AuxType } from "@shared/const";
 import { TT_TZ, TT_TZ_LABEL, etDateKey } from "@/lib/tz";
 import { finalPay, calcNet } from "@shared/pay";
 import { getErrorMessage } from "@/lib/errorMessage";
+import { requestColor } from "@/lib/requestColors";
 import { useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { recentMonths } from "@/lib/cycle";
@@ -977,7 +978,7 @@ function ProfileTab({ agent, theme }: { agent: AgentData; theme: Theme }) {
                     return (
                       <div key={day.date} className="rounded-lg p-2 text-center" style={{ background: isWork ? "oklch(0.32 0.18 28 / 0.15)" : (theme === DARK ? "rgba(255,255,255,0.05)" : "rgba(0,0,0,0.04)"), border: `1px solid ${isWork ? "oklch(0.32 0.18 28 / 0.3)" : theme.surfaceBorder}` }}>
                         <p className="text-[10px] font-medium mb-1" style={{ color: theme.textFaint }}>{day.label}</p>
-                        <p className="text-xs font-bold" style={{ color: isWork ? BRAND_LIGHT : theme.textMuted }}>{isWork ? "Work" : "Off"}</p>
+                        <p className="text-xs font-bold" style={{ color: isWork ? BRAND_LIGHT : theme.textMuted }}>{(day as { overtime?: boolean }).overtime ? "Overtime" : isWork ? "Work" : "Off"}</p>
                       </div>
                     );
                   })}
@@ -1453,6 +1454,77 @@ function localDateStr(d: Date) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
+/**
+ * Batch 63 (owner decisions 7 Dec 2026): overtime is asked for here by the employee and decided by their team lead.
+ * An approval is not money: pay is prepared separately.
+ */
+function OvertimeRequestSection({ theme }: { theme: Theme }) {
+  const utils = trpc.useUtils();
+  const { data } = trpc.overtimeRequests.myList.useQuery(undefined, { retry: false });
+  const [open, setOpen] = useState(false);
+  const [workDate, setWorkDate] = useState("");
+  const [reason, setReason] = useState("");
+  const ask = trpc.overtimeRequests.request.useMutation({
+    onSuccess: (out) => {
+      void utils.overtimeRequests.myList.invalidate(); setOpen(false); setWorkDate(""); setReason("");
+      toast.success("Overtime request sent to your team lead.");
+      for (const w of out.warnings) toast.warning(w, { duration: Infinity, closeButton: true });
+    },
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+  const cancel = trpc.overtimeRequests.cancelMine.useMutation({
+    onSuccess: () => { void utils.overtimeRequests.myList.invalidate(); toast.success("Request cancelled."); },
+    onError: (e) => toast.error(getErrorMessage(e)),
+  });
+  if (!data || !data.ready) return null; // not switched on yet: nothing to show
+  const box = { background: theme.inputBg, border: `1px solid ${theme.inputBorder}`, color: theme.text };
+  const ok = /^\d{4}-\d{2}-\d{2}$/.test(workDate) && reason.trim().length >= 3;
+  const colour: Record<string, string> = { pending: "#d97706", approved: "#059669", rejected: "#dc2626", cancelled: theme.textFaint };
+  const dayName = (d: string) => DAY_NAMES_FULL[new Date(`${d}T00:00:00Z`).getUTCDay()] ?? "";
+  return (
+    <div className="rounded-2xl p-5 space-y-3" style={{ background: theme.surface, border: `1px solid ${theme.cardBorder}`, borderLeft: `4px solid ${requestColor("overtime").hex}` }} data-testid="overtime-request-section">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <p className="text-sm font-semibold" style={{ color: theme.text }}>Overtime — work on your day off</p>
+          <p className="text-xs" style={{ color: theme.textFaint }}>Overtime means working on one of your days off. Choose the day off you want to work; your team lead approves or refuses. Once approved, that day becomes a working day on your Operation Plan. An approval is not a payment — pay is prepared separately.</p>
+        </div>
+        {!open && <Button onClick={() => setOpen(true)} className="text-white text-xs h-8 flex-shrink-0" style={{ background: BRAND }}>+ Ask for overtime</Button>}
+      </div>
+      {open && (
+        <div className="rounded-xl p-4 space-y-3" style={{ background: theme.cardBg, border: `1px solid ${theme.cardBorder}` }}>
+          <div className="space-y-1.5">
+            <Label className="text-xs uppercase tracking-wider" style={{ color: theme.textMuted }}>Which day off do you want to work?</Label>
+            <input aria-label="Overtime day" type="date" className="w-full h-9 rounded-md px-2 text-sm" style={box} value={workDate} onChange={e => setWorkDate(e.target.value)} />
+            {workDate && <p className="text-xs" style={{ color: theme.textFaint }}>{dayName(workDate)} — it must be one of your days off.</p>}
+          </div>
+          <div className="space-y-1.5">
+            <Label className="text-xs uppercase tracking-wider" style={{ color: theme.textMuted }}>Why</Label>
+            <textarea aria-label="Overtime reason" maxLength={500} className="w-full min-h-[70px] rounded-md p-2 text-sm" style={box} value={reason} onChange={e => setReason(e.target.value)} />
+          </div>
+          <div className="flex gap-2">
+            <Button disabled={!ok || ask.isPending} onClick={() => ask.mutate({ workDate, reason: reason.trim() })} className="text-white text-xs h-8" style={{ background: BRAND }}>{ask.isPending ? "Sending…" : "Send request"}</Button>
+            <Button variant="outline" className="text-xs h-8" onClick={() => setOpen(false)}>Close</Button>
+          </div>
+        </div>
+      )}
+      {data.rows.length > 0 && (
+        <div className="space-y-2">
+          {data.rows.slice(0, 12).map(r => (
+            <div key={r.id} className="rounded-xl px-4 py-2.5 flex items-start justify-between gap-3" style={{ background: theme.cardBg, border: `1px solid ${theme.cardBorder}` }}>
+              <div className="min-w-0">
+                <p className="text-sm" style={{ color: theme.text }}>{dayName(r.workDate)} {r.workDate} <span className="text-xs font-semibold capitalize" style={{ color: colour[r.status] ?? theme.textMuted }}>· {r.status}</span></p>
+                <p className="text-xs" style={{ color: theme.textFaint }}>{r.reason}</p>
+                {r.status !== "pending" && r.decidedByName && <p className="text-xs" style={{ color: theme.textMuted }}>By {r.decidedByName}{r.decisionNote ? ` — ${r.decisionNote}` : ""}</p>}
+              </div>
+              {r.status === "pending" && <Button size="sm" variant="outline" className="text-xs h-7 flex-shrink-0" disabled={cancel.isPending} onClick={() => cancel.mutate({ id: r.id })}>Cancel</Button>}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function ScheduleSwapSection({ theme }: { theme: Theme }) {
   const utils = trpc.useUtils();
   const { data: myProfile } = trpc.workforce.getMyProfile.useQuery();
@@ -1713,6 +1785,7 @@ function RequestCenterTab({ candidateId: _candidateId, theme }: { candidateId: n
         </div>
       </div>
       <ScheduleSwapSection theme={theme} />
+      <OvertimeRequestSection theme={theme} />
 
       <div className="flex items-center justify-between">
         <SectionTitle theme={theme}>My Requests</SectionTitle>
@@ -1889,7 +1962,8 @@ function RequestCenterTab({ candidateId: _candidateId, theme }: { candidateId: n
                   <div className="flex-1 min-w-0">
                     <p className="font-semibold text-sm truncate" style={{ color: theme.text }}>{req.subject}</p>
                     <p className="text-xs mt-0.5" style={{ color: theme.textFaint }}>
-                      {REQUEST_TYPE_LABELS[req.type] ?? req.type} ·{" "}
+                      <span className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle" style={{ background: requestColor(req.type).hex }} aria-hidden />
+                      <span className="font-medium" style={{ color: requestColor(req.type).hex }}>{REQUEST_TYPE_LABELS[req.type] ?? req.type}</span> ·{" "}
                       {new Date(req.createdAt).toLocaleDateString("en-US", { month: "short", day: "numeric", year: "numeric" })}
                     </p>
                   </div>
@@ -2779,7 +2853,9 @@ function OperationPlanTab({ theme }: { theme: Theme }) {
                   {agent.days.map(day => (
                     <td key={day.date} className="px-3 py-2.5 text-center">
                       {day.status === "work" ? (
-                        <span className="inline-block w-6 h-6 rounded-full" style={{ background: "oklch(0.55 0.18 145 / 0.25)", border: "1px solid oklch(0.55 0.18 145 / 0.5)" }} title="Working" />
+                        (day as { overtime?: boolean }).overtime
+                          ? <span className="inline-flex items-center justify-center w-6 h-6 rounded-full text-[9px] font-bold text-white" style={{ background: "#059669" }} title="Approved overtime — working on a day off">OT</span>
+                          : <span className="inline-block w-6 h-6 rounded-full" style={{ background: "oklch(0.55 0.18 145 / 0.25)", border: "1px solid oklch(0.55 0.18 145 / 0.5)" }} title="Working" />
                       ) : (
                         <span className="inline-block w-6 h-6 rounded-full" style={{ background: theme.inputBg, border: `1px solid ${theme.cardBorder}` }} title="Day off" />
                       )}

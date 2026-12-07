@@ -409,7 +409,12 @@ function LeavePolicySection() {
     onError: (e: { message?: string }) => toast.error(e.message ?? "Error"),
   });
   const seedBals = trpc.leave.seedBalances.useMutation({
-    onSuccess: (r: { created: number; updated: number; skipped: number }) => { toast.success(`Balances seeded — ${r.created} created, ${r.updated} updated, ${r.skipped} skipped`); utils.leave.listBalances.invalidate(); },
+    onSuccess: (r: { created: number; updated: number; skipped: number; blocked?: Array<{ traineeCode: string; why: string }> }) => {
+      toast.success(`Balances seeded — ${r.created} created, ${r.updated} updated, ${r.skipped} skipped`); utils.leave.listBalances.invalidate();
+      // Batch 63 (audit F01): balances that were left alone because the change would break carried days, said out loud.
+      const blocked = r.blocked ?? [];
+      if (blocked.length) toast.warning(`${blocked.length} balance(s) were NOT changed: ${blocked.slice(0, 8).map(b => `${b.traineeCode} — ${b.why}`).join(" | ")}${blocked.length > 8 ? " …" : ""}`, { duration: Infinity, closeButton: true });
+    },
     onError: (e: { message?: string }) => toast.error(e.message ?? "Error"),
   });
   const [seedYear, setSeedYear] = useState(String(new Date().getFullYear()));

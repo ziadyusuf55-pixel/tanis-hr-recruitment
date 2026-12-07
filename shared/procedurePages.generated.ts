@@ -10,6 +10,7 @@ export const SHARED_PROCEDURES: readonly string[] = [
   "bd.me",
   "documents.getPortalLock",
   "documents.setPortalLock",
+  "overtimeRequests.countWaiting",
   "requests.countUnread",
   "workforce.globalSearch"
 ];
@@ -186,6 +187,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "dashboard.kpis": ["/","/candidates","/candidates/_"],
   "dashboard.opsSnapshot": ["/"],
   "dashboard.overview": ["/"],
+  "dialerCheck.run": ["/time-tracking"],
   "documents.listAll": ["/all-documents"],
   "documents.listByAgent": ["/operations"],
   "documents.markContractSigned": ["/all-documents"],
@@ -234,6 +236,8 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "notes.add": ["/candidates","/candidates/_"],
   "notes.list": ["/candidates/_"],
   "ot.list": ["/agent-profiles","/ot"],
+  "overtimeRequests.decide": ["/ot","/requests"],
+  "overtimeRequests.list": ["/ot","/requests"],
   "paymentMethods.addComment": ["/operations","/payment-preferences"],
   "paymentMethods.adminDelete": ["/agent-profiles/_","/operations/agents/_"],
   "paymentMethods.adminSetPreferred": ["/agent-profiles/_","/operations/agents/_"],

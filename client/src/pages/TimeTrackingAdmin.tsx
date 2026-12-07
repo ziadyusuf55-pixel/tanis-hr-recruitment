@@ -9,6 +9,7 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { toast } from "sonner";
+import { DialerCheckPanel } from "@/components/DialerCheckPanel";
 import { AuxByDayCard, type AuxAgentOption } from "@/components/AuxByDayCard";
 import { Clock, CalendarOff, AlertTriangle, CheckCircle2, Activity, BarChart2, Download, Trash2, LogOut, Users, Coffee, UtensilsCrossed, Timer, Eye, Pencil } from "lucide-react";
 
@@ -304,7 +305,13 @@ export default function TimeTrackingAdmin() {
             <Activity className="w-3.5 h-3.5" /> Live Ops
             {liveData?.agents?.some((a: { alerts: string[] }) => a.alerts.length > 0) && <span className="ml-1 w-2 h-2 rounded-full bg-red-500 animate-pulse" />}
           </TabsTrigger>
+          <TabsTrigger value="dialer" className="gap-1.5">
+            <Users className="w-3.5 h-3.5" /> Dialer check
+          </TabsTrigger>
         </TabsList>
+
+        {/* ── DIALER CHECK (Batch 63) ───────────────────────────────────── */}
+        <TabsContent value="dialer" className="mt-4"><DialerCheckPanel /></TabsContent>
 
         {/* ── SHIFTS (edit times) ───────────────────────────────────────── */}
         <TabsContent value="shifts" className="mt-4">

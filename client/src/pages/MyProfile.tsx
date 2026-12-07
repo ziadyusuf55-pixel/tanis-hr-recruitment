@@ -1,3 +1,4 @@
+import { useAuth } from "@/_core/hooks/useAuth";
 import { useState, useEffect } from "react";
 import { trpc } from "@/lib/trpc";
 import { Card, CardContent } from "@/components/ui/card";
@@ -24,6 +25,7 @@ export default function MyProfile() {
   const utils = trpc.useUtils();
   const { t, dir, lang, serverText } = useLang();
   const { data: me, isLoading } = trpc.employees.myProfile.useQuery();
+  const officeOnly = useAuth().user?.role === "office_admin";
 
   const [f, setF] = useState({
     phone: "", address: "", emergencyContactName: "", emergencyContactPhone: "",
@@ -135,17 +137,19 @@ export default function MyProfile() {
         </Button>
       </CardContent></Card>
 
+      {/* Batch 63 (owner decision 7 Dec 2026): office support staff see their details and their appraisals only —
+          no payslip, leave or history boxes. Everyone else keeps the whole page. */}
       {/* My payslip — the employee's own payroll row, read-only */}
-      <MyPayslipSection />
+      {!officeOnly && <MyPayslipSection />}
 
       {/* Appraisals written about me (Batch 43) */}
       <MyAppraisalsSection />
 
       {/* Leave requests section */}
-      <MyLeaveSection />
+      {!officeOnly && <MyLeaveSection />}
 
       {/* My own history: warnings, coaching, adherence, quality (Batch 45) */}
-      <MyHistorySection />
+      {!officeOnly && <MyHistorySection />}
     </div>
   );
 }
