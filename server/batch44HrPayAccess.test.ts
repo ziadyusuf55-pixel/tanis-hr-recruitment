@@ -130,7 +130,9 @@ describe("what a pay-blocked HR login gets", () => {
     expect(src).toContain("performance: perf.map(r => ({ ...r, revenue: null, profit: null, commissionEgp: null })) as unknown as typeof perf,\n          candidate, joinDate");
     expect(src).toContain("payroll: pay$ ? pay : ([] as typeof pay),");
     expect(src).toContain("totalPaidEgp: pay$ ? pay.reduce(");
-    expect(src.match(/canSeePay\(/g)!.length).toBeGreaterThanOrEqual(5);
+    // Batch 64: agent.getPayroll no longer asks canSeePay (it had no pay scope to ask) — it checks the login itself.
+    expect(src.match(/canSeePay\(/g)!.length).toBeGreaterThanOrEqual(4);
+    expect(src).toContain("!isPayBlocked(user)");
   });
   it("management pay is off for them too, in the same request", async () => {
     await runWithPayScope({ role: "hr", permissions: HR_NO_PAY }, async () => {

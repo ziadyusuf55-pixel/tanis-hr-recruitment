@@ -1989,22 +1989,31 @@ const agentRouter = router({
     }
   }),
 
-  // Payroll — agent can read their own, admin can read/write any
+  // Payroll — the agent reads their own; a staff login needs a money role AND payroll on its own login.
   getPayroll: publicProcedure
     .input(z.object({ candidateId: z.number() }))
     .query(async ({ input, ctx }) => {
-      // The agent reading THEIR OWN record, or a MONEY role (finance/hr/manager/
-      // owner/admin). "Any staff" was too broad: team leads and BD must not be
-      // able to pull another employee's pay through the API (owner decision).
-      const isOwnRecord = ctx.agent?.candidateId === input.candidateId;
-      const staffMoney = canSeePay((ctx.user as { role?: string } | null)?.role) && !staffLockedOut(ctx.user); // A09 · Batch 44
-      if (!isOwnRecord && !staffMoney) throw new TRPCError({ code: "UNAUTHORIZED" });
-      if (!staffMoney && ctx.agent?.mustChangePassword) throw new TRPCError({ code: "FORBIDDEN", message: "You must change your password before using the portal." });
-      const rows = await getPayrollByCandidateId(input.candidateId);
-      if (isOwnRecord) return rows;
-      // Batch 31: a staff login reading by candidate number never receives management salaries unless HR / owner
-      // (all management records share one candidate number, so this read would otherwise return every one of them).
-      return (await import("./db")).hideManagementPayRows((ctx.user as { role?: string } | null)?.role, rows);
+      const isOwnRecord = !!ctx.agent && ctx.agent.candidateId === input.candidateId;
+      if (isOwnRecord) {
+        if (ctx.agent!.mustChangePassword) throw new TRPCError({ code: "FORBIDDEN", message: "You must change your password before using the portal." });
+        return getPayrollByCandidateId(input.candidateId);
+      }
+      // Batch 64 (security re-audit 7 Dec 2026, S01): this is a public route, so none of the staff guards ran
+      // before it — an HR login cut down to My Profile could read anyone's salary here. The staff branch now
+      // asks for everything the payroll pages ask for: a money role, access not revoked, payroll not blocked
+      // on this login, and a page that unlocks this call. The rest runs inside the login's pay scope.
+      const user = ctx.user as { role?: string | null; permissions?: unknown } | null;
+      const { isPayBlocked, runWithPayScope } = await import("./_core/payScope");
+      const { moduleAccessAllowed, modulePermissionsEnforced } = await import("./_core/modulePermissions");
+      const staffMoney = !!user && canSeeMoney(user.role) && !staffLockedOut(user) && !isPayBlocked(user)
+        && (!modulePermissionsEnforced() || moduleAccessAllowed(user, "agent.getPayroll"));
+      if (!staffMoney) throw new TRPCError(user ? { code: "FORBIDDEN", message: "Payroll is not available on your login." } : { code: "UNAUTHORIZED" });
+      return runWithPayScope(user, async () => {
+        const rows = await getPayrollByCandidateId(input.candidateId);
+        // Batch 31: a staff login reading by candidate number never receives management salaries unless HR / owner
+        // (all management records share one candidate number, so this read would otherwise return every one of them).
+        return (await import("./db")).hideManagementPayRows(user!.role ?? undefined, rows);
+      });
     }),
 
   // Batch 10 (FIN-13): the old payroll write endpoints (agent.upsertPayroll / deletePayroll / uploadPayroll /
@@ -2032,16 +2041,17 @@ const agentRouter = router({
       const records = await getPayrollByAgentCode(traineeCode);
       return records.find(r => r.month === input.month) ?? null;
     }),
-  // Performance — agent can read their own, admin can read/write any
-  getPerformance: publicProcedure
+  // Performance — the agent reads their own; a staff login needs a page that shows it.
+  // Batch 64 (security re-audit 7 Dec 2026, S02): this was a public route that only asked "is this a staff role?",
+  // so a login that may open My Profile only (office support, IT, a cut-down HR) could read anyone's performance
+  // notes by number. It now goes through the shared agent-or-staff guard: a staff login whose pages do not
+  // include one that uses this call has no staff standing here, and is refused.
+  getPerformance: agentOrStaffProcedure
     .input(z.object({ candidateId: z.number() }))
     .query(async ({ input, ctx }) => {
-      // Staff with an assigned role, or the agent reading THEIR OWN record. A bare Google login
-      // (role user/viewer) is NOT staff — it must not read other people's pay.
-      const isOwnRecord = ctx.agent?.candidateId === input.candidateId;
-      const staffOk = isStaff((ctx.user as { role?: string } | null)?.role) && !staffLockedOut(ctx.user); // A09
-      if (!isOwnRecord && !staffOk) throw new TRPCError({ code: "UNAUTHORIZED" });
-      if (!staffOk && ctx.agent?.mustChangePassword) throw new TRPCError({ code: "FORBIDDEN", message: "You must change your password before using the portal." });
+      const isOwnRecord = !!ctx.agent && ctx.agent.candidateId === input.candidateId;
+      const staffOk = !!ctx.user && isStaff((ctx.user as { role?: string }).role) && !staffLockedOut(ctx.user);
+      if (!isOwnRecord && !staffOk) throw new TRPCError({ code: "FORBIDDEN", message: "You can only see your own performance." });
       return getPerformanceByCandidateId(input.candidateId);
     }),
 
@@ -5689,13 +5699,21 @@ const overtimeRequestsRouter = router({
   cancelMine: agentProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
     const { getDb } = await import("./db");
     const { overtimeRequests } = await import("../drizzle/schema");
-    const { eq } = await import("drizzle-orm");
+    const { and, eq } = await import("drizzle-orm");
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
-    const [row] = await db.select().from(overtimeRequests).where(eq(overtimeRequests.id, input.id)).limit(1);
-    if (!row || row.traineeCode !== ctx.agent.traineeCode) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
-    if (row.status !== "pending") throw new TRPCError({ code: "BAD_REQUEST", message: `This request is already ${row.status}. Speak to your team lead.` });
-    await db.update(overtimeRequests).set({ status: "cancelled", decidedAt: Date.now() }).where(eq(overtimeRequests.id, input.id));
+    // Batch 64 (security re-audit S03): the same row lock the team lead's decision takes, and an UPDATE that only
+    // touches a row that is still pending and still theirs. A cancel that arrives while the team lead is
+    // approving waits; whichever lands second is refused — an approval can never be overwritten by the employee.
+    await db.transaction(async (tx) => {
+      const [row] = await tx.select().from(overtimeRequests).where(eq(overtimeRequests.id, input.id)).for("update").limit(1);
+      if (!row || row.traineeCode !== ctx.agent.traineeCode) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+      if (row.status !== "pending") throw new TRPCError({ code: "CONFLICT", message: `This request is already ${row.status}. Speak to your team lead.` });
+      const result = await tx.update(overtimeRequests).set({ status: "cancelled", decidedAt: Date.now() })
+        .where(and(eq(overtimeRequests.id, input.id), eq(overtimeRequests.traineeCode, ctx.agent.traineeCode), eq(overtimeRequests.status, "pending")));
+      const changed = Number((Array.isArray(result) ? (result[0] as { affectedRows?: number } | undefined)?.affectedRows : (result as { affectedRows?: number }).affectedRows) ?? 0);
+      if (changed !== 1) throw new TRPCError({ code: "CONFLICT", message: "This request was decided a moment ago. Refresh to see it." });
+    });
     return { ok: true };
   }),
 
@@ -5749,7 +5767,7 @@ const overtimeRequestsRouter = router({
     .mutation(async ({ ctx, input }) => {
       const { getDb } = await import("./db");
       const { overtimeRequests, workforceAgents } = await import("../drizzle/schema");
-      const { eq } = await import("drizzle-orm");
+      const { and, eq } = await import("drizzle-orm");
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
       if (input.decision !== "approved" && !(input.note ?? "").trim()) throw new TRPCError({ code: "BAD_REQUEST", message: input.decision === "rejected" ? "Write why the request is refused, so the employee can read it." : "Write why the approval is withdrawn, so the employee can read it." });
@@ -5762,7 +5780,9 @@ const overtimeRequestsRouter = router({
         await assertNotOwnRecord(ctx.user, row.traineeCode, "decide your own overtime request");
         const tl = await resolveTeamLeadFilter(ctx);
         if (tl !== null && (person?.teamLeader ?? "") !== tl) throw new TRPCError({ code: "FORBIDDEN", message: `${person?.fullName ?? row.traineeCode} is not in your team${person?.teamLeader ? ` (their team lead is ${person.teamLeader})` : " (no team lead is set on their record)"}.` });
-        await tx.update(overtimeRequests).set({ status: input.decision === "withdrawn" ? "cancelled" : input.decision, decidedByName: ctx.user?.name ?? ctx.user?.email ?? null, decidedByOpenId: ctx.user?.openId ?? null, decidedAt: Date.now(), decisionNote: input.note?.trim() || null }).where(eq(overtimeRequests.id, row.id));
+        const done = await tx.update(overtimeRequests).set({ status: input.decision === "withdrawn" ? "cancelled" : input.decision, decidedByName: ctx.user?.name ?? ctx.user?.email ?? null, decidedByOpenId: ctx.user?.openId ?? null, decidedAt: Date.now(), decisionNote: input.note?.trim() || null }).where(and(eq(overtimeRequests.id, row.id), eq(overtimeRequests.status, needs)));
+        const changed = Number((Array.isArray(done) ? (done[0] as { affectedRows?: number } | undefined)?.affectedRows : (done as { affectedRows?: number }).affectedRows) ?? 0);
+        if (changed !== 1) throw new TRPCError({ code: "CONFLICT", message: "This request changed a moment ago. Refresh to see it." });
         return { row, name: person?.fullName ?? row.traineeCode };
       });
       await auditEntry(ctx.user, `overtime_request_${input.decision}`, "agent", result.row.traineeCode, JSON.stringify({ id: result.row.id, workDate: result.row.workDate, note: input.note ?? null }));

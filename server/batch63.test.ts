@@ -191,7 +191,7 @@ describe("overtime = working on a day off; the employee asks, the team lead deci
     const me = appRouter.createCaller(agent("T-1"));
     expect((await me.overtimeRequests.myList()).rows.map(r => r.id)).toEqual([5, 7]);
     await expect(me.overtimeRequests.cancelMine({ id: 6 })).rejects.toMatchObject({ code: "NOT_FOUND" });
-    await expect(me.overtimeRequests.cancelMine({ id: 7 })).rejects.toMatchObject({ code: "BAD_REQUEST" });
+    await expect(me.overtimeRequests.cancelMine({ id: 7 })).rejects.toMatchObject({ code: "CONFLICT" }); // Batch 64: already decided
     await me.overtimeRequests.cancelMine({ id: 5 });
     expect(written(overtimeRequests, "update")[0]!.values).toMatchObject({ status: "cancelled" });
   });
