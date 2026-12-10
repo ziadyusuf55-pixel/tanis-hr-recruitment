@@ -87,9 +87,11 @@ export default function Requests() {
   }, []);
 
   const updateMutation = trpc.requests.updateStatus.useMutation({
-    onSuccess: () => {
+    onSuccess: (out) => {
       utils.requests.listAll.invalidate();
       toast.success("Request updated");
+      // Batch 66: anything the decision did that the person should know stays on screen until closed.
+      for (const w of out?.warnings ?? []) toast.warning(w, { duration: Infinity, closeButton: true });
       setSelected(null);
     },
     onError: (e) => toast.error(getErrorMessage(e)),
@@ -429,6 +431,11 @@ export default function Requests() {
                     <SelectItem value="rejected">Rejected</SelectItem>
                   </SelectContent>
                 </Select>
+                {(selected.type === "late_arrival" || selected.type === "early_departure") && (
+                  <p className="text-xs text-muted-foreground" data-testid="attendance-decision-hint">
+                    <b>Resolved</b> = approved: the lateness is recorded as <b>excused</b> and is not counted against the employee. Changing it back later removes the excuse.
+                  </p>
+                )}
               </div>
 
               {/* Leave classification — approving deducts the matching balance and shows in Time Tracking */}

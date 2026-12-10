@@ -4,6 +4,7 @@ import { TT_TZ, TT_TZ_LABEL, etDateKey } from "@/lib/tz";
 import { finalPay, calcNet } from "@shared/pay";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { requestColor } from "@/lib/requestColors";
+import { RETRO_DAYS, AHEAD_DAYS } from "@shared/attendanceExcuse";
 import { useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { recentMonths } from "@/lib/cycle";
@@ -1445,11 +1446,18 @@ function getMinDateStr(type?: string) {
   // NOTES are reported after the fact (the 14-day rule made sick notes
   // impossible to file for today — the server never required it for them).
   if (type === "day_off") return localDateStr(d);
-  if (type === "late_arrival" || type === "early_departure" || type === "sick_note") return "2020-01-01";
+  if (type === "sick_note") return "2020-01-01";
+  // Batch 66 (owner decision 10 Dec 2026): lateness can be reported after the fact, up to 14 days back.
+  if (type === "late_arrival" || type === "early_departure") { d.setDate(d.getDate() - RETRO_DAYS); return localDateStr(d); }
   d.setDate(d.getDate() + 14);
   return localDateStr(d);
 }
 /** YYYY-MM-DD in the AGENT'S local time — toISOString() is UTC and lags Cairo by 2-3h after midnight. */
+/** Latest day that can be picked; only attendance requests have one (14 days ahead). */
+function getMaxDateStr(type?: string) {
+  if (type !== "late_arrival" && type !== "early_departure") return undefined;
+  const d = new Date(); d.setDate(d.getDate() + AHEAD_DAYS); return localDateStr(d);
+}
 function localDateStr(d: Date) {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
@@ -1853,12 +1861,13 @@ function RequestCenterTab({ candidateId: _candidateId, theme }: { candidateId: n
             <div className="space-y-1.5">
               <Label className="text-xs uppercase tracking-wider" style={{ color: theme.textMuted }}>
                 {form.type === "resignation" ? "Last Working Day" : isAttendance ? "Date" : "Requested Date"}
-                <span className="ml-1 normal-case" style={{ color: theme.textFaint }}>{form.type === "day_off" || isAttendance ? "(any date)" : "(min. 2 weeks from today)"}</span>
+                <span className="ml-1 normal-case" style={{ color: theme.textFaint }}>{isAttendance ? `(up to ${RETRO_DAYS} days back)` : form.type === "day_off" ? "(any date)" : "(min. 2 weeks from today)"}</span>
               </Label>
-              <Input type="date" min={getMinDateStr(form.type)} value={form.requestedDate} onChange={(e) => setForm((f) => ({ ...f, requestedDate: e.target.value }))} style={inputStyle} />
+              <Input type="date" min={getMinDateStr(form.type)} max={getMaxDateStr(form.type)} value={form.requestedDate} onChange={(e) => setForm((f) => ({ ...f, requestedDate: e.target.value }))} style={inputStyle} />
             </div>
           )}
 
+          {isAttendance && <p className="text-xs" style={{ color: theme.textFaint }}>If this is approved, the lateness is recorded as excused and is not counted against you.</p>}
           {isAttendance && (
             <div className="grid grid-cols-2 gap-3">
               <div className="space-y-1.5">

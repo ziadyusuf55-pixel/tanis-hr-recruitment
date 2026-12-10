@@ -8,6 +8,7 @@ import { and, isNull, sql as drizzleSql } from "drizzle-orm";
 import bcrypt from "bcryptjs";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import { isExcused } from "@shared/attendanceExcuse";
 import { isRealDay } from "@shared/realDay";
 import { parse as parseCookieHeader } from "cookie";
 import { getSessionCookieOptions } from "./_core/cookies";
@@ -2087,6 +2088,13 @@ const agentRouter = router({
  *  - late_arrival / early_departure → records a reviewed attendance exception (once)
  *  - everything else → plain status update
  */
+/** The day(s) a late-arrival / early-departure request is about, as YYYY-MM-DD. */
+function attendanceDatesOf(req: { requestedDates?: string | null; requestedDate?: number | Date | null }): string[] {
+  const parsed: string[] = (() => { try { return req.requestedDates ? JSON.parse(req.requestedDates) : []; } catch { return []; } })();
+  const single = req.requestedDate ? new Date(req.requestedDate as number).toISOString().slice(0, 10) : null;
+  return Array.from(new Set((parsed.length ? parsed : [single]).filter((d): d is string => !!d && /^\d{4}-\d{2}-\d{2}$/.test(d))));
+}
+
 export async function applyAgentRequestDecision(opts: {
   id: number;
   status: "pending" | "in_progress" | "resolved" | "rejected";
@@ -2137,27 +2145,56 @@ export async function applyAgentRequestDecision(opts: {
     }
   }
 
-  if (db && opts.status === "resolved" && !alreadyFinal && (req.type === "late_arrival" || req.type === "early_departure")) {
+  // Batch 66 (owner decisions 10 Dec 2026): an APPROVED late arrival / early departure is EXCUSED lateness. It stays
+  // on record and is not counted against the person. Taking the approval back takes the excuse back.
+  const attendanceType = req.type === "late_arrival" || req.type === "early_departure";
+  const attendanceNotes: string[] = [];
+  if (db && attendanceType && opts.status !== req.status) {
+    // Nobody decides their own request (the same rule as leave and overtime).
+    await assertNotOwnRecord(opts.actor, req.traineeCode, "decide your own attendance request");
     const { attendanceExceptions } = await import("../drizzle/schema");
     const { eq, and } = await import("drizzle-orm");
-    const parsed: string[] = (() => { try { return req.requestedDates ? JSON.parse(req.requestedDates) : []; } catch { return []; } })();
-    const dates = Array.from(new Set((parsed.length ? parsed : [req.requestedDate ? new Date(req.requestedDate).toISOString().slice(0, 10) : null]).filter((d): d is string => !!d)));
+    const { excusedNote, excusedByRequest, withoutExcuse, attendanceMinutes } = await import("@shared/attendanceExcuse");
+    const dates = attendanceDatesOf(req);
     const exceptionType = req.type === "late_arrival" ? "late" : "early_departure";
-    const sched = req.message.match(/Scheduled (\d{2}:\d{2})/)?.[1] ?? null;
-    const actual = req.message.match(/Actual (\d{2}:\d{2})/)?.[1] ?? null;
-    const minutes = sched && actual ? (() => { const [sh, sm] = sched.split(":").map(Number); const [ah, am] = actual.split(":").map(Number); const d = (ah * 60 + am) - (sh * 60 + sm); return req.type === "late_arrival" ? Math.max(0, d) : Math.max(0, -d); })() : null;
-    const agent = dates.length ? await getWorkforceAgentByCode(req.traineeCode) : null;
-    // One attendance exception per requested date (a request may cover several days).
-    for (const date of dates) {
-      const [dup] = await db.select({ id: attendanceExceptions.id }).from(attendanceExceptions)
-        .where(and(eq(attendanceExceptions.traineeCode, req.traineeCode), eq(attendanceExceptions.date, date), eq(attendanceExceptions.exceptionType, exceptionType))).limit(1);
-      if (dup) continue;
-      await db.insert(attendanceExceptions).values({
-        traineeCode: req.traineeCode, workforceAgentId: agent?.id ?? null, agentName: agent?.fullName ?? null, date, exceptionType,
-        scheduledTime: sched, actualTime: actual, minutesLate: minutes,
-        note: `${req.subject}${opts.adminReply ? ` — ${opts.adminReply}` : ""}`.slice(0, 1000),
-        status: "reviewed", reviewedBy: opts.decidedBy, createdAt: Date.now(),
-      });
+    if (opts.status === "resolved") {
+      const sched = req.message.match(/Scheduled (\d{2}:\d{2})/)?.[1] ?? null;
+      const actual = req.message.match(/Actual (\d{2}:\d{2})/)?.[1] ?? null;
+      const minutes = attendanceMinutes(req.type as "late_arrival" | "early_departure", sched, actual);
+      if (minutes === null) attendanceNotes.push("The request has no usable times, so the excused record carries no minutes.");
+      const agent = dates.length ? await getWorkforceAgentByCode(req.traineeCode) : null;
+      const text = `${req.subject}${opts.adminReply ? ` — ${opts.adminReply}` : ""}`;
+      // One record per requested date. If the day already has a record (seen by time tracking, or typed by staff)
+      // THAT record becomes excused — the approval is about the lateness, whoever wrote it down first.
+      for (const date of dates) {
+        const [existing] = await db.select().from(attendanceExceptions)
+          .where(and(eq(attendanceExceptions.traineeCode, req.traineeCode), eq(attendanceExceptions.date, date), eq(attendanceExceptions.exceptionType, exceptionType))).limit(1);
+        if (existing) {
+          await db.update(attendanceExceptions).set({ note: excusedNote(req.id, existing.note ? `${withoutExcuse(existing.note)} · ${text}` : text), status: "reviewed", reviewedBy: opts.decidedBy,
+            scheduledTime: existing.scheduledTime ?? sched, actualTime: existing.actualTime ?? actual, minutesLate: existing.minutesLate ?? minutes }).where(eq(attendanceExceptions.id, existing.id));
+          continue;
+        }
+        await db.insert(attendanceExceptions).values({
+          traineeCode: req.traineeCode, workforceAgentId: agent?.id ?? null, agentName: agent?.fullName ?? null, date, exceptionType,
+          scheduledTime: sched, actualTime: actual, minutesLate: minutes,
+          note: excusedNote(req.id, text),
+          status: "reviewed", reviewedBy: opts.decidedBy, createdAt: Date.now(),
+        });
+      }
+    } else if (req.status === "resolved") {
+      // The approval is being taken back: the lateness is on record again, no longer excused.
+      for (const date of dates) {
+        const rows = await db.select().from(attendanceExceptions)
+          .where(and(eq(attendanceExceptions.traineeCode, req.traineeCode), eq(attendanceExceptions.date, date), eq(attendanceExceptions.exceptionType, exceptionType)));
+        for (const row of rows) {
+          if (excusedByRequest(row.note) !== req.id) continue;
+          await db.update(attendanceExceptions).set({ note: withoutExcuse(row.note) }).where(eq(attendanceExceptions.id, row.id));
+          attendanceNotes.push(`${date}: the lateness is no longer excused and counts again.`);
+        }
+      }
+    }
+    if (opts.status === "resolved" || req.status === "resolved") {
+      await auditEntry(opts.actor, opts.status === "resolved" ? "attendance_request_excused" : "attendance_request_excuse_removed", "agent", req.traineeCode, JSON.stringify({ requestId: req.id, type: req.type, dates }));
     }
   }
 
@@ -2167,7 +2204,7 @@ export async function applyAgentRequestDecision(opts: {
   // Tell the agent the outcome where they will see it (portal notifications).
   if (final && !alreadyFinal && req.candidateId) {
     try {
-      const outcome = opts.status === "resolved" ? "approved" : "rejected";
+      const outcome = opts.status === "resolved" ? (attendanceType ? "approved — it is recorded as excused" : "approved") : "rejected";
       await createAgentNotification({
         candidateId: req.candidateId,
         message: `Your ${req.type.replace(/_/g, " ")} request "${req.subject}" was ${outcome}${opts.adminReply ? ` — ${opts.adminReply}` : ""}`.slice(0, 500),
@@ -2176,6 +2213,7 @@ export async function applyAgentRequestDecision(opts: {
       });
     } catch { /* notification failure never blocks the decision */ }
   }
+  return { warnings: attendanceNotes };
 }
 
 const requestsRouter = router({
@@ -2202,6 +2240,20 @@ const requestsRouter = router({
         if (!input.requestedDate && !(input.requestedDates && input.requestedDates.length)) {
           throw new TRPCError({ code: "BAD_REQUEST", message: "Please select the date" });
         }
+        // Batch 66 (owner decision 10 Dec 2026): it can be reported after the fact, up to 14 days back.
+        const { requestDayProblem, attendanceMinutes, isClock } = await import("@shared/attendanceExcuse");
+        const { businessDateKey } = await import("./_core/time");
+        const days = attendanceDatesOf({ requestedDates: input.requestedDates ? JSON.stringify(input.requestedDates) : null, requestedDate: input.requestedDate ?? null });
+        if (days.length === 0 || days.some(d => !isRealDay(d))) throw new TRPCError({ code: "BAD_REQUEST", message: "That date is not valid." });
+        for (const d of days) { const problem = requestDayProblem(d, businessDateKey()); if (problem) throw new TRPCError({ code: "BAD_REQUEST", message: problem }); }
+        if (!isClock(input.scheduledTime) || !isClock(input.actualTime)) throw new TRPCError({ code: "BAD_REQUEST", message: "Enter the scheduled time and the actual time, like 16:00." });
+        if (attendanceMinutes(input.type, input.scheduledTime, input.actualTime) === null) {
+          throw new TRPCError({ code: "BAD_REQUEST", message: input.type === "late_arrival" ? "The actual arrival must be later than the scheduled start." : "The actual departure must be earlier than the scheduled end." });
+        }
+        // One live request per day and kind — a second one would be approved with nothing left to record.
+        const mine = await listAgentRequestsByCandidate(payload.candidateId);
+        const clash = mine.find(r => r.traineeCode === payload.traineeCode && r.type === input.type && (r.status === "pending" || r.status === "in_progress" || r.status === "resolved") && attendanceDatesOf(r as never).some(d => days.includes(d)));
+        if (clash) throw new TRPCError({ code: "CONFLICT", message: `You already have a ${input.type.replace("_", " ")} request for that day (${clash.status === "resolved" ? "approved" : "waiting"}).` });
         const bits = [input.scheduledTime ? `Scheduled ${input.scheduledTime}` : null, input.actualTime ? `Actual ${input.actualTime}` : null].filter(Boolean);
         if (bits.length) input.message = `${bits.join(" · ")}\n${input.message}`;
       }
@@ -2300,9 +2352,9 @@ const requestsRouter = router({
     .mutation(async ({ input, ctx }) => {
       const decidedBy = ctx.user?.name ?? ctx.user?.email ?? "Admin";
       try {
-        await applyAgentRequestDecision({ id: input.id, status: input.status, adminReply: input.adminReply, leaveType: input.leaveType, decidedBy, actor: ctx.user });
+        const out = await applyAgentRequestDecision({ id: input.id, status: input.status, adminReply: input.adminReply, leaveType: input.leaveType, decidedBy, actor: ctx.user });
+        return { ok: true, warnings: (out as { warnings?: string[] } | undefined)?.warnings ?? [] };
       } catch (e) { throw toTrpcError(e, "Failed to update request"); }
-      return { ok: true };
     }),
 
   // Admin: count unread requests (for red dot badge)
@@ -11177,7 +11229,8 @@ const clientsRouter = router({
         ]);
         const crdtsToCode = new Map(allAgents.map(a => [(a as { crdts?: string | null }).crdts ?? "", a.traineeCode]));
         adherence = [
-          ...exc.map(e => ({ id: e.id, agentCode: e.traineeCode, date: e.date, type: e.exceptionType, source: "exception" as const })),
+          // Batch 66: excused lateness (an approved request) is on record but is not an adherence issue.
+          ...exc.filter(e => !isExcused(e.note)).map(e => ({ id: e.id, agentCode: e.traineeCode, date: e.date, type: e.exceptionType, source: "exception" as const })),
           ...viol.map(v => ({ id: v.id, agentCode: crdtsToCode.get(v.crdts ?? "") ?? v.agentCode, date: v.date, type: /late|tardi/i.test(v.type) ? "late" : /early/i.test(v.type) ? "early_departure" : v.type, source: "violation" as const })),
         ];
       }
@@ -12344,12 +12397,12 @@ const timeTrackingRouter = router({
       // Approved leave overlapping the range → PTO hours; reviewed/pending late-early exceptions → count
       const { lte: lteOp, like } = await import("drizzle-orm");
       const leaves = await db.select().from(leaveRequests).where(and(inArray(leaveRequests.traineeCode, traineeCodes), eq(leaveRequests.status, "approved"), lteOp(leaveRequests.startDate, input.to), gte(leaveRequests.endDate, input.from)));
-      const excs = await db.select({ traineeCode: attendanceExceptions.traineeCode, date: attendanceExceptions.date }).from(attendanceExceptions).where(and(inArray(attendanceExceptions.traineeCode, traineeCodes), gte(attendanceExceptions.date, input.from), lteOp(attendanceExceptions.date, input.to)));
+      const excs = await db.select({ traineeCode: attendanceExceptions.traineeCode, date: attendanceExceptions.date, note: attendanceExceptions.note }).from(attendanceExceptions).where(and(inArray(attendanceExceptions.traineeCode, traineeCodes), gte(attendanceExceptions.date, input.from), lteOp(attendanceExceptions.date, input.to)));
       // Pre-index leaves and exceptions by traineeCode for O(1) lookup
       const leavesByCode = new Map<string, typeof leaves>();
       for (const l of leaves) { const arr = leavesByCode.get(l.traineeCode) ?? []; arr.push(l); leavesByCode.set(l.traineeCode, arr); }
       const excCountByCode = new Map<string, number>();
-      for (const e of excs) { excCountByCode.set(e.traineeCode, (excCountByCode.get(e.traineeCode) ?? 0) + 1); }
+      for (const e of excs) { if (isExcused(e.note)) continue; /* Batch 66: excused lateness is not counted */ excCountByCode.set(e.traineeCode, (excCountByCode.get(e.traineeCode) ?? 0) + 1); }
       // Last working day of former agents (resigned / terminated) so their scheduled hours stop there.
       const { agentSeparations } = await import("../drizzle/schema");
       const seps = await db.select({ agentCode: agentSeparations.agentCode, lastWorkingDay: agentSeparations.lastWorkingDay, effectiveAt: agentSeparations.effectiveAt }).from(agentSeparations).where(inArray(agentSeparations.agentCode, traineeCodes));
@@ -12639,6 +12692,7 @@ const timeTrackingRouter = router({
       // Map: traineeCode:date → { lateMins, earlyMins }
       const excMap = new Map<string, { lateMins: number; earlyMins: number }>();
       for (const ex of excs) {
+        if (isExcused(ex.note)) continue; // Batch 66: excused minutes are not shown as late / left early
         const key = ex.traineeCode + ":" + ex.date;
         const cur = excMap.get(key) ?? { lateMins: 0, earlyMins: 0 };
         if (ex.exceptionType === "late") cur.lateMins += ex.minutesLate ?? 0;
