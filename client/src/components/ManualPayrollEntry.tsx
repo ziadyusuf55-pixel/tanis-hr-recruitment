@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -109,7 +110,7 @@ export function ManualPayrollEntry() {
             <label htmlFor="manual-payroll-notes" className="text-xs font-medium text-muted-foreground">Notes</label>
             <textarea id="manual-payroll-notes" className={inputClass} rows={2} maxLength={1000} value={notes} onChange={event => setNotes(event.target.value)} placeholder="Optional notes..." />
           </div>
-          <Button className="w-full" disabled={!valid || busy} onClick={() => {
+          <Button title={whoCan("auth.createManualPayrollRecord")} className="w-full" disabled={!canDo("auth.createManualPayrollRecord") || !valid || busy} onClick={() => {
             if (!valid || busy) return;
             setUnowned(null);
             submit.mutate(payload());
@@ -120,7 +121,7 @@ export function ManualPayrollEntry() {
               <p>{unowned}</p>
               <div className="flex flex-wrap gap-2">
                 <Button size="sm" variant="outline" disabled={busy} onClick={() => setUnowned(null)}>Stop — I will check the uploaded row first</Button>
-                <Button size="sm" disabled={busy || !valid} onClick={() => { submit.mutate({ ...payload(), unownedRowIsSomeoneElse: true }); setUnowned(null); }}>That row is someone else's — save a new record</Button>
+                <Button title={whoCan("auth.createManualPayrollRecord")} size="sm" disabled={!canDo("auth.createManualPayrollRecord") || busy || !valid} onClick={() => { submit.mutate({ ...payload(), unownedRowIsSomeoneElse: true }); setUnowned(null); }}>That row is someone else's — save a new record</Button>
               </div>
             </div>
           )}
@@ -138,7 +139,7 @@ export function ManualPayrollEntry() {
         {teamSwitches.data?.some(t => !t.canChange) && <p className="text-xs text-muted-foreground">Only HR and the owner can change these.</p>}
         {(teamSwitches.data ?? []).map(t => (
           <label key={t.id} className={`flex items-start gap-2 text-sm ${t.alwaysManual ? "opacity-70" : "cursor-pointer"}`}>
-            <input type="checkbox" className="mt-1" checked={t.manual || t.alwaysManual} disabled={t.alwaysManual || !t.canChange || setTeam.isPending}
+            <input title={whoCan("auth.setManualPayrollTeam")} type="checkbox" className="mt-1" checked={t.manual || t.alwaysManual} disabled={!canDo("auth.setManualPayrollTeam") || t.alwaysManual || !t.canChange || setTeam.isPending}
               onChange={(e) => { const on = e.target.checked; if (confirm(on ? `Pay team ${t.name} by Manual Entry? Its ${t.agents} agent${t.agents === 1 ? "" : "s"} will be left out of the uploaded file from now on.` : `Put team ${t.name} back on the uploaded file? Its agents will no longer be offered on Manual Entry.`)) setTeam.mutate({ teamId: t.id, manual: on }); }} />
             <span><span className="font-medium">{t.name}</span> <span className="text-xs text-muted-foreground">· {t.clientName ?? "no client"} · {t.agents} agent{t.agents === 1 ? "" : "s"}</span>
               {t.alwaysManual && <span className="block text-[11px] text-muted-foreground">Always entered by hand: {t.clientName ?? "this client"} has no uploaded file.</span>}</span>

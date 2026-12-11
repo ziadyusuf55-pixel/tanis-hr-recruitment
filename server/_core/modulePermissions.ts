@@ -15,7 +15,7 @@
  * of new code. Every refusal is logged with role and procedure name only — never request data.
  */
 import { TRPCError } from "@trpc/server";
-import { canAccessPath } from "../../client/src/lib/roleTabs";
+import { canAccessPath, PAGE_LABELS } from "../../client/src/lib/roleTabs";
 import { PROCEDURE_PAGES, SHARED_PROCEDURES } from "@shared/procedurePages.generated";
 
 export const MODULE_DENIED_MSG = "You don't have access to this section. Ask the owner to enable it for you in Settings.";
@@ -43,6 +43,8 @@ export const SELF_SERVICE_PROCEDURES: ReadonlySet<string> = new Set([
   // and `employees` groups that no page uses — a My-Profile-only login could read hr.listBalances,
   // hr.listLeaveRequests and hr.getExit (everyone's leave and exit records) by calling them directly.
   "employees.myProfile", "employees.updateMyProfile", "hr.getMyLeaves", "hr.requestMyLeave",
+  // Batch 67: your own payment preference on My Profile.
+  "employees.myPaymentMethods", "employees.saveMyPaymentMethod", "employees.setMyPreferredPaymentMethod", "employees.deleteMyPaymentMethod",
 ]);
 
 const SHARED = new Set(SHARED_PROCEDURES);
@@ -86,5 +88,7 @@ export function assertModuleAccess(user: { role?: string | null; permissions?: u
   if (!modulePermissionsEnforced()) return;
   if (moduleAccessAllowed(user, path)) return;
   console.warn(JSON.stringify({ level: "warn", event: "module_permission_denied", role: user.role ?? null, procedure: path }));
-  throw new TRPCError({ code: "FORBIDDEN", message: MODULE_DENIED_MSG });
+  // Batch 67: name the page(s) that unlock it, so the owner knows exactly which box to tick in Settings.
+  const pages = (pagesForProcedure(path) ?? []).filter(p => !p.endsWith("/_")).map(p => PAGE_LABELS[p] ?? p);
+  throw new TRPCError({ code: "FORBIDDEN", message: pages.length ? `${MODULE_DENIED_MSG} It needs one of these pages: ${Array.from(new Set(pages)).join(", ")}.` : MODULE_DENIED_MSG });
 }

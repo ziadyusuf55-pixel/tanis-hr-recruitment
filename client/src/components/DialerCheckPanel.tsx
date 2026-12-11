@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -40,7 +41,7 @@ export function DialerCheckPanel() {
       <div className="flex flex-wrap items-center gap-2">
         <label className="text-xs text-muted-foreground">Day (empty = today, US Eastern)</label>
         <input aria-label="Day" type="date" className="h-8 rounded-md border px-2 text-xs bg-background" value={date} onChange={e => setDate(e.target.value)} />
-        <Button size="sm" disabled={!pasted.trim() || run.isPending} onClick={() => run.mutate({ pasted, date: date || undefined })}>{run.isPending ? "Checking…" : "Check"}</Button>
+        <Button title={whoCan("dialerCheck.run")} size="sm" disabled={!canDo("dialerCheck.run") || !pasted.trim() || run.isPending} onClick={() => run.mutate({ pasted, date: date || undefined })}>{run.isPending ? "Checking…" : "Check"}</Button>
         {r && <Button size="sm" variant="outline" onClick={() => { run.reset(); setPasted(""); }}>Clear</Button>}
       </div>
       {run.error && <p role="alert" className="text-xs rounded-md border border-red-300 bg-red-50 px-2 py-1.5 text-red-900">{run.error.message}</p>}

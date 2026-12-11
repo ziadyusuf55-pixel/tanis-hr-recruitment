@@ -2,6 +2,7 @@
  * Batch 47 (owner decision 25 Nov 2026) — the Appraisals page: write an appraisal for anyone in management and see
  * every appraisal in one place. Appraisals are held until released; the person reads released ones on My Profile.
  */
+import { canDo, whoCan } from "@/lib/access";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import { trpc } from "@/lib/trpc";
@@ -77,7 +78,7 @@ export default function Appraisals() {
           <span>Release it to them straight away. <span className="text-muted-foreground">Left unticked, it is held: saved, but hidden from them until you press Release.</span></span>
         </label>
         {management.length === 0 && <p className="text-xs text-amber-700">There is nobody to appraise yet. Add management staff in Settings → Management.</p>}
-        <Button size="sm" disabled={!ready || create.isPending}
+        <Button title={whoCan("appraisals.create")} size="sm" disabled={!canDo("appraisals.create") || !ready || create.isPending}
           onClick={() => create.mutate({ workforceAgentId: Number(form.employeeId), title: form.title.trim(), period: form.period.trim() || undefined, rating: form.rating ? Number(form.rating) : null, body: form.body.trim(), releaseNow: form.releaseNow })}>
           {create.isPending ? "Saving…" : "Save appraisal"}
         </Button>
@@ -111,12 +112,12 @@ export default function Appraisals() {
                   {a.rating != null && <span className="text-xs font-semibold whitespace-nowrap">{a.rating} / 5</span>}
                   <span className={`text-[11px] rounded-full px-2 py-0.5 whitespace-nowrap ${a.releasedAt ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}`}>{a.releasedAt ? "Released" : "Held — not visible to them"}</span>
                   {mine && (
-                    <button type="button" className="text-xs text-primary hover:underline" disabled={release.isPending}
+                    <button title={whoCan("appraisals.setReleased")} type="button" className="text-xs text-primary hover:underline" disabled={!canDo("appraisals.setReleased") || release.isPending}
                       onClick={() => { if (confirm(a.releasedAt ? `Take "${a.title}" back? ${a.employeeName || "They"} will no longer see it.` : `Release "${a.title}" to ${a.employeeName || "this person"}? They will be able to read it on My Profile.`)) release.mutate({ id: a.id, released: !a.releasedAt }); }}>
                       {a.releasedAt ? "Take back" : "Release"}
                     </button>
                   )}
-                  {mine && <button type="button" className="text-xs text-red-500 hover:text-red-700" disabled={remove.isPending} onClick={() => { if (confirm(`Delete the appraisal "${a.title}"?`)) remove.mutate({ id: a.id }); }}>Delete</button>}
+                  {mine && <button title={whoCan("appraisals.delete")} type="button" className="text-xs text-red-500 hover:text-red-700" disabled={!canDo("appraisals.delete") || remove.isPending} onClick={() => { if (confirm(`Delete the appraisal "${a.title}"?`)) remove.mutate({ id: a.id }); }}>Delete</button>}
                 </div>
               </div>
               <p className="text-sm mt-2 whitespace-pre-wrap">{a.body}</p>

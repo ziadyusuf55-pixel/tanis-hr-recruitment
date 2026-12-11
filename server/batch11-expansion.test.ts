@@ -321,6 +321,6 @@ describe("management AUX system (AUX-01)", () => {
 
   it("mustLogAux checkbox is disabled while mutation is pending", () => {
     const ops = read("client/src/pages/Operations.tsx");
-    expect(ops).toContain("disabled={setMustLogAux.isPending}");
+    expect(ops).toContain('disabled={!canDo("timeTracking.setMustLogAux") || setMustLogAux.isPending}'); // Batch 67: also off for a role that may not use it
   });
 });

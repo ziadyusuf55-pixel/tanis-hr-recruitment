@@ -2,6 +2,7 @@
  * Batch 43 (owner decision 24 Nov 2026) — Management Profiles: everyone who is not an agent, in one place, with
  * their appraisals. Listed under HR in the menu.
  */
+import { canDo, whoCan } from "@/lib/access";
 import { useMemo, useState } from "react";
 import { Link } from "wouter";
 import { toast } from "sonner";
@@ -51,13 +52,13 @@ function Appraisals({ employee, myOpenId, isOwner }: { employee: Emp; myOpenId: 
               {a.rating != null && <span className="text-xs font-semibold whitespace-nowrap">{a.rating} / 5</span>}
               <span className={`text-[11px] rounded-full px-2 py-0.5 whitespace-nowrap ${a.releasedAt ? "bg-emerald-100 text-emerald-700" : "bg-amber-100 text-amber-800"}`}>{a.releasedAt ? "Released" : "Held — not visible to them"}</span>
               {(isOwner || a.writtenByOpenId === myOpenId) && (
-                <button type="button" className="text-xs text-primary hover:underline" disabled={release.isPending}
+                <button title={whoCan("appraisals.setReleased")} type="button" className="text-xs text-primary hover:underline" disabled={!canDo("appraisals.setReleased") || release.isPending}
                   onClick={() => { if (a.releasedAt ? confirm(`Take "${a.title}" back? ${employee.fullName || "They"} will no longer see it.`) : confirm(`Release "${a.title}" to ${employee.fullName || "this person"}? They will be able to read it on My Profile.`)) release.mutate({ id: a.id, released: !a.releasedAt }); }}>
                   {a.releasedAt ? "Take back" : "Release"}
                 </button>
               )}
               {(isOwner || a.writtenByOpenId === myOpenId) && (
-                <button type="button" className="text-xs text-red-500 hover:text-red-700" disabled={remove.isPending}
+                <button title={whoCan("appraisals.delete")} type="button" className="text-xs text-red-500 hover:text-red-700" disabled={!canDo("appraisals.delete") || remove.isPending}
                   onClick={() => { if (confirm(`Delete the appraisal "${a.title}"?`)) remove.mutate({ id: a.id }); }}>Delete</button>
               )}
             </div>
@@ -88,7 +89,7 @@ function Appraisals({ employee, myOpenId, isOwner }: { employee: Emp; myOpenId: 
             <input type="checkbox" className="mt-0.5" checked={releaseNow} onChange={(e) => setReleaseNow(e.target.checked)} />
             <span>Release it to {employee.fullName || "this person"} straight away. <span className="text-muted-foreground">Left unticked, it is held: saved, but hidden from them until you press Release.</span></span>
           </label>
-          <Button size="sm" disabled={!form.title.trim() || !form.body.trim() || create.isPending}
+          <Button title={whoCan("appraisals.create")} size="sm" disabled={!canDo("appraisals.create") || !form.title.trim() || !form.body.trim() || create.isPending}
             onClick={() => create.mutate({ workforceAgentId: employee.id, title: form.title.trim(), period: form.period.trim() || undefined, rating: form.rating ? Number(form.rating) : null, body: form.body.trim(), releaseNow })}>
             {create.isPending ? "Saving…" : "Save appraisal"}
           </Button>
@@ -125,7 +126,7 @@ function HrPayrollAccess() {
               <div className="flex items-center gap-2">
                 <span className={`text-[11px] rounded-full px-2 py-0.5 ${p.hasPayroll ? "bg-emerald-100 text-emerald-700" : "bg-muted text-muted-foreground"}`}>{p.hasPayroll ? "Payroll access" : "No payroll access"}</span>
                 {data.canManage && !p.isMe && (
-                  <Button size="sm" variant="outline" disabled={set.isPending}
+                  <Button title={whoCan("auth.setHrPayAccess")} size="sm" variant="outline" disabled={!canDo("auth.setHrPayAccess") || set.isPending}
                     onClick={() => {
                       const name = p.name || p.email || "this login";
                       const msg = p.hasPayroll

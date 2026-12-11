@@ -47,7 +47,7 @@ describe("Batch 27 manual payroll form wiring", () => {
   });
   it("blocks invalid or in-flight submissions and preserves drafts on failure", () => {
     expect(form).toContain("if (!valid || busy) return");
-    expect(form).toContain('disabled={!valid || busy}');
+    expect(form).toContain('disabled={!canDo("auth.createManualPayrollRecord") || !valid || busy}'); // Batch 67
     const onError = form.slice(form.indexOf("onError:"), form.indexOf("const busy"));
     expect(onError).not.toContain('setBaseSalary');
     expect(form).toContain("Number.isFinite(Number(value))");

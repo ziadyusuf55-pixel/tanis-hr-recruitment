@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState, useRef, useMemo, useCallback, useEffect } from "react";
 import { currentCycleMonth, recentCycles } from "@/lib/cycle";
 import { trpc } from "@/lib/trpc";
@@ -597,13 +598,13 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
               </div>
               <DialogFooter>
                 <Button variant="outline" onClick={() => setMoveCycleOpen(false)}>Cancel</Button>
-                <Button
+                <Button title={whoCan("commission.reassignCycle")}
                   onClick={() => {
                     if (!moveTargetMonth) return toast.error("Pick a target pay cycle");
                     if (moveTargetMonth === viewMonth) return toast.error("That's the same cycle");
                     reassignCycleMutation.mutate({ fromCycle: viewMonth, toCycle: moveTargetMonth });
                   }}
-                  disabled={reassignCycleMutation.isPending}
+                  disabled={!canDo("commission.reassignCycle") || reassignCycleMutation.isPending}
                   style={{ background: "#FF6A13" }} className="text-white"
                 >
                   {reassignCycleMutation.isPending ? "Moving…" : "Move Cycle"}
@@ -684,7 +685,7 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                             {editingId === r.id ? (
                               <div className="flex items-center justify-end gap-1">
                                 <span className="text-xs text-muted-foreground">EGP</span>
-                                <input
+                                <input title={whoCan("commission.updateCommission")} disabled={!canDo("commission.updateCommission")}
                                   type="number"
                                   value={editValue}
                                   onChange={e => setEditValue(e.target.value)}
@@ -695,7 +696,7 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                                     if (e.key === "Escape") setEditingId(null);
                                   }}
                                 />
-                                <button onClick={() => updateCommissionMutation.mutate({ id: r.id, commissionEgp: parseFloat(editValue) || 0 })} className="text-emerald-600 hover:text-emerald-700"><Check className="h-3.5 w-3.5" /></button>
+                                <button title={whoCan("commission.updateCommission")} disabled={!canDo("commission.updateCommission")} onClick={() => updateCommissionMutation.mutate({ id: r.id, commissionEgp: parseFloat(editValue) || 0 })} className="text-emerald-600 hover:text-emerald-700"><Check className="h-3.5 w-3.5" /></button>
                                 <button onClick={() => setEditingId(null)} className="text-muted-foreground hover:text-foreground"><X className="h-3.5 w-3.5" /></button>
                               </div>
                             ) : (
@@ -1113,7 +1114,7 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                         setPerformanceMonth("");
                       }
                     }}
-                    disabled={uploadMutation.isPending || uploadLeaderboardMutation.isPending}
+                    disabled={!canDo("commission.uploadLeaderboard") || uploadMutation.isPending || uploadLeaderboardMutation.isPending}
                     className="gap-1.5"
                   >
                     <Upload className="h-3.5 w-3.5" />
@@ -1149,10 +1150,10 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
           </div>
           <DialogFooter className="gap-2">
             <Button variant="outline" size="sm" onClick={() => setConfirmDeleteId(null)}>Cancel</Button>
-            <Button
+            <Button title={whoCan("commission.uploadLeaderboard") ?? (whoCan("commission.deleteCommissionRecord"))}
               size="sm"
               variant="destructive"
-              disabled={deleteRecordMutation.isPending}
+              disabled={!canDo("commission.deleteCommissionRecord") || deleteRecordMutation.isPending}
               onClick={() => confirmDeleteId !== null && deleteRecordMutation.mutate({ id: confirmDeleteId })}
             >
               {deleteRecordMutation.isPending ? "Deleting…" : "Delete Record"}
@@ -1180,10 +1181,10 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
           </div>
           <DialogFooter className="gap-2">
             <Button variant="outline" size="sm" onClick={() => setConfirmClearCycle(false)}>Cancel</Button>
-            <Button
+            <Button title={whoCan("commission.clearCommissionCycle")}
               size="sm"
               variant="destructive"
-              disabled={clearCycleMutation.isPending}
+              disabled={!canDo("commission.clearCommissionCycle") || clearCycleMutation.isPending}
               onClick={() => clearCycleMutation.mutate({ cycleKey: viewMonth })}
             >
               {clearCycleMutation.isPending ? "Clearing…" : `Clear ${formatMonthLabel(viewMonth)}`}
@@ -1226,9 +1227,9 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
           </div>
           <DialogFooter className="gap-2">
             <Button variant="outline" size="sm" onClick={() => { setEditCycleId(null); setEditCycleNewMonth(""); }}>Cancel</Button>
-            <Button
+            <Button title={whoCan("commission.changeCycle")}
               size="sm"
-              disabled={!editCycleNewPayCycle || changeCycleMutation.isPending}
+              disabled={!canDo("commission.changeCycle") || !editCycleNewPayCycle || changeCycleMutation.isPending}
               onClick={() => editCycleId !== null && changeCycleMutation.mutate({
                 id: editCycleId,
                 newPaymentCycle: editCycleNewPayCycle,

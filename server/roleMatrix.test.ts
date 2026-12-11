@@ -128,6 +128,9 @@ describe("lifecycle endpoints", () => {
     it(`${role} → hr.updateExit = DENIED`, async () => {
       await expectDenied(call(role).hr.updateExit({ traineeCode: "T-1", notes: "x" }));
     });
+  }
+  // Batch 67 (owner decision 11 Dec 2026): the operations manager handles an exit "like HR".
+  for (const role of ["team_lead", "bd", "finance"] as Role[]) {
     it(`${role} → exit.upsert = DENIED`, async () => {
       await expectDenied(call(role).exit.upsert({ traineeCode: "T-1", notes: "x" }));
     });
@@ -135,11 +138,11 @@ describe("lifecycle endpoints", () => {
   it("team_lead/bd/ops_manager → exit.markSettled = DENIED; finance allowed path exists", async () => {
     await expectDenied(call("team_lead").exit.markSettled({ traineeCode: "T-1", settled: true }));
     await expectDenied(call("bd").exit.markSettled({ traineeCode: "T-1", settled: true }));
-    await expectDenied(call("ops_manager").exit.markSettled({ traineeCode: "T-1", settled: true }));
+    // Batch 67: ops_manager is allowed now (owner decision) — covered in batch67.test.ts
   });
-  it("team_lead/ops_manager → workforce.rehire = DENIED (hr/manager only)", async () => {
-    await expectDenied(call("team_lead").workforce.rehire({ traineeCode: "T-1" }));
-    await expectDenied(call("ops_manager").workforce.rehire({ traineeCode: "T-1" }));
+  it("finance/bd → workforce.rehire = DENIED (Batch 67, owner decision: everyone who manages agents may rehire)", async () => {
+    await expectDenied(call("finance").workforce.rehire({ traineeCode: "T-1" }));
+    await expectDenied(call("bd").workforce.rehire({ traineeCode: "T-1" }));
   });
   it("ops_manager/team_lead → candidates.delete = DENIED (hr/manager only)", async () => {
     await expectDenied(call("ops_manager").candidates.delete({ id: 1 }));

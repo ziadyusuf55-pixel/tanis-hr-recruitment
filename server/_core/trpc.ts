@@ -2,6 +2,7 @@ import { NOT_ADMIN_ERR_MSG, UNAUTHED_ERR_MSG } from '@shared/const';
 import { initTRPC, TRPCError } from "@trpc/server";
 import { allowedDuringForcedPasswordChange } from "./policy";
 import { assertModuleAccess, moduleAccessAllowed, modulePermissionsEnforced } from "./modulePermissions";
+import { ROLE_LABELS } from "../../client/src/lib/roleTabs";
 import { assertPayAccess, payBlockedNow, runWithPayScope } from "./payScope";
 import superjson from "superjson";
 import type { TrpcContext } from "./context";
@@ -98,7 +99,9 @@ export function requireRole(...roles: HubRole[]) {
     if (!ctx.user) throw new TRPCError({ code: "UNAUTHORIZED", message: UNAUTHED_ERR_MSG });
     const role = ctx.user.role as HubRole;
     if (!isFullAccess(role) && !roles.includes(role)) {
-      throw new TRPCError({ code: "FORBIDDEN", message: NOT_ADMIN_ERR_MSG });
+      // Batch 67 (owner report 11 Dec 2026): a refusal says WHO can, and who is asking — never a bare code.
+      const who = roles.map(r => ROLE_LABELS[r] ?? r).join(", ");
+      throw new TRPCError({ code: "FORBIDDEN", message: `${NOT_ADMIN_ERR_MSG} — only ${who} or the owner can do this. You are signed in as ${ROLE_LABELS[role] ?? role}.` });
     }
     if (role !== "owner" && ctx.user.permissions === null) {
       throw new TRPCError({ code: "FORBIDDEN", message: "Your access has been revoked. Contact the owner." });

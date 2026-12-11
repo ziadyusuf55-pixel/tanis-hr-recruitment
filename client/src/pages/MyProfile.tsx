@@ -9,6 +9,7 @@ import { toast } from "sonner";
 import { finalPay, num, type PayParts } from "@shared/pay";
 import { UserCircle, Save } from "lucide-react";
 import { useLang } from "@/lib/i18n";
+import { MyPaymentPreference } from "@/components/MyPaymentPreference";
 import { EMPLOYEE_TYPE_LABELS, ROLE_LABELS } from "@/lib/roleTabs";
 
 const BRAND = "#FF6A13";
@@ -144,6 +145,9 @@ export default function MyProfile() {
           {save.isPending ? t("Saving…") : t("Save changes")}
         </Button>
       </CardContent></Card>}
+
+      {/* Batch 67 (owner request 11 Dec 2026): management set their own payment preference */}
+      {!officeOnly && !isAdminSource && <MyPaymentPreference />}
 
       {/* Batch 63 (owner decision 7 Dec 2026): office support staff see their details and their appraisals only —
           no payslip, leave or history boxes. Everyone else keeps the whole page. */}

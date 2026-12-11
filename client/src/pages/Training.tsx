@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { ClientCampaignSelect, useResolveCampaignId } from "@/components/ClientCampaignSelect";
 import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
 import { decisionProblem } from "@shared/decisionReasons";
@@ -276,12 +277,12 @@ export default function Training() {
             <Button size="sm" onClick={() => setAssignOpen(true)} className="gap-1.5">
               <UserPlus className="h-4 w-4" /> Add Agent
             </Button>
-            <Button
+            <Button title={whoCan("batches.bulkGenerateCredentials")}
               variant="outline"
               size="sm"
               className="gap-1.5 text-indigo-600 hover:text-indigo-700 hover:bg-indigo-50 border-indigo-200"
               onClick={() => { if (confirm("Generate credentials for every trainee in this batch WITHOUT a login? Trainees who already have one are skipped.")) bulkGenerateMutation.mutate({ batchId: selectedBatch.id }); }}
-              disabled={bulkGenerateMutation.isPending}
+              disabled={!canDo("batches.bulkGenerateCredentials") || bulkGenerateMutation.isPending}
             >
               <KeyRound className="h-4 w-4" /> {bulkGenerateMutation.isPending ? "Generating..." : "Generate All Credentials"}
             </Button>
@@ -405,8 +406,8 @@ export default function Training() {
                             if (!confirm(`Generate a login for ${c.name}?\nIf they already have one, it will be RESET (old password stops working).`)) return;
                             resetPasswordMutation.mutate({ candidateId: c.id, traineeCode: c.traineeCode });
                           }}
-                          title={c.traineeCode ? "Generate / reset login for this agent" : "Assign an agent ID first"}
-                          disabled={resetPasswordMutation.isPending}
+                          title={whoCan("agent.resetPassword") ?? (c.traineeCode ? "Generate / reset login for this agent" : "Assign an agent ID first")}
+                          disabled={!canDo("agent.resetPassword") || resetPasswordMutation.isPending}
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                         </Button>
@@ -504,7 +505,7 @@ export default function Training() {
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction
+              <AlertDialogAction title={whoCan("candidates.delete")} disabled={!canDo("candidates.delete")}
                 className="bg-red-600 hover:bg-red-700"
                 onClick={() => deleteTraineeId && deleteCandidate.mutate({ id: deleteTraineeId })}
               >
@@ -535,9 +536,9 @@ export default function Training() {
             </div>
             <AlertDialogFooter>
               <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction
+              <AlertDialogAction title={whoCan("candidates.blacklist")}
                 className="bg-orange-600 hover:bg-orange-700"
-                disabled={!!decisionProblem("blacklisted", blacklistCode, blacklistReason)}
+                disabled={!canDo("candidates.blacklist") || !!decisionProblem("blacklisted", blacklistCode, blacklistReason)}
                 onClick={() => blacklistTraineeId && blacklistCandidate.mutate({ id: blacklistTraineeId, reason: blacklistReason.trim(), reasonCode: blacklistCode })}
               >
                 Blacklist
@@ -557,7 +558,7 @@ export default function Training() {
             </AlertDialogHeader>
             <AlertDialogFooter>
               <AlertDialogCancel>Cancel</AlertDialogCancel>
-              <AlertDialogAction
+              <AlertDialogAction title={whoCan("batches.delete")} disabled={!canDo("batches.delete")}
                 className="bg-red-600 hover:bg-red-700"
                 onClick={() => deleteBatchId && deleteBatch.mutate({ id: deleteBatchId })}
               >
@@ -678,9 +679,9 @@ export default function Training() {
                 </div>
                 <div className="flex justify-end gap-2 pt-2">
                   <Button variant="outline" onClick={() => setTransferDialogOpen(false)}>Cancel</Button>
-                  <Button
+                  <Button title={whoCan("workforce.create")}
                     className="bg-emerald-600 hover:bg-emerald-700 text-white gap-1.5"
-                    disabled={createWorkforce.isPending}
+                    disabled={!canDo("workforce.create") || createWorkforce.isPending}
                     onClick={async () => {
                       if (!transferCandidate?.traineeCode) { toast.error("Trainee code required"); return; }
                       if (transferIsPositionBased && !transferForm.jobTitle) { toast.error("Pick a position for this agent"); return; }

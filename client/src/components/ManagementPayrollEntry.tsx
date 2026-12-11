@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -82,7 +83,7 @@ export function ManagementPayrollEntry() {
             <label htmlFor="mgmt-payroll-notes" className="text-xs font-medium text-muted-foreground">Notes</label>
             <textarea id="mgmt-payroll-notes" className={inputClass} rows={2} maxLength={1000} value={notes} onChange={event => setNotes(event.target.value)} placeholder="Optional notes..." />
           </div>
-          <Button className="w-full" disabled={!valid || busy} onClick={() => {
+          <Button title={whoCan("auth.createManagementPayroll")} className="w-full" disabled={!canDo("auth.createManagementPayroll") || !valid || busy} onClick={() => {
             if (!valid || busy) return;
             submit.mutate({
               staffCode, month,

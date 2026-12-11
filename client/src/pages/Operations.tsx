@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState, useMemo, useEffect, useRef } from "react";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { useLocation, useSearch } from "wouter";
@@ -225,11 +226,11 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
             >
               <KeyRound className="h-3.5 w-3.5" /> Reset Password
             </Button>
-            <Button
+            <Button title={whoCan("workforce.update")}
               variant="outline"
               size="sm"
               className="gap-1.5 text-cyan-700 border-cyan-200 hover:bg-cyan-50"
-              disabled={freezeAgent.isPending}
+              disabled={!canDo("workforce.update") || freezeAgent.isPending}
               onClick={() => freezeAgent.mutate({
                 traineeCode: agent.traineeCode,
                 agentStatus: agent.agentStatus === "frozen" ? "active" : "frozen",
@@ -289,8 +290,8 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
                     value={docComment[doc.id] ?? ""}
                     onChange={e => setDocComment(c => ({ ...c, [doc.id]: e.target.value }))}
                   />
-                  <Button size="sm" className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white" onClick={() => reviewDoc.mutate({ id: doc.id, status: "approved", adminComment: docComment[doc.id] || undefined })} disabled={reviewDoc.isPending}>Approve</Button>
-                  <Button size="sm" variant="outline" className="h-7 text-xs text-red-600 border-red-200 hover:bg-red-50" onClick={() => reviewDoc.mutate({ id: doc.id, status: "rejected", adminComment: docComment[doc.id] || undefined })} disabled={reviewDoc.isPending}>Reject</Button>
+                  <Button title={whoCan("documents.review")} size="sm" className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white" onClick={() => reviewDoc.mutate({ id: doc.id, status: "approved", adminComment: docComment[doc.id] || undefined })} disabled={!canDo("documents.review") || reviewDoc.isPending}>Approve</Button>
+                  <Button title={whoCan("documents.review")} size="sm" variant="outline" className="h-7 text-xs text-red-600 border-red-200 hover:bg-red-50" onClick={() => reviewDoc.mutate({ id: doc.id, status: "rejected", adminComment: docComment[doc.id] || undefined })} disabled={!canDo("documents.review") || reviewDoc.isPending}>Reject</Button>
                 </div>
               </div>
             ))}
@@ -330,7 +331,7 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
                     value={payComment[pay.id] ?? ""}
                     onChange={e => setPayComment(c => ({ ...c, [pay.id]: e.target.value }))}
                   />
-                  <Button size="sm" className="h-7 text-xs" onClick={() => addPaymentComment.mutate({ id: pay.id, comment: payComment[pay.id] || "" })} disabled={addPaymentComment.isPending || !payComment[pay.id]}>Save Comment</Button>
+                  <Button title={whoCan("paymentMethods.addComment")} size="sm" className="h-7 text-xs" onClick={() => addPaymentComment.mutate({ id: pay.id, comment: payComment[pay.id] || "" })} disabled={!canDo("paymentMethods.addComment") || addPaymentComment.isPending || !payComment[pay.id]}>Save Comment</Button>
                 </div>
               </div>
             ))}
@@ -363,9 +364,9 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
         </div>
         <div className="flex justify-end gap-2 pt-2">
           <Button variant="outline" onClick={() => setResignDialog(false)}>Cancel</Button>
-          <Button
+          <Button title={whoCan("separation.resignOnSpot")}
             className="bg-red-600 hover:bg-red-700 text-white"
-            disabled={!!decisionProblem("resigned", separationCode, separationReason) || resignOnSpot.isPending}
+            disabled={!canDo("separation.resignOnSpot") || !!decisionProblem("resigned", separationCode, separationReason) || resignOnSpot.isPending}
             onClick={() => resignOnSpot.mutate({ agentCode: agent.traineeCode, reason: separationReason.trim(), reasonCode: separationCode })}
           >
             Confirm Resignation
@@ -397,9 +398,9 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
         </div>
         <div className="flex justify-end gap-2 pt-2">
           <Button variant="outline" onClick={() => setTerminateDialog(false)}>Cancel</Button>
-          <Button
+          <Button title={whoCan("separation.terminate")}
             className="bg-orange-600 hover:bg-orange-700 text-white"
-            disabled={!!decisionProblem("terminated", separationCode, separationReason) || terminateAgent.isPending}
+            disabled={!canDo("separation.terminate") || !!decisionProblem("terminated", separationCode, separationReason) || terminateAgent.isPending}
             onClick={() => terminateAgent.mutate({ agentCode: agent.traineeCode, reason: separationReason.trim(), reasonCode: separationCode })}
           >
             Confirm Termination
@@ -420,9 +421,9 @@ function AgentDetailDialog({ agent, onClose }: { agent: WorkforceAgent; onClose:
             </p>
             <div className="flex gap-2 justify-end">
               <Button variant="outline" onClick={() => setResetPwDialog(false)}>Cancel</Button>
-              <Button
+              <Button title={whoCan("agent.resetPassword")}
                 onClick={() => resetPassword.mutate({ traineeCode: agent.traineeCode, candidateId: agent.candidateId })}
-                disabled={resetPassword.isPending}
+                disabled={!canDo("agent.resetPassword") || resetPassword.isPending}
                 className="bg-blue-600 hover:bg-blue-700 text-white"
               >
                 {resetPassword.isPending ? "Generating..." : "Generate New Password"}
@@ -1450,7 +1451,7 @@ export default function Operations() {
             <div className="ml-auto flex items-center gap-2">
               <Input className="h-8 w-56 text-sm" placeholder="New position, e.g. Scheduler" value={newPositionName} onChange={e => setNewPositionName(e.target.value)}
                 onKeyDown={e => { if (e.key === "Enter" && newPositionName.trim() && typeof clientFilter === "number") createPosition.mutate({ clientId: clientFilter, name: newPositionName.trim() }); }} />
-              <Button size="sm" disabled={!newPositionName.trim() || createPosition.isPending} onClick={() => typeof clientFilter === "number" && createPosition.mutate({ clientId: clientFilter, name: newPositionName.trim() })}><Plus className="h-3.5 w-3.5" /> Add</Button>
+              <Button title={whoCan("clients.createPosition")} size="sm" disabled={!canDo("clients.createPosition") || !newPositionName.trim() || createPosition.isPending} onClick={() => typeof clientFilter === "number" && createPosition.mutate({ clientId: clientFilter, name: newPositionName.trim() })}><Plus className="h-3.5 w-3.5" /> Add</Button>
             </div>
           </div>
           <table className="w-full text-sm">
@@ -1461,15 +1462,15 @@ export default function Operations() {
                   <td className="py-1.5">{p.name}</td>
                   <td className="py-1.5 text-right tabular-nums">{p.headcount}</td>
                   <td className="py-1.5 text-right">
-                    <input type="number" min={0} className="h-7 w-16 rounded border bg-background px-1.5 text-right text-xs" defaultValue={p.targetHeadcount ?? ""} key={`t-${p.id}-${p.targetHeadcount}`}
+                    <input title={whoCan("clients.updatePosition")} disabled={!canDo("clients.updatePosition")} type="number" min={0} className="h-7 w-16 rounded border bg-background px-1.5 text-right text-xs" defaultValue={p.targetHeadcount ?? ""} key={`t-${p.id}-${p.targetHeadcount}`}
                       onBlur={e => { const v = e.target.value.trim(); const n = v === "" ? null : Number(v); if (n !== p.targetHeadcount) updatePosition.mutate({ id: p.id, targetHeadcount: n }); }} />
                   </td>
                   <td className="py-1.5 text-right text-xs">{p.isActive ? <span className="text-emerald-600">active</span> : <span className="text-muted-foreground">retired</span>}</td>
                   <td className="py-1.5 text-right space-x-1">
-                    <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => { const n = prompt(`Rename "${p.name}" to:`, p.name); if (n && n.trim() && n.trim() !== p.name) updatePosition.mutate({ id: p.id, name: n.trim() }); }}>Rename</Button>
+                    <Button title={whoCan("clients.updatePosition")} disabled={!canDo("clients.updatePosition")} size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => { const n = prompt(`Rename "${p.name}" to:`, p.name); if (n && n.trim() && n.trim() !== p.name) updatePosition.mutate({ id: p.id, name: n.trim() }); }}>Rename</Button>
                     {p.isActive
-                      ? <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-red-600" disabled={p.headcount > 0} title={p.headcount > 0 ? "Move the agents to another position first" : "Retire this position"} onClick={() => updatePosition.mutate({ id: p.id, isActive: false })}>Retire</Button>
-                      : <Button size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => updatePosition.mutate({ id: p.id, isActive: true })}>Restore</Button>}
+                      ? <Button size="sm" variant="ghost" className="h-7 px-2 text-xs text-red-600" disabled={!canDo("clients.updatePosition") || p.headcount > 0} title={p.headcount > 0 ? "Move the agents to another position first" : "Retire this position"} onClick={() => updatePosition.mutate({ id: p.id, isActive: false })}>Retire</Button>
+                      : <Button title={whoCan("clients.updatePosition")} disabled={!canDo("clients.updatePosition")} size="sm" variant="ghost" className="h-7 px-2 text-xs" onClick={() => updatePosition.mutate({ id: p.id, isActive: true })}>Restore</Button>}
                   </td>
                 </tr>
               ))}
@@ -1612,7 +1613,7 @@ export default function Operations() {
                         {members.map(agent => (
                           <span key={agent.traineeCode} className="text-[11px] bg-muted px-1.5 py-0.5 rounded inline-flex items-center gap-1">
                             {agent.fullName} ({agent.traineeCode}){agent.agentStatus !== "active" ? ` — ${agent.agentStatus}` : ""}
-                            <button type="button" disabled={assignAgentTeamMut.isPending} aria-label={`Move ${agent.fullName} back to ${DEFAULT_TEAM_NAME}`} title={`Back to ${DEFAULT_TEAM_NAME}`} className="text-muted-foreground hover:text-destructive" onClick={() => assignAgentTeamMut.mutate({ traineeCode: agent.traineeCode, teamId: null })}>✕</button>
+                            <button type="button" disabled={!canDo("teams.assignAgent") || assignAgentTeamMut.isPending} aria-label={`Move ${agent.fullName} back to ${DEFAULT_TEAM_NAME}`} title={`Back to ${DEFAULT_TEAM_NAME}`} className="text-muted-foreground hover:text-destructive" onClick={() => assignAgentTeamMut.mutate({ traineeCode: agent.traineeCode, teamId: null })}>✕</button>
                           </span>
                         ))}
                       </div>
@@ -1633,7 +1634,7 @@ export default function Operations() {
             {editingTeam && canDeleteTeams && (() => {
             const memberCount = teamRoster.filter(agent => agent.teamId === editingTeam.id).length;
             return (
-              <Button variant="ghost" className="mr-auto text-red-600 hover:text-red-700" disabled={teamRosterLoading || memberCount > 0 || deleteTeamMut.isPending}
+              <Button variant="ghost" className="mr-auto text-red-600 hover:text-red-700" disabled={!canDo("teams.delete") || teamRosterLoading || memberCount > 0 || deleteTeamMut.isPending}
                 title={memberCount > 0 ? `Move its ${memberCount} agent(s) back to ${DEFAULT_TEAM_NAME} first` : "Delete this team"}
                 onClick={() => { if (confirm(`Delete team "${editingTeam.name}"?`)) { deleteTeamMut.mutate({ id: editingTeam.id }); setTeamDialog(false); setTeamFilter("all"); } }}>
                 Delete team
@@ -1705,7 +1706,7 @@ export default function Operations() {
                 <div key={a.traineeCode} className="flex items-center justify-between gap-2 rounded-lg bg-background border px-2.5 py-1.5">
                   <span className="text-sm"><span className="font-medium">{a.fullName}</span> <span className="text-muted-foreground">· {a.traineeCode}{a.crdts ? ` · ${a.crdts}` : ""}</span> <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-red-100 text-red-700 border border-red-200 ml-1">{a.agentStatus}</span></span>
                   <div className="flex gap-1.5">
-                    <Button size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-white" onClick={() => markSettled.mutate({ traineeCode: a.traineeCode, settled: true })} disabled={markSettled.isPending}>
+                    <Button title={whoCan("exit.markSettled")} size="sm" className="bg-emerald-600 hover:bg-emerald-700 text-white" onClick={() => markSettled.mutate({ traineeCode: a.traineeCode, settled: true })} disabled={!canDo("exit.markSettled") || markSettled.isPending}>
                       ✔ Mark settled
                     </Button>
                     <Button size="sm" variant="outline" className="text-blue-700 border-blue-300 hover:bg-blue-50" onClick={() => setExitAgent(a)}>
@@ -1978,7 +1979,7 @@ export default function Operations() {
                     >
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
-                    <Button
+                    <Button title={whoCan("campaigns.delete")} disabled={!canDo("campaigns.delete")}
                       variant="ghost"
                       size="sm"
                       className="h-8 w-8 p-0 text-muted-foreground hover:text-red-600 hover:bg-red-50"
@@ -2294,8 +2295,8 @@ export default function Operations() {
               </label>
               {(_opsRole === "owner" || _opsRole === "admin") && editingAgent && (
                 <label className="flex items-center gap-2 cursor-pointer text-sm">
-                  <input type="checkbox" checked={!!(editingAgent as Record<string,unknown>).mustLogAux}
-                    disabled={setMustLogAux.isPending}
+                  <input title={whoCan("timeTracking.setMustLogAux")} type="checkbox" checked={!!(editingAgent as Record<string,unknown>).mustLogAux}
+                    disabled={!canDo("timeTracking.setMustLogAux") || setMustLogAux.isPending}
                     onChange={(e) => {
                       const val = e.target.checked;
                       setMustLogAux.mutate({ traineeCode: editingAgent.traineeCode, mustLogAux: val }, {
@@ -2604,14 +2605,14 @@ export default function Operations() {
                 <option value="">All campaigns</option>
                 {(campaigns as Campaign[]).map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
               </select>
-              <Button
+              <Button title={whoCan("workforce.bulkGenerateCredentials")}
                 onClick={() => {
                   const sel = document.getElementById('bulk-cred-campaign') as HTMLSelectElement;
                   const cid = sel.value ? parseInt(sel.value) : undefined;
                   if (!confirm("Generate portal credentials for every agent WITHOUT a login" + (cid ? " in this campaign" : "") + "? Agents who already have one are skipped.")) return;
                   bulkGenerateCreds.mutate({ campaignId: cid });
                 }}
-                disabled={bulkGenerateCreds.isPending}
+                disabled={!canDo("workforce.bulkGenerateCredentials") || bulkGenerateCreds.isPending}
                 className="gap-1.5"
               >
                 <RefreshCw className={`h-4 w-4 ${bulkGenerateCreds.isPending ? 'animate-spin' : ''}`} />
@@ -2750,6 +2751,12 @@ function ExitProcessDialog({ agent, onClose }: { agent: { traineeCode: string; f
           <span className="font-medium">{isSettled ? "Salary settled" : "Salary not yet settled — use “Mark settled” in the pending list first"}</span>
         </div>
         <p className="text-xs text-muted-foreground">Complete the checklist below. Archiving requires salary settled + all items done.</p>
+        {/* Batch 67: said up front, so nobody presses a button that is not theirs */}
+        {(!canDo("exit.upsert") || !canDo("exit.markSettled") || !canDo("exit.archive")) && (
+          <p role="note" data-testid="exit-who-does-what" className="text-xs rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">
+            {!canDo("exit.upsert") ? "You can read this checklist. It is filled in and saved by HR or a manager." : "You can fill in and save this checklist."}{!canDo("exit.markSettled") ? " Marking the salary as settled is done by Finance, HR or a manager." : ""}{!canDo("exit.archive") ? " Archiving is done by HR or a manager once everything is complete." : ""}
+          </p>
+        )}
         <div className="space-y-2.5">
           <div>
             <label className="text-xs font-medium block mb-1">Exit type</label>
@@ -2769,8 +2776,8 @@ function ExitProcessDialog({ agent, onClose }: { agent: { traineeCode: string; f
           <Input placeholder="Notes (optional)" value={f.notes} onChange={e => setF({ ...f, notes: e.target.value })} />
         </div>
         <DialogFooter className="gap-2">
-          <Button variant="outline" onClick={async () => { await save.mutateAsync({ traineeCode: agent.traineeCode, exitType: f.exitType as "resignation" | "termination" | "contract_end", exitInterview: f.exitInterview, clearance: f.clearance, assetsReturned: f.assetsReturned, lastWorkingDay: f.lastWorkingDay || undefined, notes: f.notes || undefined }); toast.success("Progress saved"); }} disabled={save.isPending}>Save progress</Button>
-          <Button style={{ background: canArchive ? "#059669" : "#9CA3AF" }} className="text-white" disabled={!canArchive || archive.isPending}
+          <Button title={whoCan("exit.upsert")} variant="outline" onClick={async () => { await save.mutateAsync({ traineeCode: agent.traineeCode, exitType: f.exitType as "resignation" | "termination" | "contract_end", exitInterview: f.exitInterview, clearance: f.clearance, assetsReturned: f.assetsReturned, lastWorkingDay: f.lastWorkingDay || undefined, notes: f.notes || undefined }); toast.success("Progress saved"); }} disabled={!canDo("exit.upsert") || save.isPending}>Save progress</Button>
+          <Button title={whoCan("exit.archive") ?? whoCan("exit.upsert")} style={{ background: canArchive ? "#059669" : "#9CA3AF" }} className="text-white" disabled={!canDo("exit.archive") || !canDo("exit.upsert") || !canArchive || archive.isPending}
             onClick={async () => { await save.mutateAsync({ traineeCode: agent.traineeCode, exitType: f.exitType as "resignation" | "termination" | "contract_end", exitInterview: f.exitInterview, clearance: f.clearance, assetsReturned: f.assetsReturned, lastWorkingDay: f.lastWorkingDay || undefined, notes: f.notes || undefined }); archive.mutate({ traineeCode: agent.traineeCode }); }}>
             {archive.isPending ? "Archiving…" : "Archive agent"}
           </Button>

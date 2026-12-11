@@ -143,7 +143,7 @@ describe("Batch 29 existing WarningsAdmin action visibility and states", () => {
 
   it("only renders delete for owner/admin and prevents duplicate deletes", () => {
     const action = between(warnings, "{canDeleteWarnings && (", "<Trash2");
-    expect(action).toContain("disabled={deleteMut.isPending}");
+    expect(action).toContain('disabled={!canDo("warnings.delete") || deleteMut.isPending}'); // Batch 67
     expect(action).toContain("if (!canDeleteWarnings || deleteMut.isPending) return;");
     expect(action).toContain('if (confirm("Delete this warning?")) deleteMut.mutate({ id: w.id })');
     expect(action).toContain("aria-label=");
@@ -151,7 +151,7 @@ describe("Batch 29 existing WarningsAdmin action visibility and states", () => {
 
   it("freezes the form and its submission while an issue is pending", () => {
     expect(issueForm).toContain("<fieldset disabled={issue.isPending}");
-    expect(issueForm).toContain("disabled={!ready || issue.isPending}");
+    expect(issueForm).toContain('disabled={!canDo("warnings.issue") || !ready || issue.isPending}'); // Batch 67
     expect(issueForm).toContain("const ready = !!traineeCode && dateOk && reason.trim().length >= 10");
     expect(issueForm).toContain('{issue.isPending ? "Issuing…" : "Issue Warning"}');
     expect(warnings).toContain("{form.traineeCode && (");

@@ -834,7 +834,7 @@ describe("dedicated endpoint and legacy scheduler transaction wiring", () => {
     const end = source.indexOf("getByAgent: staffProcedure", start);
     expect(end).toBeGreaterThan(start);
     const endpoint = source.slice(start, end);
-    expect(endpoint).toContain('roleProcedure("hr", "manager", "ops_manager")');
+    expect(endpoint).toContain('roleProcedure("hr", "manager", "ops_manager", "team_lead")'); // Batch 67: owner decision 11 Dec 2026
     expect(endpoint).toMatch(/await\s+approveResignationRequestSerialized\s*\(/);
     expect(endpoint).toMatch(/decidedBy\s*:\s*adminName/);
     expect(endpoint).toMatch(/actor\s*:\s*ctx\.user/);

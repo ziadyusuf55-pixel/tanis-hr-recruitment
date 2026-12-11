@@ -1789,7 +1789,8 @@ const agentRouter = router({
     }),
 
   // Reset agent password — admin only, generates a new random password
-  resetPassword: roleProcedure("manager", "hr")
+  // Batch 67 (owner decision 11 Dec 2026): operations managers and team leads reset a portal password, like HR.
+  resetPassword: roleProcedure("manager", "hr", "ops_manager", "team_lead")
     .input(z.object({ candidateId: z.number().optional(), traineeCode: z.string().optional(), crdts: z.string().optional() }))
     .mutation(async ({ ctx, input }) => {
       // Look up credentials by traineeCode first (more reliable for Operations agents),
@@ -2951,7 +2952,8 @@ const workforceRouter = router({
       return { ok: true };
     }),
   /** Bring a former agent back. The ONLY sanctioned way to reactivate a leaver. */
-  rehire: roleProcedure("hr", "manager")
+  // Batch 67 (owner decision 11 Dec 2026): "rehire should be all can do it" — everyone who manages agents.
+  rehire: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({ traineeCode: z.string().min(1) }))
     .mutation(async ({ ctx, input }) => {
       const { getDb } = await import("./db");
@@ -4273,7 +4275,8 @@ const scheduleChangeRouter = router({
    * request row locked. Approval records a one-week override per agent (schedule_overrides) for the swap
    * week — permanent off days are never overwritten, and a future week's swap only takes effect that week.
    */
-  managerApprove: roleProcedure("hr", "manager", "ops_manager")
+  // Batch 67 (owner decision 11 Dec 2026): a team lead approves a schedule swap as well.
+  managerApprove: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({
       id: z.number().int().positive(),
       approve: z.boolean(),
@@ -4440,7 +4443,8 @@ const separationRouter = router({
     }),
 
   // Admin: approve a resignation request submitted by agent
-  approveResignation: roleProcedure("hr", "manager", "ops_manager")
+  // Batch 67 (owner decision 11 Dec 2026): a team lead approves a resignation request as well.
+  approveResignation: roleProcedure("hr", "manager", "ops_manager", "team_lead")
     .input(z.object({
       agentCode: z.string(),
       requestId: z.number(),
@@ -5686,6 +5690,14 @@ const orientationRouter = router({
  *  - Approved overtime is a reminder for payroll. Nothing here writes to a salary row.
  */
 const DAY_KEY_LATE = () => z.string().regex(/^\d{4}-\d{2}-\d{2}$/, "Use a date like 2026-12-02").refine(isRealDay, "That date does not exist");
+/** The ONE employee record linked to a staff login. `must`: refuse (with the reason) when there is none or several. */
+async function ownEmployeeRecord(user: { openId?: string | null } | null | undefined, must: boolean): Promise<{ id: number; traineeCode: string } | null> {
+  const mine = user?.openId ? await allWorkforceRowsForLogin(user.openId) : [];
+  if (mine.length === 1) return mine[0]!;
+  if (!must) return null;
+  if (mine.length === 0) throw new TRPCError({ code: "PRECONDITION_FAILED", message: NOT_LINKED_PROFILE_MSG });
+  throw new TRPCError({ code: "CONFLICT", message: "Your login is linked to more than one employee record, so this cannot be saved. Ask HR to fix the link (Settings → Management)." });
+}
 const NOT_LINKED_PROFILE_MSG = "Your login is not linked to an employee record yet, so there is nowhere to save these details. Ask HR or the owner to link it (Settings → Management).";
 const OVERTIME_TABLE_MISSING = "Overtime requests are not switched on in the database yet (table overtime_requests). Ask the owner to run the Batch 63 statement.";
 async function overtimeRows<T>(run: () => Promise<T>, whenMissing: T): Promise<{ ready: boolean; value: T }> {
@@ -5695,6 +5707,22 @@ async function overtimeRows<T>(run: () => Promise<T>, whenMissing: T): Promise<{
     throw error;
   }
 }
+/**
+ * Batch 67 (owner report 11 Dec 2026: "my team lead sees nothing to approve"). A team lead's team is every employee
+ * whose "team lead" box holds the team lead's name. That box is typed text, so the comparison ignores capitals and
+ * extra spaces and accepts the team lead's alias as well — and when it finds nobody, the screen is TOLD why
+ * (login not linked, or nobody carries that name) instead of showing an empty list.
+ */
+const plainName = (v: unknown) => String(v ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+async function overtimeTeamOf(ctx: { user?: { role?: string | null; openId?: string | null } | null }, people: Array<{ traineeCode: string; fullName: string | null; alias?: string | null; teamLeader: string | null; openId: string | null }>) {
+  if (ctx.user?.role !== "team_lead") return { everyone: true as const, linked: true, names: [] as string[], codes: null as Set<string> | null };
+  const mine = people.filter(p => !!ctx.user?.openId && p.openId === ctx.user.openId);
+  const names = Array.from(new Set(mine.flatMap(p => [p.fullName, p.alias ?? null]).map(plainName).filter(Boolean)));
+  const own = new Set(mine.map(p => p.traineeCode));
+  const codes = new Set(people.filter(p => !own.has(p.traineeCode) && names.includes(plainName(p.teamLeader))).map(p => p.traineeCode));
+  return { everyone: false as const, linked: mine.length > 0, names: mine.map(p => p.fullName ?? p.traineeCode), codes };
+}
+
 const overtimeRequestsRouter = router({
   /** The employee asks to work on one of their days off. */
   request: agentProcedure
@@ -5778,16 +5806,25 @@ const overtimeRequestsRouter = router({
       const { overtimeRequests, workforceAgents } = await import("../drizzle/schema");
       const { desc } = await import("drizzle-orm");
       const db = await getDb();
-      if (!db) return { ready: false, canDecide: false, rows: [] as never[] };
+      if (!db) return { ready: false, canDecide: false, rows: [] as never[], scope: null, noTeamLead: [] as string[] };
       const out = await overtimeRows(() => db.select().from(overtimeRequests).orderBy(desc(overtimeRequests.workDate)), []);
-      const people = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
+      const people = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, alias: workforceAgents.alias, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
       const byCode = new Map(people.map(p => [p.traineeCode, p]));
-      const tl = await resolveTeamLeadFilter(ctx);
-      const rows = out.value
+      const team = await overtimeTeamOf(ctx, people);
+      const all = out.value.map(r => ({ ...r, fullName: byCode.get(r.traineeCode)?.fullName ?? null, teamLeader: byCode.get(r.traineeCode)?.teamLeader ?? null }));
+      const rows = all
         .filter(r => (!input?.month || r.workDate.startsWith(input.month)) && (!input?.status || r.status === input.status))
-        .map(r => ({ ...r, fullName: byCode.get(r.traineeCode)?.fullName ?? null, teamLeader: byCode.get(r.traineeCode)?.teamLeader ?? null }))
-        .filter(r => tl === null || (r.teamLeader ?? "") === tl);
-      return { ready: out.ready, canDecide: ["team_lead", "owner", "admin"].includes(ctx.user.role), rows };
+        .filter(r => team.everyone || team.codes!.has(r.traineeCode));
+      // What a team lead is NOT shown, as counts only — so an empty list always comes with its reason.
+      const waiting = all.filter(r => r.status === "pending");
+      const scope = team.everyone ? null : {
+        linked: team.linked, names: team.names, teamSize: team.codes!.size,
+        waitingNoTeamLead: waiting.filter(r => !plainName(r.teamLeader)).length,
+        waitingOtherTeams: waiting.filter(r => !!plainName(r.teamLeader) && !team.codes!.has(r.traineeCode)).length,
+      };
+      // Requests nobody but the owner can decide, said to everyone who reads the list.
+      const noTeamLead = waiting.filter(r => !plainName(r.teamLeader)).map(r => r.fullName ?? r.traineeCode);
+      return { ready: out.ready, canDecide: ["team_lead", "owner", "admin"].includes(ctx.user.role), rows, scope, noTeamLead: team.everyone ? Array.from(new Set(noTeamLead)) : [] };
     }),
 
   /**
@@ -5804,11 +5841,10 @@ const overtimeRequestsRouter = router({
     const out = await overtimeRows(() => db.select({ traineeCode: overtimeRequests.traineeCode, status: overtimeRequests.status }).from(overtimeRequests).where(eq(overtimeRequests.status, "pending")), []);
     const waiting = out.value.filter(r => r.status === "pending");
     if (waiting.length === 0) return 0;
-    const tl = await resolveTeamLeadFilter(ctx);
-    if (tl === null) return waiting.length;
-    const people = await db.select({ traineeCode: workforceAgents.traineeCode, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
-    const mine = new Set(people.filter(p => (p.teamLeader ?? "") === tl && p.openId !== ctx.user?.openId).map(p => p.traineeCode));
-    return waiting.filter(r => mine.has(r.traineeCode)).length;
+    if (ctx.user?.role !== "team_lead") return waiting.length;
+    const people = await db.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, alias: workforceAgents.alias, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
+    const team = await overtimeTeamOf(ctx, people);
+    return waiting.filter(r => team.codes!.has(r.traineeCode)).length;
   }),
 
   /**
@@ -5831,8 +5867,10 @@ const overtimeRequestsRouter = router({
         if (row.status !== needs) throw new TRPCError({ code: "CONFLICT", message: input.decision === "withdrawn" ? `Only an approved overtime can be withdrawn; this one is ${row.status}.` : `This request was already ${row.status}${row.decidedByName ? ` by ${row.decidedByName}` : ""}.` });
         const [person] = await tx.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, teamLeader: workforceAgents.teamLeader }).from(workforceAgents).where(eq(workforceAgents.traineeCode, row.traineeCode)).limit(1);
         await assertNotOwnRecord(ctx.user, row.traineeCode, "decide your own overtime request");
-        const tl = await resolveTeamLeadFilter(ctx);
-        if (tl !== null && (person?.teamLeader ?? "") !== tl) throw new TRPCError({ code: "FORBIDDEN", message: `${person?.fullName ?? row.traineeCode} is not in your team${person?.teamLeader ? ` (their team lead is ${person.teamLeader})` : " (no team lead is set on their record)"}.` });
+        const everyone = await tx.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, alias: workforceAgents.alias, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
+        const team = await overtimeTeamOf(ctx, everyone);
+        if (!team.everyone && !team.linked) throw new TRPCError({ code: "FORBIDDEN", message: "Your login is not linked to an employee record, so the Hub cannot tell which team is yours. Ask HR or the owner to link it (Settings → Management)." });
+        if (!team.everyone && !team.codes!.has(row.traineeCode)) throw new TRPCError({ code: "FORBIDDEN", message: `${person?.fullName ?? row.traineeCode} is not in your team${person?.teamLeader ? ` (their team lead is ${person.teamLeader})` : " (no team lead is set on their record)"}.` });
         const done = await tx.update(overtimeRequests).set({ status: input.decision === "withdrawn" ? "cancelled" : input.decision, decidedByName: ctx.user?.name ?? ctx.user?.email ?? null, decidedByOpenId: ctx.user?.openId ?? null, decidedAt: Date.now(), decisionNote: input.note?.trim() || null }).where(and(eq(overtimeRequests.id, row.id), eq(overtimeRequests.status, needs)));
         const changed = Number((Array.isArray(done) ? (done[0] as { affectedRows?: number } | undefined)?.affectedRows : (done as { affectedRows?: number }).affectedRows) ?? 0);
         if (changed !== 1) throw new TRPCError({ code: "CONFLICT", message: "This request changed a moment ago. Refresh to see it." });
@@ -6602,6 +6640,68 @@ const employeesRouter = router({
       _source: "admin" as const,
     };
     return null;
+  }),
+
+  /**
+   * Batch 67 (owner request 11 Dec 2026): management set their own payment preference, as agents do in the portal.
+   * It is the same store finance already reads (Payment Preferences), keyed by the employee record linked to the
+   * login. Where someone is paid never changes without a trace: every change is logged with what it was before.
+   */
+  myPaymentMethods: staffProcedure.query(async ({ ctx }) => {
+    const me = await ownEmployeeRecord(ctx.user, false);
+    if (!me) return { linked: false, methods: [] as Awaited<ReturnType<typeof getPaymentMethodsByCode>> };
+    return { linked: true, methods: await getPaymentMethodsByCode(me.traineeCode) };
+  }),
+  saveMyPaymentMethod: staffProcedure
+    .input(z.object({
+      id: z.number().int().positive().optional(),
+      type: z.enum(["wallet", "bank"]),
+      walletProvider: z.enum(["vodafone_cash", "orange_cash"]).optional(),
+      walletPhone: z.string().trim().max(20).optional(),
+      walletName: z.string().trim().max(255).optional(),
+      bankName: z.string().trim().max(255).optional(),
+      bankAccountOrPhone: z.string().trim().max(100).optional(),
+      bankFullName: z.string().trim().max(255).optional(),
+      isPreferred: z.boolean().optional(),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      const me = (await ownEmployeeRecord(ctx.user, true))!;
+      if (input.type === "wallet" && (!input.walletProvider || !input.walletPhone || !input.walletName)) throw new TRPCError({ code: "BAD_REQUEST", message: "For a wallet, choose the provider and enter the wallet number and the name on it." });
+      if (input.type === "bank" && (!input.bankName || !input.bankAccountOrPhone || !input.bankFullName)) throw new TRPCError({ code: "BAD_REQUEST", message: "For a bank, enter the bank name, the account number and the account holder's full name." });
+      const existing = await getPaymentMethodsByCode(me.traineeCode);
+      const before = input.id ? existing.find(m => m.id === input.id) ?? null : null;
+      if (input.id && !before) throw new TRPCError({ code: "NOT_FOUND", message: "That payment method is not yours." });
+      // Only the fields of the chosen kind are kept, so a wallet never carries an old bank number (and the reverse).
+      const clean = input.type === "wallet"
+        ? { type: "wallet" as const, walletProvider: input.walletProvider, walletPhone: input.walletPhone, walletName: input.walletName, bankName: undefined, bankAccountOrPhone: undefined, bankFullName: undefined }
+        : { type: "bank" as const, bankName: input.bankName, bankAccountOrPhone: input.bankAccountOrPhone, bankFullName: input.bankFullName, walletProvider: undefined, walletPhone: undefined, walletName: undefined };
+      const first = existing.length === 0;
+      await upsertPaymentMethod({ ...clean, id: input.id, traineeCode: me.traineeCode, isPreferred: input.id ? before!.isPreferred : first });
+      if (input.isPreferred && input.id) await setPaymentMethodPreferred(input.id, me.traineeCode);
+      await auditEntry(ctx.user, input.id ? "own_payment_method_update" : "own_payment_method_add", "employee", me.traineeCode, undefined, { before, after: { ...clean, id: input.id ?? null } });
+      // A first method becomes the preferred one; otherwise say plainly that the preferred one did not change.
+      const warnings = first || input.id ? [] : ["Saved. Your preferred method did not change — press “Make preferred” on this one if you want to be paid there."];
+      return { ok: true, warnings };
+    }),
+  setMyPreferredPaymentMethod: staffProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
+    const me = (await ownEmployeeRecord(ctx.user, true))!;
+    const existing = await getPaymentMethodsByCode(me.traineeCode);
+    if (!existing.some(m => m.id === input.id)) throw new TRPCError({ code: "NOT_FOUND", message: "That payment method is not yours." });
+    await setPaymentMethodPreferred(input.id, me.traineeCode);
+    await auditEntry(ctx.user, "own_payment_method_set_preferred", "employee", me.traineeCode, JSON.stringify({ id: input.id, was: existing.find(m => m.isPreferred)?.id ?? null }));
+    return { ok: true };
+  }),
+  deleteMyPaymentMethod: staffProcedure.input(z.object({ id: z.number().int().positive() })).mutation(async ({ ctx, input }) => {
+    const me = (await ownEmployeeRecord(ctx.user, true))!;
+    const existing = await getPaymentMethodsByCode(me.traineeCode);
+    const before = existing.find(m => m.id === input.id);
+    if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "That payment method is not yours." });
+    await deletePaymentMethod(input.id);
+    await auditEntry(ctx.user, "own_payment_method_delete", "employee", me.traineeCode, undefined, { before });
+    const left = existing.filter(m => m.id !== input.id);
+    const warnings = left.length === 0 ? ["You now have no payment method on record. Add one so your salary can be paid."]
+      : before.isPreferred ? ["That was your preferred method. Choose another one as preferred."] : [];
+    return { ok: true, warnings };
   }),
 
   /** Edit your OWN profile — personal details only. Can't touch salary/status/role. */
@@ -10809,7 +10909,8 @@ const exitRouter = router({
       .map(a => ({ ...a, exitProcess: epMap.get(a.traineeCode) ?? null }));
   }),
   // Mark salary settled (BEFORE checklist — step 2 in lifecycle)
-  markSettled: roleProcedure("finance", "hr", "manager")
+  // Batch 67 (owner decision 11 Dec 2026): the operations manager handles an exit "like HR" — checklist, settled, archive.
+  markSettled: roleProcedure("finance", "hr", "manager", "ops_manager")
     .input(z.object({ traineeCode: z.string(), settled: z.boolean() }))
     .mutation(async ({ ctx, input }) => {
       const { settleAgent } = await import("./db");
@@ -10817,7 +10918,7 @@ const exitRouter = router({
       await auditEntry(ctx.user, input.settled ? "mark_settled" : "mark_unsettled", "agent", input.traineeCode, undefined);
       return { ok: true };
     }),
-  upsert: roleProcedure("hr", "manager")
+  upsert: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({
       traineeCode: z.string(),
       exitType: z.enum(["resignation", "termination", "contract_end"]).optional(),
@@ -10843,7 +10944,7 @@ const exitRouter = router({
       return { ok: true };
     }),
   // Archive: requires salary settled AND checklist complete (interview, clearance, assets, last day)
-  archive: roleProcedure("hr", "manager")
+  archive: roleProcedure("hr", "manager", "ops_manager")
     .input(z.object({ traineeCode: z.string() }))
     .mutation(async ({ input }) => {
       const { getDb } = await import("./db");

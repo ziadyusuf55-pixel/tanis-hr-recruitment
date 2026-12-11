@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { QueryError } from "@/components/QueryError";
 import { trpc } from "@/lib/trpc";
@@ -132,7 +133,7 @@ export default function FormerAgents() {
                         {code} · {String(a.crdts ?? "—")} · Joined {fmtDate(a.joinDate as number)} · {row.totalCycles} cycles · EGP {row.totalPaidEgp.toLocaleString()} paid
                       </p>
                     </div>
-                    <button
+                    <button title={whoCan("workforce.rehire")} disabled={!canDo("workforce.rehire")}
                       className="shrink-0 text-xs px-3 py-1.5 rounded-lg border border-emerald-200 text-emerald-700 hover:bg-emerald-50 font-medium transition-colors"
                       onClick={e => {
                         e.stopPropagation();

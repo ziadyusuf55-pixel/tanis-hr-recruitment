@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import type { inferRouterInputs } from "@trpc/server";
 import type { AppRouter } from "../../../server/routers";
@@ -161,7 +162,7 @@ export default function WarningsAdmin() {
                 </div>
               </div>
               {canDeleteWarnings && (
-                <Button variant="ghost" size="sm" aria-label={`Delete warning for ${w.traineeCode}`} disabled={deleteMut.isPending} className="h-8 w-8 p-0 text-muted-foreground hover:text-red-600" onClick={() => {
+                <Button title={whoCan("warnings.delete")} variant="ghost" size="sm" aria-label={`Delete warning for ${w.traineeCode}`} disabled={!canDo("warnings.delete") || deleteMut.isPending} className="h-8 w-8 p-0 text-muted-foreground hover:text-red-600" onClick={() => {
                   if (!canDeleteWarnings || deleteMut.isPending) return;
                   if (confirm("Delete this warning?")) deleteMut.mutate({ id: w.id });
                 }}>

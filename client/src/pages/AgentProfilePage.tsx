@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useEffect, useState } from "react";
 import { useParams, useLocation } from "wouter";
 import { trpc } from "@/lib/trpc";
@@ -468,12 +469,12 @@ export default function AgentProfilePage() {
                 </Button>
               )}
               {/* Reset Password — AP-08: asks first (it signs the agent out), and never for someone who has left */}
-              {canResetPassword && !hasLeft && <Button
+              {canResetPassword && !hasLeft && <Button title={whoCan("agent.resetPassword")}
                 variant="outline"
                 size="sm"
                 className="gap-1.5 text-amber-700 border-amber-300 hover:bg-amber-50"
                 onClick={() => { if (confirm(`Reset the portal password of ${agent.fullName}? Their current password stops working and they are signed out.`)) resetPassword.mutate({ candidateId: agent.candidateId, traineeCode: agent.traineeCode ?? undefined, crdts: agent.crdts ?? undefined }); }}
-                disabled={resetPassword.isPending}
+                disabled={!canDo("agent.resetPassword") || resetPassword.isPending}
               >
                 <KeyRound className="h-3.5 w-3.5" />
                 {resetPassword.isPending ? "Resetting…" : "Reset Password"}
@@ -526,7 +527,7 @@ export default function AgentProfilePage() {
                           <LogOut className="h-4 w-4" /> Withdraw resignation
                         </DropdownMenuItem>
                       ) : (
-                        <DropdownMenuItem
+                        <DropdownMenuItem title={whoCan("separation.cancelScheduled")} disabled={!canDo("separation.cancelScheduled")}
                           className="gap-2 text-amber-700 focus:text-amber-700 focus:bg-amber-50"
                           onClick={() => { if (confirm(`Cancel the scheduled separation of ${agent.fullName}? They stay employed.`)) cancelScheduledMut.mutate({ agentCode: traineeCode }); }}
                         >
@@ -763,14 +764,14 @@ export default function AgentProfilePage() {
                   </div>
                   <div className="flex items-center gap-1">
                     {!pm.isPreferred && (
-                      <Button variant="ghost" size="sm" className="h-8 text-xs gap-1" onClick={() => setPreferred.mutate({ id: pm.id, traineeCode })}>
+                      <Button title={whoCan("paymentMethods.adminSetPreferred")} disabled={!canDo("paymentMethods.adminSetPreferred")} variant="ghost" size="sm" className="h-8 text-xs gap-1" onClick={() => setPreferred.mutate({ id: pm.id, traineeCode })}>
                         <Star className="h-3.5 w-3.5" /> Set Preferred
                       </Button>
                     )}
                     <Button variant="ghost" size="icon" className="h-8 w-8" onClick={() => openEditPayment(pm)}>
                       <Pencil className="h-3.5 w-3.5" />
                     </Button>
-                    <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" onClick={() => { if (confirm("Delete this payment method? Payroll will have one less place to pay this person.")) deletePayment.mutate({ id: pm.id }); }}>
+                    <Button title={whoCan("paymentMethods.adminDelete")} disabled={!canDo("paymentMethods.adminDelete")} variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive" onClick={() => { if (confirm("Delete this payment method? Payroll will have one less place to pay this person.")) deletePayment.mutate({ id: pm.id }); }}>
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -814,7 +815,7 @@ export default function AgentProfilePage() {
                         </div>
                         <p className="text-sm">{c.content}</p>
                       </div>
-                      <Button variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive flex-shrink-0"
+                      <Button title={whoCan("agentComments.delete")} disabled={!canDo("agentComments.delete")} variant="ghost" size="icon" className="h-8 w-8 text-destructive hover:text-destructive flex-shrink-0"
                         onClick={() => { if (confirm("Delete this comment? It is removed from the agent's record.")) deleteComment.mutate({ id: c.id }); }}>
                         <Trash2 className="h-3.5 w-3.5" />
                       </Button>
@@ -1034,8 +1035,8 @@ export default function AgentProfilePage() {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setEditDialog(false)}>Cancel</Button>
-            <Button
-              disabled={updateAgent.isPending}
+            <Button title={whoCan("workforce.update")}
+              disabled={!canDo("workforce.update") || updateAgent.isPending}
               className="text-white"
               style={{ background: BRAND }}
               onClick={() => updateAgent.mutate({
@@ -1133,8 +1134,8 @@ export default function AgentProfilePage() {
               </div>
               <div className="flex justify-end gap-2 pt-1">
                 <Button variant="outline" onClick={() => setPromoteDialog(false)}>Cancel</Button>
-                <Button
-                  disabled={promoteToHub.isPending}
+                <Button title={whoCan("workforce.promoteToHub")}
+                  disabled={!canDo("workforce.promoteToHub") || promoteToHub.isPending}
                   className="bg-emerald-700 hover:bg-emerald-800 text-white"
                   onClick={() => promoteToHub.mutate({
                     traineeCode,
@@ -1192,8 +1193,8 @@ export default function AgentProfilePage() {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setSeparationDialog(null)}>Cancel</Button>
-            <Button
-              disabled={!!decisionProblem(separationDialog === "terminate" ? "terminated" : "resigned", separationCode, separationReason) || resignOnSpot.isPending || terminateAgent.isPending || scheduleResignationMut.isPending}
+            <Button title={whoCan("separation.resignOnSpot")}
+              disabled={!canDo("separation.scheduleResignation") || !canDo("separation.resignOnSpot") || !!decisionProblem(separationDialog === "terminate" ? "terminated" : "resigned", separationCode, separationReason) || resignOnSpot.isPending || terminateAgent.isPending || scheduleResignationMut.isPending}
               className={separationDialog === "terminate" ? "bg-red-600 hover:bg-red-700 text-white" : "bg-amber-600 hover:bg-amber-700 text-white"}
               onClick={() => {
                 if (decisionProblem(separationDialog === "terminate" ? "terminated" : "resigned", separationCode, separationReason)) return;
@@ -1233,9 +1234,9 @@ export default function AgentProfilePage() {
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="outline" onClick={() => setWithdrawDialog(false)}>Keep resignation</Button>
-              <Button
+              <Button title={whoCan("separation.withdrawResignation")}
                 className="bg-emerald-600 hover:bg-emerald-700 text-white"
-                disabled={!pendingSep || withdrawResignationMut.isPending}
+                disabled={!canDo("separation.withdrawResignation") || !pendingSep || withdrawResignationMut.isPending}
                 onClick={() => { if (pendingSep) withdrawResignationMut.mutate({ traineeCode, separationId: pendingSep.id, reason: withdrawReason.trim() || undefined }); }}
               >
                 {withdrawResignationMut.isPending ? "Withdrawing…" : "Withdraw resignation"}
@@ -1260,9 +1261,9 @@ export default function AgentProfilePage() {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setDeleteDialog(false)}>Cancel</Button>
-            <Button
+            <Button title={whoCan("workforce.forceDelete")}
               variant="destructive"
-              disabled={forceDelete.isPending}
+              disabled={!canDo("workforce.forceDelete") || forceDelete.isPending}
               onClick={() => forceDelete.mutate({ traineeCode })}
             >
               {forceDelete.isPending ? "Deleting…" : "Delete Permanently"}
@@ -1386,9 +1387,9 @@ export default function AgentProfilePage() {
             <Button variant="outline" onClick={() => { setTransferDialog(false); setTransferClientId(null); setTransferCampaignId(null); setTransferJobTitle(""); }}>
               Cancel
             </Button>
-            <Button
+            <Button title={whoCan("exit.transferCampaign")}
               className="bg-blue-600 hover:bg-blue-700 text-white"
-              disabled={
+              disabled={!canDo("exit.transferCampaign") || 
                 !transferClientId ||
                 !transferCampaignId ||
                 (isTransferTargetQuantum && !transferJobTitle.trim()) ||
@@ -1450,8 +1451,8 @@ export default function AgentProfilePage() {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setCommentDialog(false)}>Cancel</Button>
-            <Button
-              disabled={!commentForm.content.trim() || addComment.isPending}
+            <Button title={whoCan("agentComments.add")}
+              disabled={!canDo("agentComments.add") || !commentForm.content.trim() || addComment.isPending}
               className="text-white"
               style={{ background: BRAND }}
               onClick={() => addComment.mutate({ traineeCode, content: commentForm.content.trim(), tag: commentForm.tag })}
@@ -1528,8 +1529,8 @@ export default function AgentProfilePage() {
           </div>
           <div className="flex justify-end gap-2 pt-2">
             <Button variant="outline" onClick={() => setPayDialog(false)}>Cancel</Button>
-            <Button
-              disabled={upsertPayment.isPending}
+            <Button title={whoCan("paymentMethods.adminUpsert")}
+              disabled={!canDo("paymentMethods.adminUpsert") || upsertPayment.isPending}
               className="text-white"
               style={{ background: BRAND }}
               onClick={() => upsertPayment.mutate({ ...payForm, traineeCode })}
@@ -1897,7 +1898,7 @@ function WarningsTab({ traineeCode, agentName, canDelete }: { traineeCode: strin
                 <span className="text-xs text-muted-foreground">{new Date(w.issuedAt).toLocaleDateString("en-EG", { dateStyle: "medium" })}</span>
                 {w.issuedBy && <span className="text-xs text-muted-foreground">by {w.issuedBy}</span>}
               </div>
-              {canDelete && <button aria-label="Delete this warning" onClick={() => { if (confirm("Delete this warning?")) del.mutate({ id: w.id }); }}
+              {canDelete && <button title={whoCan("warnings.delete")} disabled={!canDo("warnings.delete")} aria-label="Delete this warning" onClick={() => { if (confirm("Delete this warning?")) del.mutate({ id: w.id }); }}
                 className="text-muted-foreground hover:text-red-500 transition-colors shrink-0">
                 <Trash2 className="w-3.5 h-3.5" />
               </button>}

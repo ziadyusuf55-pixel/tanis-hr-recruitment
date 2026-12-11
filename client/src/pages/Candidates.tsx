@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState, useRef } from "react";
 import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
 import { decisionProblem, decisionText } from "@shared/decisionReasons";
@@ -1026,7 +1027,7 @@ export default function Candidates() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => { setBlacklistId(null); setBlacklistReason(""); }}>Cancel</Button>
-            <Button variant="destructive" disabled={!!decisionProblem("blacklisted", blacklistCode, blacklistReason) || blacklistMutation.isPending}
+            <Button title={whoCan("candidates.blacklist")} variant="destructive" disabled={!canDo("candidates.blacklist") || !!decisionProblem("blacklisted", blacklistCode, blacklistReason) || blacklistMutation.isPending}
               onClick={() => { if (blacklistId !== null) blacklistMutation.mutate({ id: blacklistId, reason: blacklistReason.trim(), reasonCode: blacklistCode }); }}>
               {blacklistMutation.isPending ? "Blacklisting..." : "Confirm Blacklist"}
             </Button>
@@ -1131,7 +1132,7 @@ export default function Candidates() {
           </AlertDialogHeader>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction
+            <AlertDialogAction title={whoCan("candidates.delete")} disabled={!canDo("candidates.delete")}
               className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
               onClick={() => { if (deleteId !== null) { deleteCandidate.mutate({ id: deleteId }); setDeleteId(null); } }}
             >

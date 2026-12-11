@@ -409,7 +409,8 @@ describe("item 11 — calendar tokens", () => {
 
 // ─── 12. schedule swaps ──────────────────────────────────────────────────────
 describe("item 12 — schedule swaps", () => {
-  for (const role of ["team_lead", "finance", "bd"]) {
+  // Batch 67 (owner decision 11 Dec 2026): a team lead approves swaps too.
+  for (const role of ["finance", "bd"]) {
     it(`${role} cannot approve swaps`, async () => {
       await expect(appRouter.createCaller(staff(role)).scheduleChange.managerApprove({ id: 1, approve: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
     });

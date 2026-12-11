@@ -207,7 +207,7 @@ describe("the screen and the database statement", () => {
     const form = read("../client/src/components/ManualPayrollEntry.tsx");
     expect(form).toContain("Teams paid by Manual Entry");
     expect(form).toContain("trpc.auth.setManualPayrollTeam.useMutation");
-    expect(form).toContain("disabled={t.alwaysManual || !t.canChange || setTeam.isPending}");
+    expect(form).toContain('disabled={!canDo("auth.setManualPayrollTeam") || t.alwaysManual || !t.canChange || setTeam.isPending}'); // Batch 67
     expect(form).toContain("for (const w of res.warnings) toast.warning(w, { duration: Infinity, closeButton: true });");
   });
   it("creates one table only when missing and touches nothing else", () => {

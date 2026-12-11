@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Card, CardContent } from "@/components/ui/card";
@@ -89,7 +90,7 @@ function CoursesTab() {
               <Input value={form.remediesViolation} onChange={e => setForm({ ...form, remediesViolation: e.target.value })} placeholder="Skipping Script" />
             </div>
           </div>
-          <Button size="sm" disabled={!form.title || create.isPending}
+          <Button title={whoCan("academy.createCourse")} size="sm" disabled={!canDo("academy.createCourse") || !form.title || create.isPending}
             onClick={() => create.mutate({
               title: form.title,
               description: form.description || undefined,
@@ -188,7 +189,7 @@ function CourseRow({ course, onPublish }: { course: Course; onPublish: (v: { id:
                 {["link", "video", "pdf", "text"].map(t => <option key={t} value={t}>{t}</option>)}
               </select>
               <Input className="h-8 flex-1 min-w-[160px]" placeholder="URL (video / PDF / link)" value={mod.contentUrl} onChange={e => setMod({ ...mod, contentUrl: e.target.value })} />
-              <Button size="sm" className="h-8" disabled={!mod.title || addModule.isPending}
+              <Button title={whoCan("academy.addModule")} size="sm" className="h-8" disabled={!canDo("academy.addModule") || !mod.title || addModule.isPending}
                 onClick={() => addModule.mutate({ courseId: course.id, title: mod.title, contentType: mod.contentType, contentUrl: mod.contentUrl || undefined })}>
                 Add
               </Button>
@@ -207,7 +208,7 @@ function CourseRow({ course, onPublish }: { course: Course; onPublish: (v: { id:
                   <option key={a.traineeCode} value={a.traineeCode}>{a.alias || a.fullName || a.traineeCode}</option>
                 ))}
               </select>
-              <Button size="sm" variant="outline" className="h-8 text-xs" disabled={assign.isPending}
+              <Button title={whoCan("academy.assign")} size="sm" variant="outline" className="h-8 text-xs" disabled={!canDo("academy.assign") || assign.isPending}
                 onClick={() => assign.mutate({
                   courseId: course.id,
                   traineeCodes: (agents as { traineeCode: string }[]).map(a => a.traineeCode),
@@ -261,7 +262,7 @@ function QuizBuilder({ courseId, passMark }: { courseId: number; passMark: numbe
         <span className="text-xs text-muted-foreground">Pass mark</span>
         <Input className="h-8 w-20" type="number" min={0} max={100} value={mark} onChange={e => setMark(e.target.value)} />
         <span className="text-xs text-muted-foreground">%</span>
-        <Button size="sm" variant="outline" className="h-8 text-xs" disabled={setPass.isPending}
+        <Button title={whoCan("academy.setPassMark")} size="sm" variant="outline" className="h-8 text-xs" disabled={!canDo("academy.setPassMark") || setPass.isPending}
           onClick={() => {
             const v = Math.max(0, Math.min(100, Number(mark) || 0));
             setMark(String(v));
@@ -282,8 +283,8 @@ function QuizBuilder({ courseId, passMark }: { courseId: number; passMark: numbe
             <div key={question.id} className="rounded-md border p-2.5">
               <div className="flex items-start justify-between gap-2">
                 <p className="text-xs font-medium flex-1">{qi + 1}. {question.question}</p>
-                <Button size="sm" variant="ghost" className="h-6 w-6 p-0 shrink-0 text-muted-foreground hover:text-red-600"
-                  disabled={delQ.isPending} onClick={() => delQ.mutate({ id: question.id })}>
+                <Button title={whoCan("academy.deleteQuizQuestion")} size="sm" variant="ghost" className="h-6 w-6 p-0 shrink-0 text-muted-foreground hover:text-red-600"
+                  disabled={!canDo("academy.deleteQuizQuestion") || delQ.isPending} onClick={() => delQ.mutate({ id: question.id })}>
                   <Trash2 className="w-3.5 h-3.5" />
                 </Button>
               </div>
@@ -323,7 +324,7 @@ function QuizBuilder({ courseId, passMark }: { courseId: number; passMark: numbe
         </div>
         <div className="flex items-center justify-between gap-2">
           <p className="text-[11px] text-muted-foreground">Tick the green box next to the correct answer. Min 2 options.</p>
-          <Button size="sm" className="h-8 text-xs" disabled={!canAdd || addQ.isPending}
+          <Button title={whoCan("academy.addQuizQuestion")} size="sm" className="h-8 text-xs" disabled={!canDo("academy.addQuizQuestion") || !canAdd || addQ.isPending}
             onClick={() => {
               // Keep only filled options; remap correctIndex to the compacted list
               const kept: string[] = [];
@@ -384,8 +385,8 @@ function SuggestionsTab() {
                 {s.courseTitle ? (
                   <>
                     <span className="text-xs text-muted-foreground truncate max-w-[180px]">→ {s.courseTitle}</span>
-                    <Button size="sm" className="h-7 text-xs text-white" style={{ background: BRAND }}
-                      disabled={assign.isPending}
+                    <Button title={whoCan("academy.assign")} size="sm" className="h-7 text-xs text-white" style={{ background: BRAND }}
+                      disabled={!canDo("academy.assign") || assign.isPending}
                       onClick={() => assign.mutate({ courseId: s.courseId!, traineeCodes: [s.traineeCode], reason: s.reason })}>
                       Assign
                     </Button>
@@ -426,7 +427,7 @@ function EnglishAssessmentAdmin() {
           <p className="text-sm font-semibold flex items-center gap-2"><Globe className="w-4 h-4" style={{color:BRAND}}/> English Level Assessment <span className="text-[10px] font-medium px-1.5 py-0.5 rounded bg-amber-100 text-amber-800">Self-assessed · not verified</span></p>
           <p className="text-xs text-muted-foreground mt-0.5">{enabled?"Agents can take the assessment from the Academy tab.":"Assessment is disabled — agents see a locked message."}</p>
         </div>
-        <button onClick={()=>toggle.mutate({enabled:!enabled})} disabled={toggle.isPending}
+        <button title={whoCan("academy.setCefrEnabled")} onClick={()=>toggle.mutate({enabled:!enabled})} disabled={!canDo("academy.setCefrEnabled") || toggle.isPending}
           className="flex items-center gap-2 text-sm font-medium px-4 py-2 rounded-lg border"
           style={enabled?{background:"oklch(0.55 0.18 145/0.1)",borderColor:"oklch(0.55 0.18 145)",color:"oklch(0.45 0.18 145)"}:{background:"#fee2e2",borderColor:"#fca5a5",color:"#b91c1c"}}>
           {enabled?<ToggleRight className="w-4 h-4"/>:<ToggleLeft className="w-4 h-4"/>}

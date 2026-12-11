@@ -456,7 +456,7 @@ describe("constructive feedback — Overview, Areas of strength, Areas of improv
     expect(page).toContain("const structured = isPolicyClient(list.find(c => c.id === clientId)?.name);");
     expect(page).toContain("{structured && clientId != null && <ImportWeek clientId={clientId} weekOf={weekOf} />}");
     expect(page).toContain("line(s) were NOT saved:");
-    expect(page).toContain("disabled={!changed || save.isPending || !!formatProblem}");
+    expect(page).toContain('disabled={!canDo("clientFeedback.save") || !changed || save.isPending || !!formatProblem}'); // Batch 67
     expect(read("../client/src/pages/AgentPortal.tsx")).toContain("const parts = parseFeedback(r.feedback);");
     // typing by hand stays possible next to the file; an unrecognised tone is said before saving; any week can be reached
     expect(page).toContain("Or type each agent's feedback in the boxes below and press Save.");

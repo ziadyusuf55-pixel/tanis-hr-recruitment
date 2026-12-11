@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState, useMemo } from "react";
 import { QueryError } from "@/components/QueryError";
 import { trpc } from "@/lib/trpc";
@@ -429,12 +430,12 @@ export default function AllDocuments() {
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setCommentDoc(null)}>Cancel</Button>
-            <Button
+            <Button title={whoCan("documents.review")}
               onClick={() => {
                 if (!commentDoc) return;
                 reviewMutation.mutate({ id: commentDoc.id, status: commentStatus, adminComment: commentText });
               }}
-              disabled={reviewMutation.isPending}
+              disabled={!canDo("documents.review") || reviewMutation.isPending}
             >
               {reviewMutation.isPending ? "Saving..." : "Save"}
             </Button>
@@ -477,7 +478,7 @@ export default function AllDocuments() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setContractDialog(false)}>Cancel</Button>
-            <Button disabled={selectedForContract.length === 0 || markContractMutation.isPending}
+            <Button title={whoCan("documents.markContractSigned")} disabled={!canDo("documents.markContractSigned") || selectedForContract.length === 0 || markContractMutation.isPending}
               onClick={() => markContractMutation.mutate({ traineeCodes: selectedForContract, contractStartDate: contractStart || undefined, contractEndDate: contractEnd || undefined })}>
               {markContractMutation.isPending ? "Saving…" : `Mark ${selectedForContract.length} as Signed`}
             </Button>

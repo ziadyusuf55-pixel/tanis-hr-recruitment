@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import React from "react";
 import { useState } from "react";
 import { etDateKey, etMonthKey, etToInput, etFromInput, fmtEtTime, fmtEtDateTime, fmtEtDate, fmtEtFull, TT_TZ_LABEL } from "@/lib/tz";
@@ -346,7 +347,7 @@ export default function TimeTrackingAdmin() {
                     <input className="w-full h-9 rounded-md border px-2 text-sm bg-background" placeholder="e.g. Forgot to clock in on time" value={shiftEditForm.reason} onChange={e => setShiftEditForm(f => ({ ...f, reason: e.target.value }))} />
                   </div>
                   <div className="flex gap-2">
-                    <Button size="sm" disabled={updateShift.isPending || !shiftEditForm.reason.trim() || !shiftEditForm.clockIn || !shiftEditForm.clockOut} onClick={() => updateShift.mutate({
+                    <Button title={whoCan("timeTracking.updateShift")} size="sm" disabled={!canDo("timeTracking.updateShift") || updateShift.isPending || !shiftEditForm.reason.trim() || !shiftEditForm.clockIn || !shiftEditForm.clockOut} onClick={() => updateShift.mutate({
                       shiftId: shiftEdit.id,
                       clockIn: etFromInput(shiftEditForm.clockIn),
                       clockOut: etFromInput(shiftEditForm.clockOut),
@@ -652,7 +653,7 @@ export default function TimeTrackingAdmin() {
                           {exc.status === "reviewed" ? (
                             <Badge variant="secondary" className="text-xs">Reviewed{exc.reviewedBy ? ` · ${exc.reviewedBy}` : ""}</Badge>
                           ) : (
-                            <Button size="sm" variant="outline" disabled={reviewException.isPending} onClick={() => reviewException.mutate({ id: exc.id })}>
+                            <Button title={whoCan("timeTracking.reviewException")} size="sm" variant="outline" disabled={!canDo("timeTracking.reviewException") || reviewException.isPending} onClick={() => reviewException.mutate({ id: exc.id })}>
                               <CheckCircle2 className="w-3.5 h-3.5 mr-1" /> Mark reviewed
                             </Button>
                           )}
@@ -892,7 +893,7 @@ export default function TimeTrackingAdmin() {
                   <input className="w-full h-9 rounded-md border px-2 text-sm bg-background" value={auxEditForm.note} onChange={e => setAuxEditForm(f => ({ ...f, note: e.target.value }))} />
                 </div>
                 <div className="flex gap-2">
-                  <Button size="sm" disabled={updateAux.isPending || (auxEdit.endTime != null && !auxEditForm.end)} title={auxEdit.endTime != null && !auxEditForm.end ? "A closed AUX needs an end time" : undefined} onClick={() => updateAux.mutate({
+                  <Button size="sm" disabled={!canDo("timeTracking.updateAux") || updateAux.isPending || (auxEdit.endTime != null && !auxEditForm.end)} title={auxEdit.endTime != null && !auxEditForm.end ? "A closed AUX needs an end time" : undefined} onClick={() => updateAux.mutate({
                     id: auxEdit.id,
                     auxType: auxEditForm.auxType as "break",
                     startTime: auxEditForm.start ? etFromInput(auxEditForm.start) : undefined,
@@ -1000,7 +1001,7 @@ export default function TimeTrackingAdmin() {
                                 Edit
                               </Button>
                               <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-red-600" title="Delete this AUX entry"
-                                disabled={deleteAux.isPending}
+                                disabled={!canDo("timeTracking.deleteAux") || deleteAux.isPending}
                                 onClick={() => { if (confirm(`Delete this ${log.auxType.replace(/_/g, " ")} entry for ${log.traineeCode}?`)) deleteAux.mutate({ id: log.id }); }}>
                                 <Trash2 className="w-3.5 h-3.5" />
                               </Button>
@@ -1186,10 +1187,10 @@ export default function TimeTrackingAdmin() {
                   </div>
                 </div>
                 <div className="flex gap-2 mt-2">
-                  <Button size="sm" onClick={() => { if (selectedAgents.size === 0) { toast.error("Select at least one agent"); return; } updateAgentSched.mutate({ traineeCodes: Array.from(selectedAgents), schedule: scheduleForm }); }} disabled={updateAgentSched.isPending || selectedAgents.size === 0}>
+                  <Button title={whoCan("timeTracking.updateAgentSchedule")} size="sm" onClick={() => { if (selectedAgents.size === 0) { toast.error("Select at least one agent"); return; } updateAgentSched.mutate({ traineeCodes: Array.from(selectedAgents), schedule: scheduleForm }); }} disabled={!canDo("timeTracking.updateAgentSchedule") || updateAgentSched.isPending || selectedAgents.size === 0}>
                     {updateAgentSched.isPending ? "Applying…" : "Apply to " + selectedAgents.size + " Agent" + (selectedAgents.size !== 1 ? "s" : "")}
                   </Button>
-                  <Button variant="outline" size="sm" onClick={() => { if (selectedAgents.size === 0) { toast.error("Select at least one agent"); return; } if (confirm("Clear schedule for " + selectedAgents.size + " agent(s)?")) updateAgentSched.mutate({ traineeCodes: Array.from(selectedAgents), schedule: null }); }}>
+                  <Button title={whoCan("timeTracking.updateAgentSchedule")} disabled={!canDo("timeTracking.updateAgentSchedule")} variant="outline" size="sm" onClick={() => { if (selectedAgents.size === 0) { toast.error("Select at least one agent"); return; } if (confirm("Clear schedule for " + selectedAgents.size + " agent(s)?")) updateAgentSched.mutate({ traineeCodes: Array.from(selectedAgents), schedule: null }); }}>
                     Clear Selected
                   </Button>
                 </div>

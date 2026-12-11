@@ -1,3 +1,4 @@
+import { canDo, whoCan, setAccessRole } from "@/lib/access";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { canAccessPath, canSearchEmployees, hasAnyAccess, isFullAccess } from "@/lib/roleTabs";
 import { trpc } from "@/lib/trpc";
@@ -197,6 +198,7 @@ function DashboardLayoutContent({
   setSidebarWidth: (w: number) => void;
 }) {
   const { user, logout } = useAuth();
+  setAccessRole((user as { role?: string } | null)?.role); // Batch 67: buttons know the role before they are drawn
   const [location, setLocation] = useLocation();
   const { state, toggleSidebar } = useSidebar();
   const { isBd } = useBdRole();
@@ -560,14 +562,14 @@ function PortalLockToggle() {
             onChange={e => setMessage(e.target.value)} />
           <div className="flex gap-2">
             {!isLocked && (
-              <button onClick={() => setLock.mutate({ locked: true, message: message || "The agent portal is temporarily locked. Please contact your manager." })}
-                disabled={setLock.isPending}
+              <button title={whoCan("documents.setPortalLock")} onClick={() => setLock.mutate({ locked: true, message: message || "The agent portal is temporarily locked. Please contact your manager." })}
+                disabled={!canDo("documents.setPortalLock") || setLock.isPending}
                 className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-red-600 text-white hover:bg-red-700 disabled:opacity-50">
                 🔒 Lock Now
               </button>
             )}
             {isLocked && (
-              <button onClick={() => setLock.mutate({ locked: false })} disabled={setLock.isPending}
+              <button title={whoCan("documents.setPortalLock")} onClick={() => setLock.mutate({ locked: false })} disabled={!canDo("documents.setPortalLock") || setLock.isPending}
                 className="flex-1 py-1.5 rounded-lg text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 disabled:opacity-50">
                 🔓 Unlock
               </button>

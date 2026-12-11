@@ -2,6 +2,7 @@
  * Batch 47 (owner decision 25 Nov 2026) — Client Feedback: what the client said about each agent in the weekly
  * meeting. Pick the client and the week, write a note per agent. Each agent reads their own in the portal.
  */
+import { canDo, whoCan } from "@/lib/access";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { trpc } from "@/lib/trpc";
@@ -92,7 +93,7 @@ function AgentRow({ clientId, weekOf, agent, structured }: {
       )}
       {formatProblem && <p role="alert" className="text-xs text-amber-800">{formatProblem}</p>}
       <div className="flex flex-wrap items-center gap-3">
-        <Button size="sm" disabled={!changed || save.isPending || !!formatProblem} onClick={() => save.mutate({ clientId, workforceAgentId: agent.id, weekOf, sentiment: tone, feedback: text.trim() })}>
+        <Button title={whoCan("clientFeedback.save")} size="sm" disabled={!canDo("clientFeedback.save") || !changed || save.isPending || !!formatProblem} onClick={() => save.mutate({ clientId, workforceAgentId: agent.id, weekOf, sentiment: tone, feedback: text.trim() })}>
           {save.isPending ? "Saving…" : agent.entry && !text.trim() ? "Remove" : "Save"}
         </Button>
         <button type="button" className="text-xs text-primary hover:underline" onClick={() => setShowHistory(v => !v)}>{showHistory ? "Hide earlier weeks" : "Earlier weeks"}</button>
@@ -219,7 +220,7 @@ function ImportWeek({ clientId, weekOf }: { clientId: number; weekOf: string }) 
           {rows.some(r => r.toneUnknown) && <p role="alert" className="rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">Tone not recognised on {rows.filter(r => r.toneUnknown).length} line(s) ({rows.filter(r => r.toneUnknown).slice(0, 6).map(r => `${r.traineeCode || "?"}: "${r.toneUnknown}"`).join(", ")}). They will be saved as Neutral — write Positive, Neutral or Needs improvement to change that.</p>}
           {rows.length === 0 && <p role="alert" className="text-amber-800">No lines were found. Check the first tab has the columns Code, Tone, Overview, Areas of strength, Areas of improvement.</p>}
           <div className="flex gap-2">
-            <Button size="sm" disabled={rows.length === 0 || load.isPending} onClick={() => { if (window.confirm(`Save ${rows.length} feedback note(s) for the week of ${pretty(weekOf)}? A note already written for the same agent and week is replaced.`)) load.mutate({ clientId, weekOf, rows: rows.map(({ toneUnknown: _t, ...r }) => r) }); }}>{load.isPending ? "Saving…" : `Save ${rows.length} note(s)`}</Button>
+            <Button title={whoCan("clientFeedback.importWeek")} size="sm" disabled={!canDo("clientFeedback.importWeek") || rows.length === 0 || load.isPending} onClick={() => { if (window.confirm(`Save ${rows.length} feedback note(s) for the week of ${pretty(weekOf)}? A note already written for the same agent and week is replaced.`)) load.mutate({ clientId, weekOf, rows: rows.map(({ toneUnknown: _t, ...r }) => r) }); }}>{load.isPending ? "Saving…" : `Save ${rows.length} note(s)`}</Button>
             <Button size="sm" variant="outline" onClick={() => setRows(null)}>Cancel</Button>
           </div>
         </div>

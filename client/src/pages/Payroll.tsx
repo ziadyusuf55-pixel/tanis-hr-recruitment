@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useMemo, useState, useRef } from "react";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { ManualPayrollEntry } from "@/components/ManualPayrollEntry";
@@ -601,7 +602,7 @@ export default function PayrollPage() {
           <p className="text-xs text-muted-foreground">If you upload anyway, each of these salaries is filed under the person the HUB has on that CRDTS — not the one named in the file. Only do that when the Hub is right and the file's alias is just written differently.</p>
           <DialogFooter>
             <Button onClick={() => setAliasMismatch(null)}>Stop — I will fix the CRDTS first</Button>
-            <Button variant="outline" disabled={uploadMutation.isPending} onClick={() => { const vars = aliasMismatch?.vars; setAliasMismatch(null); if (vars) uploadMutation.mutate({ ...(vars as Parameters<typeof uploadMutation.mutate>[0]), allowAliasMismatch: true }); }}>The Hub is right — upload anyway</Button>
+            <Button title={whoCan("payrollV2.uploadPayrollV2")} variant="outline" disabled={!canDo("payrollV2.uploadPayrollV2") || uploadMutation.isPending} onClick={() => { const vars = aliasMismatch?.vars; setAliasMismatch(null); if (vars) uploadMutation.mutate({ ...(vars as Parameters<typeof uploadMutation.mutate>[0]), allowAliasMismatch: true }); }}>The Hub is right — upload anyway</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -627,7 +628,7 @@ export default function PayrollPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setMoveRow(null)}>Cancel</Button>
-            <Button disabled={!moveTo || moveReason.trim().length < 5 || moveMutation.isPending} onClick={() => moveRow && moveMutation.mutate({ id: moveRow.id, traineeCode: moveTo, reason: moveReason.trim() })}>{moveMutation.isPending ? "Moving…" : "Move salary"}</Button>
+            <Button title={whoCan("payrollV2.moveToEmployee")} disabled={!canDo("payrollV2.moveToEmployee") || !moveTo || moveReason.trim().length < 5 || moveMutation.isPending} onClick={() => moveRow && moveMutation.mutate({ id: moveRow.id, traineeCode: moveTo, reason: moveReason.trim() })}>{moveMutation.isPending ? "Moving…" : "Move salary"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -647,8 +648,8 @@ export default function PayrollPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => { setReverseRow(null); setReverseReason(""); }}>Cancel</Button>
-            <Button className="bg-amber-600 hover:bg-amber-700 text-white"
-              disabled={!reverseRow || reverseReason.trim().length < 5 || setStatusMutation.isPending}
+            <Button title={whoCan("payrollV2.setStatus")} className="bg-amber-600 hover:bg-amber-700 text-white"
+              disabled={!canDo("payrollV2.setStatus") || !reverseRow || reverseReason.trim().length < 5 || setStatusMutation.isPending}
               onClick={() => reverseRow && setStatusMutation.mutate({ id: reverseRow.id, status: "pending", reason: reverseReason.trim(), idempotencyKey: idem.keyFor("setStatus", [reverseRow.id, "pending"]) })}>
               Reverse payment
             </Button>
@@ -981,9 +982,9 @@ export default function PayrollPage() {
                                     Reverse
                                   </Button>
                                 ) : (
-                                  <Button variant="ghost" size="sm" className="text-xs h-7 text-emerald-600 hover:text-emerald-700"
+                                  <Button title={whoCan("payrollV2.setStatus")} variant="ghost" size="sm" className="text-xs h-7 text-emerald-600 hover:text-emerald-700"
                                     onClick={() => setStatusMutation.mutate({ id: r.id, status: "paid", idempotencyKey: idem.keyFor("setStatus", [r.id, "paid"]) })}
-                                    disabled={setStatusMutation.isPending}>
+                                    disabled={!canDo("payrollV2.setStatus") || setStatusMutation.isPending}>
                                     Mark Paid
                                   </Button>
                                 )}
@@ -1389,7 +1390,7 @@ export default function PayrollPage() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => { setEditingRow(null); setEditValues({}); }}>Cancel</Button>
-            <Button
+            <Button title={whoCan("payrollV2.updateRecord")}
               onClick={() => {
                 if (editingRow === null) return;
                 // Batch 53 (owner report 29 Nov 2026): send only the editable fields, as text. A hand-entered row has
@@ -1397,7 +1398,7 @@ export default function PayrollPage() {
                 const data = Object.fromEntries(PAYROLL_EDIT_FIELDS.map(k => [k, (editValues as Record<string, unknown>)[k] == null ? "" : String((editValues as Record<string, unknown>)[k])])) as Record<typeof PAYROLL_EDIT_FIELDS[number], string>;
                 updateRecordMutation.mutate({ id: editingRow, lastKnownPaidAt: editingPaidAt ?? undefined, lastKnownRecordUpdatedAt: editingRecordUpdatedAt ?? null, data });
               }}
-              disabled={updateRecordMutation.isPending}
+              disabled={!canDo("payrollV2.updateRecord") || updateRecordMutation.isPending}
             >
               {updateRecordMutation.isPending ? "Saving…" : "Save Changes"}
             </Button>
@@ -1537,9 +1538,9 @@ export default function PayrollPage() {
                   <Button variant="outline" onClick={() => { setParsedRows([]); if (fileInputRef.current) fileInputRef.current.value = ""; }}>
                     Clear
                   </Button>
-                  <Button
+                  <Button title={whoCan("payrollV2.uploadPayrollV2")}
                     onClick={() => uploadMutation.mutate({ month: uploadMonth, columns: parsedColumns, rows: parsedRows as Array<ParsedRow & { baseSalary: number; workingHours: number; totalDeductions: number; netPay: number }> })}
-                    disabled={uploadMutation.isPending}
+                    disabled={!canDo("payrollV2.uploadPayrollV2") || uploadMutation.isPending}
                     className="gap-1.5"
                   >
                     <Upload className="h-3.5 w-3.5" />
@@ -1639,7 +1640,7 @@ function DeletePayrollSection() {
           </p>
           <DialogFooter>
             <Button variant="outline" onClick={() => setConfirmOpen(false)}>Cancel</Button>
-            <Button variant="destructive" onClick={() => deleteForMonthMutation.mutate({ month: deleteMonth })} disabled={deleteForMonthMutation.isPending}>
+            <Button title={whoCan("payrollV2.deleteForMonth")} variant="destructive" onClick={() => deleteForMonthMutation.mutate({ month: deleteMonth })} disabled={!canDo("payrollV2.deleteForMonth") || deleteForMonthMutation.isPending}>
               {deleteForMonthMutation.isPending ? "Deleting..." : "Yes, Delete"}
             </Button>
           </DialogFooter>

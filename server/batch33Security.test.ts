@@ -119,16 +119,16 @@ describe("A02 — page permissions are enforced by the server", () => {
 
   it("the API refuses a finance login whose pages don't include Payroll — reads and writes", async () => {
     const limited = appRouter.createCaller(staff("finance", ["/my-profile"]));
-    await expect(limited.payrollV2.getStatusPage({ month: "2026-11" } as never)).rejects.toMatchObject({ code: "FORBIDDEN", message: MODULE_DENIED_MSG });
-    await expect(limited.adjustments.add({ crdts: "114007", month: "2026-11", type: "bonus", label: "x", amount: 1 })).rejects.toMatchObject({ code: "FORBIDDEN", message: MODULE_DENIED_MSG });
-    await expect(appRouter.createCaller(staff("finance", [])).payrollV2.getStatusPage({ month: "2026-11" } as never)).rejects.toMatchObject({ message: MODULE_DENIED_MSG });
+    await expect(limited.payrollV2.getStatusPage({ month: "2026-11" } as never)).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining(MODULE_DENIED_MSG) });
+    await expect(limited.adjustments.add({ crdts: "114007", month: "2026-11", type: "bonus", label: "x", amount: 1 })).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringContaining(MODULE_DENIED_MSG) });
+    await expect(appRouter.createCaller(staff("finance", [])).payrollV2.getStatusPage({ month: "2026-11" } as never)).rejects.toMatchObject({ message: expect.stringContaining(MODULE_DENIED_MSG) });
     expect(writes).toHaveLength(0);
   });
 
   it("with the page granted, or full access, the same call is not refused by the page rule", async () => {
     for (const permissions of [["/payroll"], ["*"]]) {
       const outcome = await appRouter.createCaller(staff("finance", permissions)).adjustments.getForMonth({ month: "2026-11" }).then(() => "ok", (e: Error) => e.message);
-      expect(outcome).not.toBe(MODULE_DENIED_MSG);
+      expect(String(outcome)).not.toContain(MODULE_DENIED_MSG) /* Batch 67: the refusal now also names the page */;
     }
   });
 
@@ -138,23 +138,23 @@ describe("A02 — page permissions are enforced by the server", () => {
   });
 
   it("owner-only and admin-only procedures follow the same rule", async () => {
-    await expect(appRouter.createCaller(staff("admin", ["/my-profile"])).payrollV2.deleteForMonth({ month: "2026-11" })).rejects.toMatchObject({ message: MODULE_DENIED_MSG });
+    await expect(appRouter.createCaller(staff("admin", ["/my-profile"])).payrollV2.deleteForMonth({ month: "2026-11" })).rejects.toMatchObject({ message: expect.stringContaining(MODULE_DENIED_MSG) });
   });
 
   it("the emergency switch restores menu-only behaviour", async () => {
     process.env.MODULE_PERMISSIONS_ENFORCEMENT = "off";
     const outcome = await appRouter.createCaller(staff("finance", ["/my-profile"])).adjustments.getForMonth({ month: "2026-11" }).then(() => "ok", (e: Error) => e.message);
-    expect(outcome).not.toBe(MODULE_DENIED_MSG);
+    expect(String(outcome)).not.toContain(MODULE_DENIED_MSG) /* Batch 67: the refusal now also names the page */;
   });
 
   it("agent-or-staff procedures: a limited staff login alone is refused; with an agent session the call continues as the agent only", async () => {
     const proc = "campaigns.getOperationPlan";
     expect(moduleAccessAllowed({ role: "finance", permissions: ["/my-profile"] }, proc)).toBe(false);
-    await expect(appRouter.createCaller(staff("finance", ["/my-profile"])).campaigns.getOperationPlan({ campaignId: 3 })).rejects.toMatchObject({ message: MODULE_DENIED_MSG });
+    await expect(appRouter.createCaller(staff("finance", ["/my-profile"])).campaigns.getOperationPlan({ campaignId: 3 })).rejects.toMatchObject({ message: expect.stringContaining(MODULE_DENIED_MSG) });
     tables.set(workforceAgents, []);
     const asAgent = await appRouter.createCaller(staff("finance", ["/my-profile"], { traineeCode: "T-7", candidateId: 7, mustChangePassword: false }))
       .campaigns.getOperationPlan({ campaignId: 3 }).then(() => "ok", (e: Error) => e.message);
-    expect(asAgent).not.toBe(MODULE_DENIED_MSG);
+    expect(String(asAgent)).not.toContain(MODULE_DENIED_MSG) /* Batch 67: the refusal now also names the page */;
   });
 
   it("every staff guard calls the page rule", () => {

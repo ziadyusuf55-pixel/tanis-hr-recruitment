@@ -4,6 +4,7 @@
  *  - for a Quantum employee, picking a violation shows what the deduction and compensation lists say for that
  *    time this month. The person can accept it or change it — nothing is ever applied to payroll by the Hub.
  */
+import { canDo, whoCan } from "@/lib/access";
 import { useEffect, useState } from "react";
 import { toast } from "sonner";
 import { trpc } from "@/lib/trpc";
@@ -122,7 +123,7 @@ export function IssueWarningForm({ traineeCode, onDone, onCancel }: { traineeCod
       </div>
       <div className="flex gap-2 justify-end">
         <button type="button" className="px-4 py-2 rounded-md text-sm border hover:bg-muted/50" onClick={onCancel}>Cancel</button>
-        <button type="button" disabled={!ready || issue.isPending} className="px-4 py-2 rounded-md text-sm font-semibold bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
+        <button title={whoCan("warnings.issue")} type="button" disabled={!canDo("warnings.issue") || !ready || issue.isPending} className="px-4 py-2 rounded-md text-sm font-semibold bg-red-600 text-white hover:bg-red-700 disabled:opacity-50"
           onClick={() => issue.mutate({
             traineeCode, warningType: type, reason: reason.trim(), note: note.trim() || undefined, date,
             ...(violation ? { violation, actionTaken: action.trim(), kpiPct: kpiNumber } : {}),

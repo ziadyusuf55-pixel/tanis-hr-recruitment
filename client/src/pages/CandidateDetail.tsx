@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { trpc } from "@/lib/trpc";
 import { DecisionReasonSelect } from "@/components/DecisionReasonSelect";
 import { decisionProblem, decisionText } from "@shared/decisionReasons";
@@ -1202,7 +1203,7 @@ export default function CandidateDetail() {
                 </div>
               )}
               <div className="flex gap-2 flex-wrap">
-                <Button
+                <Button title={whoCan("agent.generateCredentials")}
                   variant="outline"
                   size="sm"
                   onClick={async () => {
@@ -1211,16 +1212,16 @@ export default function CandidateDetail() {
                     const result = await generateCredentialsMutation.mutateAsync({ candidateId: id, traineeCode: tc2 });
                     setShowGeneratedPassword(result.password);
                   }}
-                  disabled={generateCredentialsMutation.isPending}
+                  disabled={!canDo("agent.generateCredentials") || generateCredentialsMutation.isPending}
                 >
                   Regenerate Password
                 </Button>
-                <Button
+                <Button title={whoCan("agent.resetPassword")}
                   variant="outline"
                   size="sm"
                   className="border-amber-300 text-amber-700 hover:bg-amber-50"
                   onClick={() => resetPasswordMutation.mutate({ candidateId: id })}
-                  disabled={resetPasswordMutation.isPending}
+                  disabled={!canDo("agent.resetPassword") || resetPasswordMutation.isPending}
                 >
                   {resetPasswordMutation.isPending ? "Resetting..." : "Reset Password (Temp)"}
                 </Button>
@@ -1232,7 +1233,7 @@ export default function CandidateDetail() {
               {!(candidate as Record<string, unknown>)?.traineeCode && (
                 <p className="text-xs text-amber-600">⚠ Assign a Trainee ID first before generating credentials.</p>
               )}
-              <Button
+              <Button title={whoCan("agent.generateCredentials")}
                 size="sm"
                 onClick={async () => {
                   const tc = (candidate as Record<string, unknown>)?.traineeCode as string | null;
@@ -1240,7 +1241,7 @@ export default function CandidateDetail() {
                   const result = await generateCredentialsMutation.mutateAsync({ candidateId: id, traineeCode: tc });
                   setShowGeneratedPassword(result.password);
                 }}
-                disabled={generateCredentialsMutation.isPending}
+                disabled={!canDo("agent.generateCredentials") || generateCredentialsMutation.isPending}
                 className="text-white"
                 style={{ background: "oklch(0.32 0.18 28)" }}
               >
@@ -1287,7 +1288,7 @@ export default function CandidateDetail() {
                 <div key={rec.id as number} className="p-4 border border-border rounded-lg space-y-3">
                   <div className="flex items-center justify-between">
                     <span className="font-semibold text-sm">{rec.period as string}</span>
-                    <Button size="sm" variant="ghost" className="h-7 w-7 p-0 text-destructive hover:text-destructive" onClick={() => deletePerformanceMutation.mutate({ id: rec.id as number })}>
+                    <Button title={whoCan("agent.deletePerformance")} disabled={!canDo("agent.deletePerformance")} size="sm" variant="ghost" className="h-7 w-7 p-0 text-destructive hover:text-destructive" onClick={() => deletePerformanceMutation.mutate({ id: rec.id as number })}>
                       <Trash2 className="h-3.5 w-3.5" />
                     </Button>
                   </div>
@@ -1611,7 +1612,7 @@ export default function CandidateDetail() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setPerfDialogOpen(false)}>Cancel</Button>
-            <Button
+            <Button title={whoCan("agent.upsertPerformance")}
               onClick={() => {
                 if (!perfForm.period.trim()) { toast.error("Period is required"); return; }
                 upsertPerformanceMutation.mutate({
@@ -1626,7 +1627,7 @@ export default function CandidateDetail() {
                   notes: perfForm.notes.trim() || null,
                 });
               }}
-              disabled={upsertPerformanceMutation.isPending}
+              disabled={!canDo("agent.upsertPerformance") || upsertPerformanceMutation.isPending}
             >
               {upsertPerformanceMutation.isPending ? "Saving..." : "Save Record"}
             </Button>
@@ -1645,9 +1646,9 @@ export default function CandidateDetail() {
           </p>
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleteConfirm(false)}>Cancel</Button>
-            <Button
+            <Button title={whoCan("candidates.delete")}
               variant="destructive"
-              disabled={deleteCandidate.isPending}
+              disabled={!canDo("candidates.delete") || deleteCandidate.isPending}
               onClick={() => deleteCandidate.mutate({ id })}
             >
               {deleteCandidate.isPending ? "Deleting..." : "Delete"}

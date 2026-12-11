@@ -42,7 +42,8 @@ describe("UI-only fixes", () => {
   });
   it("team leads see schedule-change requests but can't decide them; the week is shown (OPS-12)", () => {
     const src = read("client/src/pages/Requests.tsx");
-    expect(src).toMatch(/canDecide = .*!== "team_lead"/);
+    // Batch 67 (owner decision 11 Dec 2026): team leads now decide swaps too; the button follows the server's rule.
+    expect(src).toContain('const canDecide = canDo("scheduleChange.managerApprove");');
     expect(src).toContain("{canDecide && ");
     expect(src).toContain("Week of ");
   });

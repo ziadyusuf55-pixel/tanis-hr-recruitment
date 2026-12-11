@@ -1,4 +1,5 @@
 // Clients.tsx — Client management page (list, create, edit)
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -197,7 +198,7 @@ export default function Clients() {
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setDeleting(null)}>Cancel</Button>
-            <Button variant="destructive" disabled={deleteMut.isPending} onClick={() => deleting && deleteMut.mutate({ id: deleting.id })}>
+            <Button title={whoCan("clients.delete")} variant="destructive" disabled={!canDo("clients.delete") || deleteMut.isPending} onClick={() => deleting && deleteMut.mutate({ id: deleting.id })}>
               {deleteMut.isPending ? "Deleting…" : "Delete client"}
             </Button>
           </DialogFooter>
@@ -232,8 +233,8 @@ export default function Clients() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowCreate(false)}>Cancel</Button>
-            <Button
-              disabled={!form.name || !form.shortCode || createMut.isPending}
+            <Button title={whoCan("clients.create")}
+              disabled={!canDo("clients.create") || !form.name || !form.shortCode || createMut.isPending}
               onClick={() => createMut.mutate(form)}>
               {createMut.isPending ? "Saving…" : "Create Client"}
             </Button>
@@ -284,8 +285,8 @@ export default function Clients() {
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setEditing(null)}>Cancel</Button>
-              <Button
-                disabled={!form.name || !form.shortCode || updateMut.isPending}
+              <Button title={whoCan("clients.update")}
+                disabled={!canDo("clients.update") || !form.name || !form.shortCode || updateMut.isPending}
                 onClick={() => updateMut.mutate({ id: editing.id, ...form, isActive: editing.isActive, timeTrackingEnabled: !!editing.timeTrackingEnabled, positionBased: !!editing.positionBased })}>
                 {updateMut.isPending ? "Saving…" : "Save Changes"}
               </Button>

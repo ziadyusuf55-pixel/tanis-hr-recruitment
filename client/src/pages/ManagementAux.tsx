@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Card, CardContent } from "@/components/ui/card";
@@ -95,16 +96,16 @@ export default function ManagementAux() {
 
               <div className="flex flex-wrap gap-2">
                 {!a.clockedIn && (
-                  <Button size="sm" className="text-white h-8" style={{ background: "#059669" }}
-                    disabled={clockIn.isPending}
+                  <Button title={whoCan("timeTracking.mgmtAuxClockIn")} size="sm" className="text-white h-8" style={{ background: "#059669" }}
+                    disabled={!canDo("timeTracking.mgmtAuxClockIn") || clockIn.isPending}
                     onClick={() => clockIn.mutate({ traineeCode: a.traineeCode })}>
                     <Play className="w-3.5 h-3.5 mr-1" /> Clock In
                   </Button>
                 )}
                 {a.clockedIn && !a.onBreak && (
                   <>
-                    <Button size="sm" variant="destructive" className="h-8"
-                      disabled={clockOut.isPending}
+                    <Button title={whoCan("timeTracking.mgmtAuxClockOut")} size="sm" variant="destructive" className="h-8"
+                      disabled={!canDo("timeTracking.mgmtAuxClockOut") || clockOut.isPending}
                       onClick={() => clockOut.mutate({ traineeCode: a.traineeCode })}>
                       <Square className="w-3.5 h-3.5 mr-1" /> Clock Out
                     </Button>
@@ -118,8 +119,8 @@ export default function ManagementAux() {
                         <option value="prayer">Prayer</option>
                         <option value="other">Other</option>
                       </select>
-                      <Button size="sm" variant="outline" className="h-8"
-                        disabled={startBreak.isPending}
+                      <Button title={whoCan("timeTracking.mgmtAuxStartBreak")} size="sm" variant="outline" className="h-8"
+                        disabled={!canDo("timeTracking.mgmtAuxStartBreak") || startBreak.isPending}
                         onClick={() => startBreak.mutate({ traineeCode: a.traineeCode, auxType: (breakType[a.traineeCode] ?? "break") as "break" | "meeting" | "coaching" | "prayer" | "other" })}>
                         <Coffee className="w-3.5 h-3.5 mr-1" /> Start
                       </Button>
@@ -127,8 +128,8 @@ export default function ManagementAux() {
                   </>
                 )}
                 {a.onBreak && (
-                  <Button size="sm" className="text-white h-8" style={{ background: BRAND }}
-                    disabled={endBreak.isPending}
+                  <Button title={whoCan("timeTracking.mgmtAuxEndBreak")} size="sm" className="text-white h-8" style={{ background: BRAND }}
+                    disabled={!canDo("timeTracking.mgmtAuxEndBreak") || endBreak.isPending}
                     onClick={() => endBreak.mutate({ traineeCode: a.traineeCode })}>
                     End Break {a.breakStartTime ? `(${fmtDur(Date.now() - a.breakStartTime)})` : ""}
                   </Button>

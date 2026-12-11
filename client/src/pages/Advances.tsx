@@ -1,5 +1,6 @@
 // Advances.tsx — HR view for salary advances (سلفة)
 // Agents who borrow money from the company; deducted from payroll.
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -127,7 +128,7 @@ export default function Advances() {
                     onClick={() => { setDeductCycle(""); setShowDeduct(a); }}>
                     <CheckCircle2 className="w-3.5 h-3.5" /> Mark deducted
                   </Button>
-                  <Button size="sm" variant="ghost" className="text-red-500 hover:text-red-700"
+                  <Button title={whoCan("advances.cancel")} disabled={!canDo("advances.cancel")} size="sm" variant="ghost" className="text-red-500 hover:text-red-700"
                     onClick={() => { if (confirm(`Cancel advance of ${parseFloat(a.amountEgp).toLocaleString()} EGP for ${agentName(a)}?`)) cancelMut.mutate({ id: a.id }); }}>
                     <XCircle className="w-3.5 h-3.5" />
                   </Button>
@@ -216,8 +217,8 @@ export default function Advances() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setShowCreate(false)}>Cancel</Button>
-            <Button
-              disabled={!form.traineeCode || !form.amountEgp || !form.issuedDate || createMut.isPending}
+            <Button title={whoCan("advances.create")}
+              disabled={!canDo("advances.create") || !form.traineeCode || !form.amountEgp || !form.issuedDate || createMut.isPending}
               onClick={() => createMut.mutate({
                 traineeCode: form.traineeCode.trim(),
                 amountEgp:   form.amountEgp,
@@ -254,8 +255,8 @@ export default function Advances() {
             </div>
             <DialogFooter>
               <Button variant="outline" onClick={() => setShowDeduct(null)}>Cancel</Button>
-              <Button
-                disabled={!/^\d{4}-\d{2}$/.test(deductCycle) || deductMut.isPending}
+              <Button title={whoCan("advances.deduct")}
+                disabled={!canDo("advances.deduct") || !/^\d{4}-\d{2}$/.test(deductCycle) || deductMut.isPending}
                 onClick={() => deductMut.mutate({ id: showDeduct.id, deductCycle })}>
                 {deductMut.isPending ? "Saving…" : "Mark as deducted"}
               </Button>

@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { QueryError } from "@/components/QueryError";
 import { trpc } from "@/lib/trpc";
@@ -144,11 +145,11 @@ export default function LeaveManagement() {
                       </select>
                     </td>
                     <td className="px-3 py-2 text-right space-x-1.5 whitespace-nowrap">
-                      <Button size="sm" className="text-white h-7" style={{ background: "#059669" }}
+                      <Button title={whoCan("leave.decide")} size="sm" className="text-white h-7" style={{ background: "#059669" }}
                         onClick={() => { const t = types[r.id]; if (!t) return toast.error("Pick the leave type first"); decide.mutate({ id: r.id, status: "approved", leaveType: t }); }}
-                        disabled={decide.isPending}><Check className="w-3.5 h-3.5" /></Button>
-                      <Button size="sm" variant="outline" className="h-7 text-red-600 border-red-200"
-                        onClick={() => decide.mutate({ id: r.id, status: "rejected" })} disabled={decide.isPending}><X className="w-3.5 h-3.5" /></Button>
+                        disabled={!canDo("leave.decide") || decide.isPending}><Check className="w-3.5 h-3.5" /></Button>
+                      <Button title={whoCan("leave.decide")} size="sm" variant="outline" className="h-7 text-red-600 border-red-200"
+                        onClick={() => decide.mutate({ id: r.id, status: "rejected" })} disabled={!canDo("leave.decide") || decide.isPending}><X className="w-3.5 h-3.5" /></Button>
                     </td>
                   </tr>
                 ))}
@@ -167,7 +168,7 @@ export default function LeaveManagement() {
                     <span className="font-medium">{agentName(r.traineeCode, (r as Record<string,unknown>).requesterName as string | null)}</span> {r.startDate} → {r.endDate} ({r.days}d)
                     {r.leaveType && <span className="text-muted-foreground">· {r.leaveType === "casual" ? "عارضة" : r.leaveType === "annual" ? "اعتيادية" : "بدون أجر"}</span>}
                     {r.status === "approved" && (
-                      <button type="button" className="ml-auto text-[11px] text-red-600 hover:underline disabled:opacity-50" disabled={cancelLeave.isPending}
+                      <button title={whoCan("leave.cancel")} type="button" className="ml-auto text-[11px] text-red-600 hover:underline disabled:opacity-50" disabled={!canDo("leave.cancel") || cancelLeave.isPending}
                         onClick={() => { if (window.confirm(`Cancel this approved leave (${r.startDate} → ${r.endDate})? Casual/annual days go back to the balance.`)) cancelLeave.mutate({ id: r.id }); }}>
                         Cancel leave
                       </button>
@@ -245,7 +246,7 @@ export default function LeaveManagement() {
           </div>
           <DialogFooter>
             <Button variant="outline" onClick={() => setMassOpen(false)}>Cancel</Button>
-            <Button onClick={() => { const c = Number(mass.casual || 0), a = Number(mass.annual || 0); if (c <= 0 && a <= 0) return toast.error("Enter at least one number"); massAdd.mutate({ casual: c, annual: a }); }} disabled={massAdd.isPending} style={{ background: BRAND }} className="text-white">{massAdd.isPending ? "Adding…" : "Add to all agents"}</Button>
+            <Button title={whoCan("leave.massAdd")} onClick={() => { const c = Number(mass.casual || 0), a = Number(mass.annual || 0); if (c <= 0 && a <= 0) return toast.error("Enter at least one number"); massAdd.mutate({ casual: c, annual: a }); }} disabled={!canDo("leave.massAdd") || massAdd.isPending} style={{ background: BRAND }} className="text-white">{massAdd.isPending ? "Adding…" : "Add to all agents"}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -306,7 +307,7 @@ function OldStaffBalances() {
                   <Input type="number" min={0} max={r.old?.casualUsed ?? 0} className="h-8 w-24" value={typed.casual} onChange={e => setDays(d => ({ ...d, [key]: { ...typed, casual: e.target.value } }))} /></label>
                 <label className="space-y-1"><span className="block text-muted-foreground">{t("Annual used")}</span>
                   <Input type="number" min={0} max={r.old?.annualUsed ?? 0} className="h-8 w-24" value={typed.annual} onChange={e => setDays(d => ({ ...d, [key]: { ...typed, annual: e.target.value } }))} /></label>
-                <Button size="sm" disabled={merge.isPending || needsTarget} onClick={() => {
+                <Button title={whoCan("leave.mergeStaffBalance")} size="sm" disabled={!canDo("leave.mergeStaffBalance") || merge.isPending || needsTarget} onClick={() => {
                   const casual = Math.max(0, Math.floor(Number(typed.casual) || 0)), annual = Math.max(0, Math.floor(Number(typed.annual) || 0));
                   if (!window.confirm(`Add ${casual} casual and ${annual} annual used day(s) to ${r.employeeCode} for ${r.year}, clear the old balance, and move ${r.requests} request(s)?`)) return;
                   merge.mutate({ staffCode: r.staffCode, year: r.year, addCasualUsed: casual, addAnnualUsed: annual });
@@ -354,11 +355,11 @@ function StaffLeaveSection() {
               <option value="casual">Casual</option>
               <option value="annual">Annual</option>
             </select>
-            <button onClick={() => { if (!types[Number(r.id)]) return toast.error("Select leave type first"); decide.mutate({ id: Number(r.id), status: "approved", leaveType: types[Number(r.id)] }); }}
+            <button title={whoCan("leave.decide")} disabled={!canDo("leave.decide")} onClick={() => { if (!types[Number(r.id)]) return toast.error("Select leave type first"); decide.mutate({ id: Number(r.id), status: "approved", leaveType: types[Number(r.id)] }); }}
               className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-100 text-emerald-700 hover:bg-emerald-200">
               <Check className="w-3 h-3" /> Approve
             </button>
-            <button onClick={() => decide.mutate({ id: Number(r.id), status: "rejected" })}
+            <button title={whoCan("leave.decide")} disabled={!canDo("leave.decide")} onClick={() => decide.mutate({ id: Number(r.id), status: "rejected" })}
               className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-medium bg-red-100 text-red-700 hover:bg-red-200">
               <X className="w-3 h-3" /> Reject
             </button>
@@ -453,7 +454,7 @@ function LeavePolicySection() {
           </div>
         )}
         <div className="flex justify-end">
-          <Button onClick={() => savePolicy.mutate({ clientId: selectedClient, ...form })} disabled={savePolicy.isPending}
+          <Button title={whoCan("leave.setPolicy")} onClick={() => savePolicy.mutate({ clientId: selectedClient, ...form })} disabled={!canDo("leave.setPolicy") || savePolicy.isPending}
             style={{ background: "#FF6A13" }} className="text-white">{savePolicy.isPending ? "Saving…" : "Save Policy"}</Button>
         </div>
       </CardContent></Card>
@@ -468,7 +469,7 @@ function LeavePolicySection() {
             <input type="checkbox" checked={overwrite} onChange={e => setOverwrite(e.target.checked)} className="rounded" />
             Overwrite existing balances
           </label>
-          <Button className="mt-4" variant="outline" disabled={seedBals.isPending}
+          <Button title={whoCan("leave.seedBalances")} className="mt-4" variant="outline" disabled={!canDo("leave.seedBalances") || seedBals.isPending}
             onClick={() => seedBals.mutate({ clientId: selectedClient ?? undefined, year: Number(seedYear), overwriteExisting: overwrite })}>
             {seedBals.isPending ? "Seeding…" : "Seed Balances"}
           </Button>
@@ -539,7 +540,7 @@ function CarryOverSection() {
                       <div className="flex items-center gap-2">
                         <Input aria-label={`Days to carry for ${r.fullName || r.traineeCode}`} type="number" min={0} max={r.limit} step={1} className="w-20 h-8" disabled={!r.policyAllows && r.approved == null}
                           value={value} onChange={(e) => setDraft(d => ({ ...d, [r.traineeCode]: e.target.value }))} />
-                        <Button size="sm" disabled={!valid || approve.isPending} onClick={() => approve.mutate({ traineeCode: r.traineeCode, fromYear, days })}>
+                        <Button title={whoCan("leave.approveCarryOver")} size="sm" disabled={!canDo("leave.approveCarryOver") || !valid || approve.isPending} onClick={() => approve.mutate({ traineeCode: r.traineeCode, fromYear, days })}>
                           {r.approved != null ? "Change" : "Approve"}
                         </Button>
                       </div>

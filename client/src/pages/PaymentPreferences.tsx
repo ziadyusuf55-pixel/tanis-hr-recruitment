@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState, useMemo } from "react";
 import { trpc } from "@/lib/trpc";
 import DashboardLayout from "@/components/DashboardLayout";
@@ -310,12 +311,12 @@ export default function PaymentPreferences() {
           )}
           <DialogFooter>
             <Button variant="outline" onClick={() => setCommentMethod(null)}>Cancel</Button>
-            <Button
+            <Button title={whoCan("paymentMethods.addComment")}
               onClick={() => {
                 if (!commentMethod) return;
                 addCommentMutation.mutate({ id: commentMethod.id, comment: commentText });
               }}
-              disabled={addCommentMutation.isPending}
+              disabled={!canDo("paymentMethods.addComment") || addCommentMutation.isPending}
             >
               {addCommentMutation.isPending ? "Saving..." : "Save Note"}
             </Button>

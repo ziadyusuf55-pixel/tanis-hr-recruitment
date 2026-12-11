@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { useState, useMemo, useEffect, useRef } from "react";
 import { QueryError } from "@/components/QueryError";
@@ -481,9 +482,9 @@ export default function Requests() {
                     className="h-9 px-3 rounded-md border text-sm bg-background"
                   />
                 </div>
-                <Button
+                <Button title={whoCan("separation.approveResignation")}
                   className="bg-red-600 hover:bg-red-700 text-white gap-1.5"
-                  disabled={approveResignation.isPending || !lastWorkingDay}
+                  disabled={!canDo("separation.approveResignation") || approveResignation.isPending || !lastWorkingDay}
                   onClick={() => {
                     if (selected) approveResignation.mutate({ requestId: selected.id, agentCode: selected.traineeCode, adminReply: replyText.trim() || undefined, adminLastWorkingDay: lastWorkingDay || undefined });
                   }}
@@ -542,7 +543,9 @@ function ScheduleChangeApprovals() {
   const utils = trpc.useUtils();
   // Batch 10 (OPS-06): team leads can see swaps but the server doesn't let them decide — don't offer the buttons.
   const { user } = useAuth();
-  const canDecide = (user as { role?: string } | null)?.role !== "team_lead";
+  // Batch 67 (owner decision 11 Dec 2026): team leads approve schedule swaps too — the button follows the server's rule.
+  void user;
+  const canDecide = canDo("scheduleChange.managerApprove");
   // Monday of the current week (Cairo) — to flag swaps whose week has already passed (OPS-11).
   const thisMonday = (() => {
     const f = new Intl.DateTimeFormat("en-CA", { timeZone: "Africa/Cairo", year: "numeric", month: "2-digit", day: "2-digit" });
@@ -628,20 +631,20 @@ function ScheduleChangeApprovals() {
               </p>
             )}
             {canDecide && <div className="flex gap-2 pt-1">
-              <Button
+              <Button title={whoCan("scheduleChange.managerApprove")}
                 size="sm"
                 onClick={() => managerApprove.mutate({ id: r.id, approve: true })}
-                disabled={managerApprove.isPending}
+                disabled={!canDo("scheduleChange.managerApprove") || managerApprove.isPending}
                 className="text-white text-xs h-7"
                 style={{ background: BRAND }}
               >
                 Approve
               </Button>
-              <Button
+              <Button title={whoCan("scheduleChange.managerApprove")}
                 size="sm"
                 variant="outline"
                 onClick={() => managerReject.mutate({ id: r.id, approve: false })}
-                disabled={managerReject.isPending}
+                disabled={!canDo("scheduleChange.managerApprove") || managerReject.isPending}
                 className="text-xs h-7 text-red-600 border-red-200 hover:bg-red-50"
               >
                 Reject

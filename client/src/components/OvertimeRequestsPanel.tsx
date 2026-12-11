@@ -1,3 +1,4 @@
+import { canDo, whoCan } from "@/lib/access";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
@@ -48,6 +49,12 @@ export function OvertimeRequestsPanel() {
       <p className="text-xs text-muted-foreground">An employee asks from their portal (Requests) to work on one of their days off. Only their team lead approves or refuses. Once approved, that day shows as a <b>working day</b> on the operation plan. Overtime is <b>not</b> added to pay by the Hub — whoever prepares pay adds it from this list.</p>
       {!data.ready && <p role="alert" className="text-xs rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">Overtime requests are not switched on in the database yet (table overtime_requests). Ask the owner to run the Batch 63 statement.</p>}
       {data.ready && !data.canDecide && <p className="text-xs rounded-md border px-2 py-1.5 bg-muted/30">You can read this list. Approving and refusing is for the employee's team lead.</p>}
+      {/* Batch 67 (owner report: "my team lead sees nothing to approve"): the reason is always on screen */}
+      {data.scope && !data.scope.linked && <p role="alert" data-testid="ot-not-linked" className="text-xs rounded-md border border-red-300 bg-red-50 px-2 py-1.5 text-red-900">Your login is not linked to an employee record, so the Hub cannot tell which team is yours and shows you nothing. Ask HR or the owner to link it (Settings → Management).</p>}
+      {data.scope && data.scope.linked && data.scope.teamSize === 0 && <p role="alert" data-testid="ot-no-team" className="text-xs rounded-md border border-red-300 bg-red-50 px-2 py-1.5 text-red-900">No employee has you ({data.scope.names.join(" / ")}) as their team lead, so there is nothing for you to approve. The “Team lead” box on each employee's record must hold your name.</p>}
+      {data.scope && data.scope.linked && data.scope.teamSize > 0 && <p className="text-xs text-muted-foreground">You see the requests of your team: {data.scope.teamSize} employee{data.scope.teamSize === 1 ? "" : "s"} have {data.scope.names.join(" / ")} as team lead.</p>}
+      {data.scope && (data.scope.waitingOtherTeams > 0 || data.scope.waitingNoTeamLead > 0) && <p role="alert" className="text-xs rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">Not shown to you: {data.scope.waitingOtherTeams} waiting request(s) of other teams{data.scope.waitingNoTeamLead > 0 ? `, and ${data.scope.waitingNoTeamLead} from employees with NO team lead set (only the owner can approve those)` : ""}.</p>}
+      {data.noTeamLead.length > 0 && <p role="alert" className="text-xs rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">Waiting with no team lead on record, so only the owner can approve: {data.noTeamLead.slice(0, 10).join(", ")}{data.noTeamLead.length > 10 ? " …" : ""}. Set their team lead in Operations.</p>}
       {approvedByMonth.size > 0 && <p className="text-xs">Approved overtime days by month: {Array.from(approvedByMonth.entries()).sort().reverse().slice(0, 4).map(([m, n]) => `${m}: ${n} day${n === 1 ? "" : "s"}`).join(" · ")}</p>}
       {data.ready && rows.length === 0 && <p className="text-xs text-muted-foreground">Nothing {show === "all" ? "yet" : show}.</p>}
       {rows.length > 0 && (
@@ -65,12 +72,12 @@ export function OvertimeRequestsPanel() {
                     {data.canDecide && (r.status === "pending" || r.status === "approved") && (noteFor?.id === r.id ? (
                       <span className="flex gap-1 justify-end">
                         <input aria-label="Reason" className="h-7 rounded-md border px-2 text-xs bg-background w-44" placeholder="Why? (the employee reads it)" value={note} onChange={e => setNote(e.target.value)} />
-                        <Button size="sm" variant="destructive" className="h-7 text-xs" disabled={!note.trim() || decide.isPending} onClick={() => decide.mutate({ id: r.id, decision: noteFor.decision, note })}>{noteFor.decision === "rejected" ? "Refuse" : "Withdraw"}</Button>
+                        <Button title={whoCan("overtimeRequests.decide")} size="sm" variant="destructive" className="h-7 text-xs" disabled={!canDo("overtimeRequests.decide") || !note.trim() || decide.isPending} onClick={() => decide.mutate({ id: r.id, decision: noteFor.decision, note })}>{noteFor.decision === "rejected" ? "Refuse" : "Withdraw"}</Button>
                         <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { setNoteFor(null); setNote(""); }}>Back</Button>
                       </span>
                     ) : r.status === "pending" ? (
                       <span className="flex gap-1 justify-end">
-                        <Button size="sm" className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white" disabled={decide.isPending} onClick={() => decide.mutate({ id: r.id, decision: "approved" })}>Approve</Button>
+                        <Button title={whoCan("overtimeRequests.decide")} size="sm" className="h-7 text-xs bg-emerald-600 hover:bg-emerald-700 text-white" disabled={!canDo("overtimeRequests.decide") || decide.isPending} onClick={() => decide.mutate({ id: r.id, decision: "approved" })}>Approve</Button>
                         <Button size="sm" variant="outline" className="h-7 text-xs" onClick={() => { setNoteFor({ id: r.id, decision: "rejected" }); setNote(""); }}>Refuse</Button>
                       </span>
                     ) : (
