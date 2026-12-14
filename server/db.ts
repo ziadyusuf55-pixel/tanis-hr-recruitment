@@ -2479,15 +2479,20 @@ export async function upsertPaymentMethod(data: {
   const db = await getDb();
   if (!db) return;
   const { agentPaymentMethods } = await import("../drizzle/schema");
+  // Batch 69 (CTO re-audit 14 Dec 2026, finding 06): a method is a wallet OR a bank account. The columns of the other
+  // kind are written as NULL — leaving them out of the statement kept the old number in the row after a switch.
+  const other = data.type === "wallet"
+    ? { bankName: null, bankAccountOrPhone: null, bankFullName: null }
+    : { walletProvider: null, walletPhone: null, walletName: null };
   if (data.id) {
     const { id, ...rest } = data;
     // Owner check: the row must already belong to this traineeCode (prevents overwriting another agent's bank details).
-    const r = await db.update(agentPaymentMethods).set(rest)
+    const r = await db.update(agentPaymentMethods).set({ ...rest, ...other })
       .where(and(eq(agentPaymentMethods.id, id), eq(agentPaymentMethods.traineeCode, data.traineeCode)));
     const affected = (r as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
     if (affected === 0) throw new TRPCError({ code: "FORBIDDEN", message: "Payment method not found for this agent" });
   } else {
-    await db.insert(agentPaymentMethods).values(data);
+    await db.insert(agentPaymentMethods).values({ ...data, ...other });
   }
 }
 
@@ -2495,11 +2500,16 @@ export async function setPaymentMethodPreferred(id: number, traineeCode: string)
   const db = await getDb();
   if (!db) return;
   const { agentPaymentMethods } = await import("../drizzle/schema");
-  // Unset all preferred for this agent, then set the chosen one — only if it is theirs.
-  await db.update(agentPaymentMethods).set({ isPreferred: false })
-    .where(eq(agentPaymentMethods.traineeCode, traineeCode));
-  await db.update(agentPaymentMethods).set({ isPreferred: true })
-    .where(and(eq(agentPaymentMethods.id, id), eq(agentPaymentMethods.traineeCode, traineeCode)));
+  // Batch 69 (CTO re-audit 14 Dec 2026, finding 05): this used to clear every "preferred" and then set one, as two
+  // separate writes — an interruption left NONE, two people at once could leave TWO. Now the person's methods are
+  // locked, the chosen one is checked to be theirs, and ONE statement sets every row to "is this the chosen one?".
+  await db.transaction(async (tx) => {
+    const mine = await tx.select({ id: agentPaymentMethods.id, traineeCode: agentPaymentMethods.traineeCode }).from(agentPaymentMethods)
+      .where(eq(agentPaymentMethods.traineeCode, traineeCode)).for("update");
+    if (!mine.some(m => m.id === id && m.traineeCode === traineeCode)) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found for this person — nothing was changed." });
+    await tx.update(agentPaymentMethods).set({ isPreferred: sql`${agentPaymentMethods.id} = ${id}` as unknown as boolean })
+      .where(eq(agentPaymentMethods.traineeCode, traineeCode));
+  });
 }
 
 export async function addPaymentMethodComment(id: number, comment: string) {

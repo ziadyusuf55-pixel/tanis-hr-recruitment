@@ -2150,57 +2150,74 @@ export async function applyAgentRequestDecision(opts: {
   // on record and is not counted against the person. Taking the approval back takes the excuse back.
   const attendanceType = req.type === "late_arrival" || req.type === "early_departure";
   const attendanceNotes: string[] = [];
+  let attendanceStatusSaved = false;
   if (db && attendanceType && opts.status !== req.status) {
     // Nobody decides their own request (the same rule as leave and overtime).
     await assertNotOwnRecord(opts.actor, req.traineeCode, "decide your own attendance request");
     const { attendanceExceptions } = await import("../drizzle/schema");
     const { eq, and } = await import("drizzle-orm");
     const { excusedNote, excusedByRequest, withoutExcuse, attendanceMinutes } = await import("@shared/attendanceExcuse");
+    // Batch 69 (CTO re-audit 14 Dec 2026, finding 04): the excuse and the request's status are ONE change. The request
+    // row is locked, every affected day and the status are written in the same transaction, and nothing outside it
+    // (audit entry, notification) happens until it has committed. A failure leaves neither half behind.
     const dates = attendanceDatesOf(req);
     const exceptionType = req.type === "late_arrival" ? "late" : "early_departure";
-    if (opts.status === "resolved") {
-      const sched = req.message.match(/Scheduled (\d{2}:\d{2})/)?.[1] ?? null;
-      const actual = req.message.match(/Actual (\d{2}:\d{2})/)?.[1] ?? null;
-      const minutes = attendanceMinutes(req.type as "late_arrival" | "early_departure", sched, actual);
-      if (minutes === null) attendanceNotes.push("The request has no usable times, so the excused record carries no minutes.");
-      const agent = dates.length ? await getWorkforceAgentByCode(req.traineeCode) : null;
-      const text = `${req.subject}${opts.adminReply ? ` — ${opts.adminReply}` : ""}`;
-      // One record per requested date. If the day already has a record (seen by time tracking, or typed by staff)
-      // THAT record becomes excused — the approval is about the lateness, whoever wrote it down first.
-      for (const date of dates) {
-        const [existing] = await db.select().from(attendanceExceptions)
-          .where(and(eq(attendanceExceptions.traineeCode, req.traineeCode), eq(attendanceExceptions.date, date), eq(attendanceExceptions.exceptionType, exceptionType))).limit(1);
-        if (existing) {
-          await db.update(attendanceExceptions).set({ note: excusedNote(req.id, existing.note ? `${withoutExcuse(existing.note)} · ${text}` : text), status: "reviewed", reviewedBy: opts.decidedBy,
-            scheduledTime: existing.scheduledTime ?? sched, actualTime: existing.actualTime ?? actual, minutesLate: existing.minutesLate ?? minutes }).where(eq(attendanceExceptions.id, existing.id));
-          continue;
+    const { agentRequests } = await import("../drizzle/schema");
+    await db.transaction(async (tx) => {
+      const [locked] = await tx.select().from(agentRequests).where(eq(agentRequests.id, req.id)).for("update").limit(1);
+      if (!locked) throw new TRPCError({ code: "NOT_FOUND", message: "Request not found" });
+      if (locked.status !== req.status) throw new TRPCError({ code: "CONFLICT", message: `This request was changed to "${locked.status}" a moment ago by someone else. Refresh and look again.` });
+      if (opts.status === "resolved") {
+        const sched = req.message.match(/Scheduled (\d{2}:\d{2})/)?.[1] ?? null;
+        const actual = req.message.match(/Actual (\d{2}:\d{2})/)?.[1] ?? null;
+        const minutes = attendanceMinutes(req.type as "late_arrival" | "early_departure", sched, actual);
+        if (minutes === null) attendanceNotes.push("The request has no usable times, so the excused record carries no minutes.");
+        const agent = dates.length ? await getWorkforceAgentByCode(req.traineeCode) : null;
+        const text = `${req.subject}${opts.adminReply ? ` — ${opts.adminReply}` : ""}`;
+        // One record per requested date. If the day already has a record (seen by time tracking, or typed by staff)
+        // THAT record becomes excused — the approval is about the lateness, whoever wrote it down first.
+        for (const date of dates) {
+          const [existing] = await tx.select().from(attendanceExceptions)
+            .where(and(eq(attendanceExceptions.traineeCode, req.traineeCode), eq(attendanceExceptions.date, date), eq(attendanceExceptions.exceptionType, exceptionType))).limit(1);
+          if (existing) {
+            await tx.update(attendanceExceptions).set({ note: excusedNote(req.id, existing.note ? `${withoutExcuse(existing.note)} · ${text}` : text), status: "reviewed", reviewedBy: opts.decidedBy,
+              scheduledTime: existing.scheduledTime ?? sched, actualTime: existing.actualTime ?? actual, minutesLate: existing.minutesLate ?? minutes }).where(eq(attendanceExceptions.id, existing.id));
+            continue;
+          }
+          await tx.insert(attendanceExceptions).values({
+            traineeCode: req.traineeCode, workforceAgentId: agent?.id ?? null, agentName: agent?.fullName ?? null, date, exceptionType,
+            scheduledTime: sched, actualTime: actual, minutesLate: minutes,
+            note: excusedNote(req.id, text),
+            status: "reviewed", reviewedBy: opts.decidedBy, createdAt: Date.now(),
+          });
         }
-        await db.insert(attendanceExceptions).values({
-          traineeCode: req.traineeCode, workforceAgentId: agent?.id ?? null, agentName: agent?.fullName ?? null, date, exceptionType,
-          scheduledTime: sched, actualTime: actual, minutesLate: minutes,
-          note: excusedNote(req.id, text),
-          status: "reviewed", reviewedBy: opts.decidedBy, createdAt: Date.now(),
-        });
-      }
-    } else if (req.status === "resolved") {
-      // The approval is being taken back: the lateness is on record again, no longer excused.
-      for (const date of dates) {
-        const rows = await db.select().from(attendanceExceptions)
-          .where(and(eq(attendanceExceptions.traineeCode, req.traineeCode), eq(attendanceExceptions.date, date), eq(attendanceExceptions.exceptionType, exceptionType)));
-        for (const row of rows) {
-          if (excusedByRequest(row.note) !== req.id) continue;
-          await db.update(attendanceExceptions).set({ note: withoutExcuse(row.note) }).where(eq(attendanceExceptions.id, row.id));
-          attendanceNotes.push(`${date}: the lateness is no longer excused and counts again.`);
+      } else if (req.status === "resolved") {
+        // The approval is being taken back: the lateness is on record again, no longer excused.
+        for (const date of dates) {
+          const rows = await tx.select().from(attendanceExceptions)
+            .where(and(eq(attendanceExceptions.traineeCode, req.traineeCode), eq(attendanceExceptions.date, date), eq(attendanceExceptions.exceptionType, exceptionType)));
+          for (const row of rows) {
+            if (excusedByRequest(row.note) !== req.id) continue;
+            await tx.update(attendanceExceptions).set({ note: withoutExcuse(row.note) }).where(eq(attendanceExceptions.id, row.id));
+            attendanceNotes.push(`${date}: the lateness is no longer excused and counts again.`);
+          }
         }
       }
-    }
+      const decided = opts.status === "resolved" || opts.status === "rejected";
+      await tx.update(agentRequests).set({
+        status: opts.status,
+        ...(opts.adminReply !== undefined && opts.adminReply !== null ? { adminReply: opts.adminReply } : {}),
+        ...(decided && opts.decidedBy ? { resolvedBy: opts.decidedBy, resolvedAt: Date.now() } : {}),
+      }).where(eq(agentRequests.id, req.id));
+    });
+    attendanceStatusSaved = true;
     if (opts.status === "resolved" || req.status === "resolved") {
       await auditEntry(opts.actor, opts.status === "resolved" ? "attendance_request_excused" : "attendance_request_excuse_removed", "agent", req.traineeCode, JSON.stringify({ requestId: req.id, type: req.type, dates }));
     }
   }
 
   // Always stamp status / reply / resolvedBy / resolvedAt on the request itself.
-  await updateAgentRequestStatus(opts.id, opts.status, opts.adminReply ?? undefined, opts.decidedBy);
+  if (!attendanceStatusSaved) await updateAgentRequestStatus(opts.id, opts.status, opts.adminReply ?? undefined, opts.decidedBy);
 
   // Tell the agent the outcome where they will see it (portal notifications).
   if (final && !alreadyFinal && req.candidateId) {
@@ -2967,7 +2984,12 @@ const workforceRouter = router({
         throw new TRPCError({ code: "BAD_REQUEST", message: ag.agentStatus === "blacklisted" ? "Blacklisted agents cannot be rehired." : `Agent is ${ag.agentStatus} — nothing to rehire.` });
       }
       if (ag.rehireEligible === false) {
-        throw new TRPCError({ code: "BAD_REQUEST", message: `This agent is marked NOT eligible for rehire${ag.rehireNote ? ` — ${ag.rehireNote}` : ""}. Clear the flag on their HR profile first.` });
+        // Batch 69 (CTO re-audit, finding 03): the note is HR / money-role information (SENSITIVE_AGENT_FIELDS). When
+        // rehire was opened to operations managers and team leads, this refusal started showing it to them.
+        const mayReadNote = canSeeMoney(ctx.user?.role);
+        throw new TRPCError({ code: "BAD_REQUEST", message: mayReadNote
+          ? `This agent is marked NOT eligible for rehire${ag.rehireNote ? ` — ${ag.rehireNote}` : ""}. Clear the flag on their HR profile first.`
+          : "This agent is marked NOT eligible for rehire. Only HR can review that — please speak to HR." });
       }
       // Batch 10 (DATA-07): a candidate blacklisted in Recruitment is never rehired, whatever the workforce record says.
       if (ag.candidateId) {
@@ -5728,7 +5750,8 @@ async function overtimeTeamOf(ctx: { user?: { role?: string | null; openId?: str
       const db = await (await import("./db")).getDb();
       if (db) {
         const { teamLeaders } = await import("../drizzle/schema");
-        listed = (await db.select().from(teamLeaders)).filter(t => plainName(t.email) === email).map(t => t.name);
+        // Batch 69 (CTO re-audit, finding 02): an entry that was removed in Settings is kept as inactive — it gives no team.
+        listed = (await db.select().from(teamLeaders)).filter(t => t.isActive !== false && plainName(t.email) === email).map(t => t.name);
       }
     } catch { /* the list is optional: without it the names on the employee record are used */ }
   }
@@ -6689,7 +6712,7 @@ const employeesRouter = router({
       const existing = await getPaymentMethodsByCode(me.traineeCode);
       const before = input.id ? existing.find(m => m.id === input.id) ?? null : null;
       if (input.id && !before) throw new TRPCError({ code: "NOT_FOUND", message: "That payment method is not yours." });
-      // Only the fields of the chosen kind are kept, so a wallet never carries an old bank number (and the reverse).
+      // Only the fields of the chosen kind are sent; upsertPaymentMethod clears the other kind's columns (Batch 69).
       const clean = input.type === "wallet"
         ? { type: "wallet" as const, walletProvider: input.walletProvider, walletPhone: input.walletPhone, walletName: input.walletName, bankName: undefined, bankAccountOrPhone: undefined, bankFullName: undefined }
         : { type: "bank" as const, bankName: input.bankName, bankAccountOrPhone: input.bankAccountOrPhone, bankFullName: input.bankFullName, walletProvider: undefined, walletPhone: undefined, walletName: undefined };

@@ -1,3 +1,4 @@
+import { paymentCsvRows, paymentCsvCount, toCsv } from "@/lib/paymentCsv";
 import { canDo, whoCan } from "@/lib/access";
 import { useState, useMemo } from "react";
 import { trpc } from "@/lib/trpc";
@@ -112,35 +113,16 @@ export default function PaymentPreferences() {
     });
   }
 
+  // Batch 69 (CTO re-audit, finding 01): the file holds exactly what is on screen — see lib/paymentCsv.
+  const exportCount = paymentCsvCount(filteredGroups, statusFilter);
   function exportCSV() {
-    const groups = grouped as AgentGroup[];
-    const rows: string[][] = [["Trainee Code", "Agent Name", "Alias", "Type", "Provider/Bank", "Account/Phone", "Holder Name", "Preferred", "Admin Note"]];
-    for (const g of groups) {
-      if (g.methods.length === 0) {
-        rows.push([g.traineeCode, g.agentFullName ?? "", g.agentAlias ?? "", "—", "—", "—", "—", "—", "—"]);
-      } else {
-        for (const m of g.methods) {
-          rows.push([
-            g.traineeCode,
-            g.agentFullName ?? "",
-            g.agentAlias ?? "",
-            m.type,
-            providerLabel(m),
-            accountValue(m),
-            holderName(m),
-            m.isPreferred ? "Yes" : "No",
-            m.adminComment ?? "",
-          ]);
-        }
-      }
-    }
-    const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
+    if (exportCount.rows === 0) { toast.error("Nothing to export with this filter."); return; }
+    const blob = new Blob([toCsv(paymentCsvRows(filteredGroups, statusFilter))], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = "payment_preferences.csv"; a.click();
+    a.href = url; a.download = statusFilter === "not_submitted" ? "payment_preferences_missing.csv" : "payment_preferences.csv"; a.click();
     URL.revokeObjectURL(url);
-    toast.success("Exported");
+    toast.success(`Exported ${exportCount.rows} row${exportCount.rows === 1 ? "" : "s"} for ${exportCount.people} ${exportCount.people === 1 ? "person" : "people"} — the same list that is on screen.`);
   }
 
   const STATUS_FILTERS: { key: typeof statusFilter; label: string }[] = [
@@ -159,8 +141,8 @@ export default function PaymentPreferences() {
             <h1 className="text-xl font-bold">Payment Preferences</h1>
             <p className="text-sm text-muted-foreground mt-0.5">Agent payment methods grouped by agent</p>
           </div>
-          <Button variant="outline" size="sm" className="gap-1.5" onClick={exportCSV}>
-            <Download className="h-3.5 w-3.5" /> Export CSV
+          <Button variant="outline" size="sm" className="gap-1.5" disabled={exportCount.rows === 0} title="Exports exactly the list shown below, with the current filter and search" onClick={exportCSV}>
+            <Download className="h-3.5 w-3.5" /> Export CSV ({exportCount.rows} row{exportCount.rows === 1 ? "" : "s"})
           </Button>
         </div>
 
