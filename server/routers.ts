@@ -5714,13 +5714,31 @@ async function overtimeRows<T>(run: () => Promise<T>, whenMissing: T): Promise<{
  * (login not linked, or nobody carries that name) instead of showing an empty list.
  */
 const plainName = (v: unknown) => String(v ?? "").trim().replace(/\s+/g, " ").toLowerCase();
-async function overtimeTeamOf(ctx: { user?: { role?: string | null; openId?: string | null } | null }, people: Array<{ traineeCode: string; fullName: string | null; alias?: string | null; teamLeader: string | null; openId: string | null }>) {
-  if (ctx.user?.role !== "team_lead") return { everyone: true as const, linked: true, names: [] as string[], codes: null as Set<string> | null };
+async function overtimeTeamOf(ctx: { user?: { role?: string | null; openId?: string | null; email?: string | null } | null }, people: Array<{ traineeCode: string; fullName: string | null; alias?: string | null; teamLeader: string | null; openId: string | null }>) {
+  if (ctx.user?.role !== "team_lead") return { everyone: true as const, linked: true, names: [] as string[], codes: null as Set<string> | null, used: [] as string[] };
   const mine = people.filter(p => !!ctx.user?.openId && p.openId === ctx.user.openId);
-  const names = Array.from(new Set(mine.flatMap(p => [p.fullName, p.alias ?? null]).map(plainName).filter(Boolean)));
+  // Batch 68 (owner report 11 Dec 2026, "still cannot approve"): the "Team lead" box on an employee is filled from
+  // the team-leader list in Settings, and the name in that list need not be the name on the team lead's own
+  // employee record ("Amr" vs "Amr Mohamed Hassan"). The list carries an e-mail: an entry with the login's e-mail
+  // is this team lead, whatever it is called.
+  let listed: string[] = [];
+  const email = plainName(ctx.user?.email);
+  if (email) {
+    try {
+      const db = await (await import("./db")).getDb();
+      if (db) {
+        const { teamLeaders } = await import("../drizzle/schema");
+        listed = (await db.select().from(teamLeaders)).filter(t => plainName(t.email) === email).map(t => t.name);
+      }
+    } catch { /* the list is optional: without it the names on the employee record are used */ }
+  }
+  const shown = Array.from(new Set([...mine.flatMap(p => [p.fullName, p.alias ?? null]), ...listed].filter((n): n is string => !!plainName(n))));
+  const names = shown.map(plainName);
   const own = new Set(mine.map(p => p.traineeCode));
   const codes = new Set(people.filter(p => !own.has(p.traineeCode) && names.includes(plainName(p.teamLeader))).map(p => p.traineeCode));
-  return { everyone: false as const, linked: mine.length > 0, names: mine.map(p => p.fullName ?? p.traineeCode), codes };
+  // the names actually written in employees' "Team lead" boxes — shown when nothing matches, so the mismatch is visible
+  const used = Array.from(new Set(people.map(p => String(p.teamLeader ?? "").trim()).filter(Boolean))).sort();
+  return { everyone: false as const, linked: mine.length > 0 || listed.length > 0, names: shown, codes, used };
 }
 
 const overtimeRequestsRouter = router({
@@ -5818,7 +5836,7 @@ const overtimeRequestsRouter = router({
       // What a team lead is NOT shown, as counts only — so an empty list always comes with its reason.
       const waiting = all.filter(r => r.status === "pending");
       const scope = team.everyone ? null : {
-        linked: team.linked, names: team.names, teamSize: team.codes!.size,
+        linked: team.linked, names: team.names, teamSize: team.codes!.size, namesInUse: team.codes!.size === 0 ? team.used : [],
         waitingNoTeamLead: waiting.filter(r => !plainName(r.teamLeader)).length,
         waitingOtherTeams: waiting.filter(r => !!plainName(r.teamLeader) && !team.codes!.has(r.traineeCode)).length,
       };
@@ -5869,7 +5887,7 @@ const overtimeRequestsRouter = router({
         await assertNotOwnRecord(ctx.user, row.traineeCode, "decide your own overtime request");
         const everyone = await tx.select({ traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, alias: workforceAgents.alias, teamLeader: workforceAgents.teamLeader, openId: workforceAgents.openId }).from(workforceAgents);
         const team = await overtimeTeamOf(ctx, everyone);
-        if (!team.everyone && !team.linked) throw new TRPCError({ code: "FORBIDDEN", message: "Your login is not linked to an employee record, so the Hub cannot tell which team is yours. Ask HR or the owner to link it (Settings → Management)." });
+        if (!team.everyone && !team.linked) throw new TRPCError({ code: "FORBIDDEN", message: "The Hub cannot tell which team is yours: your login is not linked to an employee record, and no entry in the team-leader list (Settings) has your e-mail. Ask the owner to fix either one." });
         if (!team.everyone && !team.codes!.has(row.traineeCode)) throw new TRPCError({ code: "FORBIDDEN", message: `${person?.fullName ?? row.traineeCode} is not in your team${person?.teamLeader ? ` (their team lead is ${person.teamLeader})` : " (no team lead is set on their record)"}.` });
         const done = await tx.update(overtimeRequests).set({ status: input.decision === "withdrawn" ? "cancelled" : input.decision, decidedByName: ctx.user?.name ?? ctx.user?.email ?? null, decidedByOpenId: ctx.user?.openId ?? null, decidedAt: Date.now(), decisionNote: input.note?.trim() || null }).where(and(eq(overtimeRequests.id, row.id), eq(overtimeRequests.status, needs)));
         const changed = Number((Array.isArray(done) ? (done[0] as { affectedRows?: number } | undefined)?.affectedRows : (done as { affectedRows?: number }).affectedRows) ?? 0);

@@ -110,7 +110,7 @@ describe("overtime: the team lead sees their team, and an empty list says why", 
     const tl = appRouter.createCaller(staff("team_lead", "tl-1"));
     const list = await tl.overtimeRequests.list({});
     expect(list.rows.map(r => r.id)).toEqual([5, 6]);
-    expect(list.scope).toEqual({ linked: true, names: ["Amr Hassan Ali"], teamSize: 2, waitingNoTeamLead: 1, waitingOtherTeams: 1 });
+    expect(list.scope).toEqual({ linked: true, names: ["Amr Hassan Ali", "Amr H"], teamSize: 2, namesInUse: [], waitingNoTeamLead: 1, waitingOtherTeams: 1 });
     expect(await tl.overtimeRequests.countWaiting()).toBe(2);
     await expect(tl.overtimeRequests.decide({ id: 6, decision: "approved" })).resolves.toMatchObject({ ok: true });
     await expect(tl.overtimeRequests.decide({ id: 7, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringMatching(/their team lead is Someone Else/) });
@@ -130,7 +130,7 @@ describe("overtime: the team lead sees their team, and an empty list says why", 
     tables.set(workforceAgents, [amr, person(2, "T-1", "One", "Amr")]); // only the first name was typed
     const list = await appRouter.createCaller(staff("team_lead", "tl-1")).overtimeRequests.list({});
     expect(list.rows).toEqual([]);
-    expect(list.scope).toMatchObject({ linked: true, names: ["Amr Hassan Ali"], teamSize: 0, waitingOtherTeams: 1 });
+    expect(list.scope).toMatchObject({ linked: true, names: ["Amr Hassan Ali", "Amr H"], teamSize: 0, namesInUse: ["Amr"], waitingOtherTeams: 1 });
   });
 
   it("a team lead is never in their own team; readers are told who has no team lead", async () => {
