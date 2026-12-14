@@ -1475,7 +1475,7 @@ function OvertimeRequestSection({ theme }: { theme: Theme }) {
   const ask = trpc.overtimeRequests.request.useMutation({
     onSuccess: (out) => {
       void utils.overtimeRequests.myList.invalidate(); setOpen(false); setWorkDate(""); setReason("");
-      toast.success("Overtime request sent to your team lead.");
+      toast.success("Overtime request sent for approval.");
       for (const w of out.warnings) toast.warning(w, { duration: Infinity, closeButton: true });
     },
     onError: (e) => toast.error(getErrorMessage(e)),
@@ -1494,7 +1494,7 @@ function OvertimeRequestSection({ theme }: { theme: Theme }) {
       <div className="flex items-center justify-between gap-2">
         <div>
           <p className="text-sm font-semibold" style={{ color: theme.text }}>Overtime — work on your day off</p>
-          <p className="text-xs" style={{ color: theme.textFaint }}>Overtime means working on one of your days off. Choose the day off you want to work; your team lead approves or refuses. Once approved, that day becomes a working day on your Operation Plan. An approval is not a payment — pay is prepared separately.</p>
+          <p className="text-xs" style={{ color: theme.textFaint }}>Overtime means working on one of your days off. Choose the day off you want to work; your team lead or manager approves or refuses. Once approved, that day becomes a working day on your Operation Plan. An approval is not a payment — pay is prepared separately.</p>
         </div>
         {!open && <Button onClick={() => setOpen(true)} className="text-white text-xs h-8 flex-shrink-0" style={{ background: BRAND }}>+ Ask for overtime</Button>}
       </div>

@@ -139,9 +139,9 @@ describe("who can do what — the map the screens use is the truth", () => {
     expect(PROCEDURE_ROLES["separation.terminate"]).toContain("ops_manager");
     for (const p of ["exit.upsert", "exit.markSettled", "exit.archive"]) expect(PROCEDURE_ROLES[p], p).toContain("ops_manager");
     expect(PROCEDURE_ROLES["exit.upsert"]).not.toContain("team_lead");
-    // overtime: the team lead decides; the others read
-    expect(PROCEDURE_ROLES["overtimeRequests.decide"]).toEqual(["admin", "team_lead"]);
-    expect(PROCEDURE_ROLES["overtimeRequests.list"]).toEqual(expect.arrayContaining(["team_lead", "ops_manager", "hr", "manager", "finance"]));
+    // overtime (Batch 70, owner decision 14 Dec 2026): everyone who reads the list decides
+    expect(PROCEDURE_ROLES["overtimeRequests.decide"]).toEqual(["admin", "manager", "hr", "ops_manager", "team_lead", "finance"]);
+    expect(PROCEDURE_ROLES["overtimeRequests.list"]).toEqual(PROCEDURE_ROLES["overtimeRequests.decide"]);
   });
 
   it("the screen helper: a refused role is told who can; an unknown or open endpoint is never switched off", () => {

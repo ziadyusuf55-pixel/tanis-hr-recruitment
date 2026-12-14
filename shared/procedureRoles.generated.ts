@@ -131,7 +131,7 @@ export const PROCEDURE_ROLES: Record<string, readonly string[]> = {
   "leave.seedBalances": ["admin","manager","hr"],
   "leave.setPolicy": ["admin"],
   "leave.staffBalances": ["admin","hr"],
-  "overtimeRequests.decide": ["admin","team_lead"],
+  "overtimeRequests.decide": ["admin","manager","hr","ops_manager","team_lead","finance"],
   "overtimeRequests.list": ["admin","manager","hr","ops_manager","team_lead","finance"],
   "paymentMethods.addComment": ["admin","manager","hr","finance"],
   "paymentMethods.adminDelete": ["admin","manager","hr","finance"],

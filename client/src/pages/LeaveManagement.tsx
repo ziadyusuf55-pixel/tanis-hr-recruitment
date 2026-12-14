@@ -64,7 +64,7 @@ export default function LeaveManagement() {
     onError: (e) => toast.error(e.message),
   });
   const decide = trpc.leave.decide.useMutation({
-    onSuccess: () => { utils.leave.listRequests.invalidate(); utils.leave.listBalances.invalidate(); toast.success("Decision saved"); },
+    onSuccess: (out) => { utils.leave.listRequests.invalidate(); utils.leave.listBalances.invalidate(); toast.success("Decision saved"); for (const w of out?.warnings ?? []) toast.warning(w, { duration: Infinity, closeButton: true }); },
     onError: (e) => toast.error(e.message),
   });
 
@@ -329,7 +329,7 @@ function StaffLeaveSection() {
   const decided = staffReqs.filter(r => r.status !== "pending");
   const [types, setTypes] = useState<Record<number, "casual" | "annual">>({});
   const decide = trpc.leave.decide.useMutation({
-    onSuccess: () => { utils.leave.listRequests.invalidate(); toast.success("Decision saved"); },
+    onSuccess: (out) => { utils.leave.listRequests.invalidate(); toast.success("Decision saved"); for (const w of out?.warnings ?? []) toast.warning(w, { duration: Infinity, closeButton: true }); },
     onError: (e: { message?: string }) => toast.error(e.message ?? "Error"),
   });
   const fmtDate = (d: unknown) => d ? new Date(String(d)).toLocaleDateString("en-EG") : "—";

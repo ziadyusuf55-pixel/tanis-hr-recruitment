@@ -1,4 +1,5 @@
 import { canDo, whoCan } from "@/lib/access";
+import { getErrorMessage } from "@/lib/errorMessage";
 import React from "react";
 import { useState } from "react";
 import { etDateKey, etMonthKey, etToInput, etFromInput, fmtEtTime, fmtEtDateTime, fmtEtDate, fmtEtFull, TT_TZ_LABEL } from "@/lib/tz";
@@ -262,6 +263,8 @@ export default function TimeTrackingAdmin() {
           </div>
           <Button size="sm" className="gap-1.5" disabled={!exportFrom || !exportTo || exportFrom > exportTo}
             onClick={async () => {
+              // Batch 70 (audit F12): one export covers a year at most — a longer one is refused, never cut short.
+              if ((Date.parse(exportTo) - Date.parse(exportFrom)) / 86400000 >= 366) { toast.warning("Pick 366 days or fewer for one export. For a longer period, export it in parts — nothing is left out that way.", { duration: Infinity, closeButton: true }); return; }
               try {
                 const res = await utils.client.timeTracking.timeExport.query({ from: exportFrom, to: exportTo });
                 if (!res.csv) { toast.error("No data for this range"); return; }
@@ -271,7 +274,7 @@ export default function TimeTrackingAdmin() {
                 a.href = url; a.download = res.filename; a.click();
                 URL.revokeObjectURL(url);
                 toast.success("Exported " + res.filename);
-              } catch (e: any) { toast.error(e.message ?? "Export failed"); }
+              } catch (e) { toast.error(getErrorMessage(e, "Export failed — nothing was downloaded.")); }
             }}>
             <Download className="w-3.5 h-3.5" /> Download CSV
           </Button>

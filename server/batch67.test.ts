@@ -8,7 +8,7 @@
  */
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { agentPaymentMethods, exitProcess, overtimeRequests, workforceAgents } from "../drizzle/schema";
+import { agentPaymentMethods, exitProcess, workforceAgents } from "../drizzle/schema";
 import { SELF_SERVICE_PROCEDURES, moduleAccessAllowed } from "./_core/modulePermissions";
 import { isPayBlocked } from "./_core/payScope";
 
@@ -98,55 +98,6 @@ beforeEach(async () => {
 });
 
 const withPages = (role: string, permissions: unknown, openId = "self") => ({ user: { id: 1, openId, role, name: `The ${role}`, email: `${role}@x.test`, permissions }, agent: null, req: { headers: {} }, res } as never);
-
-describe("overtime: the team lead sees their team, and an empty list says why", () => {
-  const request = (id: number, code: string, status = "pending") => ({ id, traineeCode: code, workforceAgentId: 2, workDate: "2026-12-12", reason: "Cover", status, decidedByName: null, decidedByOpenId: null, decidedAt: null, decisionNote: null, createdAt: 1 });
-  const person = (id: number, code: string, fullName: string, teamLeader: string | null, more: Row = {}) => ({ id, traineeCode: code, fullName, alias: null, teamLeader, openId: null, ...more });
-  const amr = person(1, "TL-1", "Amr Hassan Ali", null, { openId: "tl-1", alias: "Amr H" });
-  beforeEach(() => { tables.set(overtimeRequests, [request(5, "T-1"), request(6, "T-2"), request(7, "T-3"), request(8, "T-4")]); });
-
-  it("the team lead box is typed text: capitals, extra spaces and the alias all match", async () => {
-    tables.set(workforceAgents, [amr, person(2, "T-1", "One", "amr hassan  ali"), person(3, "T-2", "Two", " Amr H "), person(4, "T-3", "Three", "Someone Else"), person(5, "T-4", "Four", null)]);
-    const tl = appRouter.createCaller(staff("team_lead", "tl-1"));
-    const list = await tl.overtimeRequests.list({});
-    expect(list.rows.map(r => r.id)).toEqual([5, 6]);
-    expect(list.scope).toEqual({ linked: true, names: ["Amr Hassan Ali", "Amr H"], teamSize: 2, namesInUse: [], waitingNoTeamLead: 1, waitingOtherTeams: 1 });
-    expect(await tl.overtimeRequests.countWaiting()).toBe(2);
-    await expect(tl.overtimeRequests.decide({ id: 6, decision: "approved" })).resolves.toMatchObject({ ok: true });
-    await expect(tl.overtimeRequests.decide({ id: 7, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringMatching(/their team lead is Someone Else/) });
-    await expect(tl.overtimeRequests.decide({ id: 8, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringMatching(/no team lead is set/) });
-  });
-
-  it("a login that is not linked to an employee record is TOLD so — the list is not just empty", async () => {
-    tables.set(workforceAgents, [{ ...amr, openId: null }, person(2, "T-1", "One", "Amr Hassan Ali")]);
-    const tl = appRouter.createCaller(staff("team_lead", "tl-1"));
-    const list = await tl.overtimeRequests.list({});
-    expect(list.rows).toEqual([]);
-    expect(list.scope).toMatchObject({ linked: false, teamSize: 0 });
-    await expect(tl.overtimeRequests.decide({ id: 5, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN", message: expect.stringMatching(/not linked to an employee record/) });
-  });
-
-  it("linked, but nobody carries the name: said, with the name the Hub is looking for", async () => {
-    tables.set(workforceAgents, [amr, person(2, "T-1", "One", "Amr")]); // only the first name was typed
-    const list = await appRouter.createCaller(staff("team_lead", "tl-1")).overtimeRequests.list({});
-    expect(list.rows).toEqual([]);
-    expect(list.scope).toMatchObject({ linked: true, names: ["Amr Hassan Ali", "Amr H"], teamSize: 0, namesInUse: ["Amr"], waitingOtherTeams: 1 });
-  });
-
-  it("a team lead is never in their own team; readers are told who has no team lead", async () => {
-    tables.set(workforceAgents, [{ ...amr, teamLeader: "Amr Hassan Ali" }, person(2, "T-1", "One", "Amr Hassan Ali"), person(5, "T-4", "Four", null)]);
-    tables.set(overtimeRequests, [request(5, "T-1"), request(9, "TL-1"), request(8, "T-4")]);
-    expect((await appRouter.createCaller(staff("team_lead", "tl-1")).overtimeRequests.list({})).rows.map(r => r.id)).toEqual([5]);
-    const hr = await appRouter.createCaller(staff("hr")).overtimeRequests.list({});
-    expect(hr.scope).toBeNull();
-    expect(hr.noTeamLead).toEqual(["Four"]); // the team lead's own request has a "team lead" (himself) — only the owner can decide it
-  });
-
-  it("the panel shows each reason", () => {
-    const panel = read("../client/src/components/OvertimeRequestsPanel.tsx");
-    for (const id of ['data-testid="ot-not-linked"', 'data-testid="ot-no-team"', "Not shown to you:", "only the owner can approve"]) expect(panel).toContain(id);
-  });
-});
 
 describe("the operations manager and the exit checklist", () => {
   beforeEach(() => { tables.set(workforceAgents, [{ id: 2, traineeCode: "T-1", fullName: "One", agentStatus: "terminated" }]); tables.set(exitProcess, []); });

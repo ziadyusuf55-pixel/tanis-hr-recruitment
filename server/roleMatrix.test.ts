@@ -160,10 +160,10 @@ describe("lifecycle endpoints", () => {
 // ─── Approvals: team leads keep their approval power ─────────────────────────
 describe("approvals stay open to the approval layer", () => {
   it("team_lead → leave.decide = allowed (owner decision #4)", async () => {
-    await expect(call("team_lead").leave.decide({ id: 1, status: "approved", leaveType: "casual" })).resolves.toEqual({ ok: true });
+    await expect(call("team_lead").leave.decide({ id: 1, status: "approved", leaveType: "casual" })).resolves.toMatchObject({ ok: true });
   });
   it("ops_manager → leave.decide = allowed", async () => {
-    await expect(call("ops_manager").leave.decide({ id: 2, status: "rejected" })).resolves.toEqual({ ok: true });
+    await expect(call("ops_manager").leave.decide({ id: 2, status: "rejected" })).resolves.toMatchObject({ ok: true });
   });
   it("bd → leave.decide = DENIED", async () => {
     await expectDenied(call("bd").leave.decide({ id: 3, status: "approved", leaveType: "casual" }));

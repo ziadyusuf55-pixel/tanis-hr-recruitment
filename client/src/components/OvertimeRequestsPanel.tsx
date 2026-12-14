@@ -11,8 +11,8 @@ const DAY_NAMES = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Frid
 const dayName = (day: string) => DAY_NAMES[new Date(`${day}T00:00:00Z`).getUTCDay()] ?? "";
 
 /**
- * Batch 63 (owner decisions 7 Dec 2026): OVERTIME = WORKING ON A DAY OFF. The employee asks, their team lead
- * decides. Approving turns that day into a working day on the operation plan. The approved list is a reminder
+ * Batch 63 (owner decisions 7 Dec 2026): OVERTIME = WORKING ON A DAY OFF. The employee asks; (Batch 70) anyone who
+ * can open the Requests page decides. Approving turns that day into a working day on the operation plan. The approved list is a reminder
  * for whoever prepares pay — the Hub never adds overtime to a salary.
  */
 export function OvertimeRequestsPanel() {
@@ -46,15 +46,9 @@ export function OvertimeRequestsPanel() {
           {(["pending", "approved", "all"] as const).map(k => <Button key={k} size="sm" variant={show === k ? "default" : "outline"} className="h-7 text-xs capitalize" onClick={() => setShow(k)}>{k}</Button>)}
         </div>
       </div>
-      <p className="text-xs text-muted-foreground">An employee asks from their portal (Requests) to work on one of their days off. Only their team lead approves or refuses. Once approved, that day shows as a <b>working day</b> on the operation plan. Overtime is <b>not</b> added to pay by the Hub — whoever prepares pay adds it from this list.</p>
+      <p className="text-xs text-muted-foreground">An employee asks from their portal (Requests) to work on one of their days off. Anyone who can open this Requests page approves or refuses — but never their own request. Once approved, that day shows as a <b>working day</b> on the operation plan. Overtime is <b>not</b> added to pay by the Hub — whoever prepares pay adds it from this list.</p>
       {!data.ready && <p role="alert" className="text-xs rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">Overtime requests are not switched on in the database yet (table overtime_requests). Ask the owner to run the Batch 63 statement.</p>}
-      {data.ready && !data.canDecide && <p className="text-xs rounded-md border px-2 py-1.5 bg-muted/30">You can read this list. Approving and refusing is for the employee's team lead.</p>}
-      {/* Batch 67 (owner report: "my team lead sees nothing to approve"): the reason is always on screen */}
-      {data.scope && !data.scope.linked && <p role="alert" data-testid="ot-not-linked" className="text-xs rounded-md border border-red-300 bg-red-50 px-2 py-1.5 text-red-900">The Hub cannot tell which team is yours, so it shows you nothing. Either link your login to your employee record (Settings → Management), or put your sign-in e-mail on your entry in the team-leader list (Settings).{data.scope.namesInUse.length > 0 ? ` Team-lead names on employee records: ${data.scope.namesInUse.join(", ")}.` : ""}</p>}
-      {data.scope && data.scope.linked && data.scope.teamSize === 0 && <p role="alert" data-testid="ot-no-team" className="text-xs rounded-md border border-red-300 bg-red-50 px-2 py-1.5 text-red-900">No employee has you as their team lead, so there is nothing for you to approve. The Hub knows you as: {data.scope.names.join(" / ")}. Team-lead names written on employee records: {data.scope.namesInUse.length ? data.scope.namesInUse.join(", ") : "none"}. If one of those is you, put your sign-in e-mail on that entry in the team-leader list (Settings).</p>}
-      {data.scope && data.scope.linked && data.scope.teamSize > 0 && <p className="text-xs text-muted-foreground">You see the requests of your team: {data.scope.teamSize} employee{data.scope.teamSize === 1 ? "" : "s"} have {data.scope.names.join(" / ")} as team lead.</p>}
-      {data.scope && (data.scope.waitingOtherTeams > 0 || data.scope.waitingNoTeamLead > 0) && <p role="alert" className="text-xs rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">Not shown to you: {data.scope.waitingOtherTeams} waiting request(s) of other teams{data.scope.waitingNoTeamLead > 0 ? `, and ${data.scope.waitingNoTeamLead} from employees with NO team lead set (only the owner can approve those)` : ""}.</p>}
-      {data.noTeamLead.length > 0 && <p role="alert" className="text-xs rounded-md border border-amber-300 bg-amber-50 px-2 py-1.5 text-amber-900">Waiting with no team lead on record, so only the owner can approve: {data.noTeamLead.slice(0, 10).join(", ")}{data.noTeamLead.length > 10 ? " …" : ""}. Set their team lead in Operations.</p>}
+      {data.ready && !data.canDecide && <p className="text-xs rounded-md border px-2 py-1.5 bg-muted/30">You can read this list. Approving and refusing needs the Requests page on your login — ask the owner to enable it in Settings.</p>}
       {approvedByMonth.size > 0 && <p className="text-xs">Approved overtime days by month: {Array.from(approvedByMonth.entries()).sort().reverse().slice(0, 4).map(([m, n]) => `${m}: ${n} day${n === 1 ? "" : "s"}`).join(" · ")}</p>}
       {data.ready && rows.length === 0 && <p className="text-xs text-muted-foreground">Nothing {show === "all" ? "yet" : show}.</p>}
       {rows.length > 0 && (
@@ -69,7 +63,8 @@ export function OvertimeRequestsPanel() {
                   <td className="pl-3 max-w-[260px]">{r.reason}{r.decisionNote ? <span className="block text-muted-foreground">Note: {r.decisionNote}</span> : null}</td>
                   <td><span className={`rounded px-1.5 py-0.5 ${tone[r.status] ?? ""}`}>{r.status}</span>{r.decidedByName ? <span className="block text-muted-foreground">by {r.decidedByName}</span> : null}</td>
                   <td className="text-right whitespace-nowrap">
-                    {data.canDecide && (r.status === "pending" || r.status === "approved") && (noteFor?.id === r.id ? (
+                    {data.canDecide && data.mine.includes(r.id) && r.status === "pending" && <span className="text-muted-foreground">Your own request — someone else decides it</span>}
+                    {data.canDecide && !data.mine.includes(r.id) && (r.status === "pending" || r.status === "approved") && (noteFor?.id === r.id ? (
                       <span className="flex gap-1 justify-end">
                         <input aria-label="Reason" className="h-7 rounded-md border px-2 text-xs bg-background w-44" placeholder="Why? (the employee reads it)" value={note} onChange={e => setNote(e.target.value)} />
                         <Button title={whoCan("overtimeRequests.decide")} size="sm" variant="destructive" className="h-7 text-xs" disabled={!canDo("overtimeRequests.decide") || !note.trim() || decide.isPending} onClick={() => decide.mutate({ id: r.id, decision: noteFor.decision, note })}>{noteFor.decision === "rejected" ? "Refuse" : "Withdraw"}</Button>

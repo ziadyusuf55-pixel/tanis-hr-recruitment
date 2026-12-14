@@ -4,7 +4,7 @@
  */
 import { readFileSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { agentPaymentMethods, agentRequests, attendanceExceptions, overtimeRequests, teamLeaders, workforceAgents } from "../drizzle/schema";
+import { agentPaymentMethods, agentRequests, attendanceExceptions, workforceAgents } from "../drizzle/schema";
 import { paymentCsvCount, paymentCsvRows, toCsv, type CsvGroup } from "../client/src/lib/paymentCsv";
 
 const driver = vi.hoisted(() => ({ database: undefined as unknown, end: vi.fn(async () => {}) }));
@@ -128,28 +128,12 @@ describe("01 — the payment export is exactly what is on screen", () => {
   });
 });
 
-describe("02 — a retired team-leader entry gives no overtime team", () => {
-  const lead = { user: { id: 1, openId: "tl-1", role: "team_lead", name: "Amr", email: "amr@tanis-eg.com", permissions: ["*"] }, agent: null, req: { headers: {} }, res } as never;
-  const request = { id: 5, traineeCode: "T-1", workforceAgentId: 2, workDate: "2026-12-12", reason: "Cover", status: "pending", decidedByName: null, decidedByOpenId: null, decidedAt: null, decisionNote: null, createdAt: 1 };
-  beforeEach(() => { tables.set(overtimeRequests, [request]); tables.set(workforceAgents, [{ id: 2, traineeCode: "T-1", fullName: "One", alias: null, teamLeader: "Amr", openId: null }]); });
-
-  it("active entry: list, count and decision work; the same entry made inactive: none of them do", async () => {
-    tables.set(teamLeaders, [{ id: 1, name: "Amr", email: "amr@tanis-eg.com", isActive: true }]);
-    const tl = appRouter.createCaller(lead);
-    expect((await tl.overtimeRequests.list({})).rows.map(r => r.id)).toEqual([5]);
-    expect(await tl.overtimeRequests.countWaiting()).toBe(1);
-    tables.set(teamLeaders, [{ id: 1, name: "Amr", email: "amr@tanis-eg.com", isActive: false }]);
-    expect((await tl.overtimeRequests.list({})).rows).toEqual([]);
-    expect((await tl.overtimeRequests.list({})).scope).toMatchObject({ linked: false, teamSize: 0 });
-    expect(await tl.overtimeRequests.countWaiting()).toBe(0);
-    await expect(tl.overtimeRequests.decide({ id: 5, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    expect(writes).toHaveLength(0);
-  });
-  it("retired under one name, active under another: only the active name counts", async () => {
-    tables.set(teamLeaders, [{ id: 1, name: "Amr", email: "amr@tanis-eg.com", isActive: false }, { id: 2, name: "Amr H", email: "amr@tanis-eg.com", isActive: true }]);
-    const list = await appRouter.createCaller(lead).overtimeRequests.list({});
-    expect(list.rows).toEqual([]);
-    expect(list.scope).toMatchObject({ linked: true, names: ["Amr H"], teamSize: 0, namesInUse: ["Amr"] });
+describe("02 — no overtime team match is left to go stale", () => {
+  it("Batch 70 removed the team matching altogether (owner decision 14 Dec 2026), so a retired entry cannot grant anything", () => {
+    const src = read("./routers.ts");
+    expect(src).not.toContain("overtimeTeamOf");
+    const code = src.slice(src.indexOf("const overtimeRequestsRouter = router({"), src.indexOf("const otRouter = router({"));
+    expect(code).not.toMatch(/teamLeaders\b/);
   });
 });
 

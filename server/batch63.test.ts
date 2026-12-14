@@ -119,7 +119,7 @@ describe("F08 — a date must exist", () => {
   });
 });
 
-describe("overtime = working on a day off; the employee asks, the team lead decides", () => {
+describe("overtime = working on a day off; the employee asks, staff with the Requests page decide", () => {
   const tomorrow = () => plusDays(cairoToday(), 1);
   const dowOf = (day: string) => new Date(`${day}T00:00:00Z`).getUTCDay();
   const lead = { id: 1, traineeCode: "TL-1", fullName: "Lead One", teamLeader: null, openId: "tl-1", employeeType: "team_lead", offDay1: null, offDay2: null, campaignId: 10 };
@@ -167,23 +167,18 @@ describe("overtime = working on a day off; the employee asks, the team lead deci
     const me = appRouter.createCaller(agent("T-1"));
     const day = tomorrow();
     tables.set(overtimeRequests, [request(5, "T-1", "pending", day)]);
-    await expect(me.overtimeRequests.request({ workDate: day, reason: "again" })).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/waiting for your team lead/) });
+    await expect(me.overtimeRequests.request({ workDate: day, reason: "again" })).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/waiting for approval/) });
     tables.set(overtimeRequests, [request(5, "T-1", "approved", day)]);
     await expect(me.overtimeRequests.request({ workDate: day, reason: "again" })).rejects.toMatchObject({ code: "CONFLICT", message: expect.stringMatching(/already approved/) });
     tables.set(overtimeRequests, [request(5, "T-1", "rejected", day), request(6, "T-2", "pending", day)]); // a refused one, or someone else's, does not block
     await expect(me.overtimeRequests.request({ workDate: day, reason: "again" })).resolves.toMatchObject({ ok: true });
     tables.set(overtimeRequests, []);
     tables.set(leaveRequests, [{ id: 1, traineeCode: "T-1", status: "approved", startDate: day, endDate: day, leaveDates: null }]);
-    await expect(me.overtimeRequests.request({ workDate: day, reason: "on leave" })).rejects.toMatchObject({ code: "BAD_REQUEST", message: expect.stringMatching(/approved leave/) });
+    // Batch 70 (owner decision 14 Dec 2026): a leave day is allowed — with a warning, never silently.
+    await expect(me.overtimeRequests.request({ workDate: day, reason: "on leave" })).resolves.toMatchObject({ ok: true, warnings: [expect.stringMatching(/approved leave/)] });
     await expect(me.overtimeRequests.request({ workDate: plusDays(cairoToday(), -8), reason: "old day" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     await expect(me.overtimeRequests.request({ workDate: plusDays(cairoToday(), 32), reason: "far day" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     await expect(appRouter.createCaller(staff("hr")).overtimeRequests.request({ workDate: day, reason: "for them" })).rejects.toMatchObject({ code: "UNAUTHORIZED" });
-  });
-
-  it("an employee with no team lead on record is told so", async () => {
-    tables.set(workforceAgents, [{ ...mine(), teamLeader: null }]);
-    const out = await appRouter.createCaller(agent("T-1")).overtimeRequests.request({ workDate: tomorrow(), reason: "cover" });
-    expect(out.warnings[0]).toMatch(/no team lead/);
   });
 
   it("the employee sees and cancels only their own pending request", async () => {
@@ -196,7 +191,7 @@ describe("overtime = working on a day off; the employee asks, the team lead deci
     expect(written(overtimeRequests, "update")[0]!.values).toMatchObject({ status: "cancelled" });
   });
 
-  it("the team lead approves their own team: the plan is said to change, payroll is not touched", async () => {
+  it("approved: the plan is said to change, payroll is not touched", async () => {
     tables.set(overtimeRequests, [request(5, "T-1")]);
     const out = await appRouter.createCaller(staff("team_lead", "tl-1")).overtimeRequests.decide({ id: 5, decision: "approved" });
     expect(out.warnings[0]).toMatch(/2026-12-08 is now a WORKING day for Agent One on the operation plan \(their day off is cancelled\)\. Nothing was changed in payroll/);
@@ -215,40 +210,37 @@ describe("overtime = working on a day off; the employee asks, the team lead deci
     expect(written(overtimeRequests, "update")[0]!.values).toMatchObject({ status: "cancelled", decisionNote: "Queue is covered" });
   });
 
-  it("refused: another team's request, their own, one already decided, a refusal with no reason", async () => {
+  // Batch 70 (owner decision 14 Dec 2026): anyone who can open the Requests page decides — for any team.
+  it("refused: their own request, one already decided, a refusal with no reason, an unknown request", async () => {
     const tl = appRouter.createCaller(staff("team_lead", "tl-1"));
     tables.set(overtimeRequests, [request(6, "T-2"), request(7, "TL-1"), request(8, "T-1", "approved"), request(9, "T-1")]);
-    await expect(tl.overtimeRequests.decide({ id: 6, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN" });
-    await expect(tl.overtimeRequests.decide({ id: 7, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(tl.overtimeRequests.decide({ id: 7, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN" }); // his own
     await expect(tl.overtimeRequests.decide({ id: 8, decision: "rejected", note: "late" })).rejects.toMatchObject({ code: "CONFLICT" });
     await expect(tl.overtimeRequests.decide({ id: 9, decision: "rejected" })).rejects.toMatchObject({ code: "BAD_REQUEST" });
     await expect(tl.overtimeRequests.decide({ id: 404, decision: "approved" })).rejects.toMatchObject({ code: "NOT_FOUND" });
     expect(writes).toHaveLength(0);
-    await expect(appRouter.createCaller(staff("team_lead", "nobody")).overtimeRequests.decide({ id: 9, decision: "approved" })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    await expect(tl.overtimeRequests.decide({ id: 6, decision: "approved" })).resolves.toMatchObject({ ok: true }); // another team: allowed now
   });
 
-  it("only the team lead decides (owner and system admin can); HR, managers and finance read", async () => {
+  it("who decides: every role that reads the list; the others are refused", async () => {
     tables.set(overtimeRequests, [request(5, "T-1"), request(6, "T-2")]);
-    for (const role of ["hr", "manager", "ops_manager", "finance", "bd", "office_admin", "it"]) {
+    for (const role of ["bd", "office_admin", "it"]) {
       await expect(appRouter.createCaller(staff(role)).overtimeRequests.decide({ id: 5, decision: "approved" }), role).rejects.toMatchObject({ code: "FORBIDDEN" });
+      await expect(appRouter.createCaller(staff(role)).overtimeRequests.list({}), role).rejects.toMatchObject({ code: "FORBIDDEN" });
     }
-    await expect(appRouter.createCaller(staff("owner")).overtimeRequests.decide({ id: 6, decision: "approved" })).resolves.toMatchObject({ ok: true });
     const forHr = await appRouter.createCaller(staff("hr")).overtimeRequests.list({});
-    expect(forHr).toMatchObject({ ready: true, canDecide: false });
+    expect(forHr).toMatchObject({ ready: true, canDecide: true });
     expect(forHr.rows.map(r => r.id)).toEqual([5, 6]);
     const forLead = await appRouter.createCaller(staff("team_lead", "tl-1")).overtimeRequests.list({});
-    expect(forLead.canDecide).toBe(true);
-    expect(forLead.rows.map(r => [r.id, r.fullName])).toEqual([[5, "Agent One"]]);
-    for (const role of ["bd", "office_admin", "it"]) await expect(appRouter.createCaller(staff(role)).overtimeRequests.list({}), role).rejects.toMatchObject({ code: "FORBIDDEN" });
+    expect(forLead.rows.map(r => [r.id, r.fullName])).toEqual([[5, "Agent One"], [6, "Agent Two"]]); // every team
   });
 
-  it("the number on the Requests menu counts what THIS login can decide", async () => {
+  it("the number on the Requests menu counts the waiting requests, never one's own", async () => {
     tables.set(overtimeRequests, [request(5, "T-1"), request(6, "T-2"), request(7, "T-1", "approved"), request(8, "TL-1")]);
-    expect(await appRouter.createCaller(staff("team_lead", "tl-1")).overtimeRequests.countWaiting()).toBe(1); // own team, not their own request
+    expect(await appRouter.createCaller(staff("team_lead", "tl-1")).overtimeRequests.countWaiting()).toBe(2); // not his own
     expect(await appRouter.createCaller(staff("owner")).overtimeRequests.countWaiting()).toBe(3);
-    expect(await appRouter.createCaller(staff("admin")).overtimeRequests.countWaiting()).toBe(3);
-    for (const role of ["hr", "manager", "finance", "office_admin"]) expect(await appRouter.createCaller(staff(role)).overtimeRequests.countWaiting(), role).toBe(0);
-    expect(await appRouter.createCaller(staff("team_lead", "nobody")).overtimeRequests.countWaiting()).toBe(0);
+    expect(await appRouter.createCaller(staff("hr")).overtimeRequests.countWaiting()).toBe(3);
+    for (const role of ["bd", "office_admin", "it"]) expect(await appRouter.createCaller(staff(role)).overtimeRequests.countWaiting(), role).toBe(0);
     expect(read("../client/src/components/DashboardLayout.tsx")).toContain("const unreadCount = Number(unreadRequests) + Number(overtimeWaiting);");
   });
 

@@ -80,7 +80,7 @@ export default function ChangePasswordPage() {
               <div className="relative">
                 <Input
                   type={showNew ? "text" : "password"}
-                  placeholder="At least 6 characters"
+                  placeholder="At least 8 characters"
                   value={newPassword}
                   onChange={e => setNewPassword(e.target.value)}
                   className="pr-10"

@@ -327,7 +327,10 @@ async function startServer() {
       ]);
       res.status(200).json({ ok: true });
     } catch (e) {
-      res.status(503).json({ ok: false, error: (e as Error).message });
+      // Batch 70 (audit F36): the reason goes to the server log only — this page is public, and a driver's
+      // message can carry the database host or account name.
+      console.error("[healthz]", (e as Error).message);
+      res.status(503).json({ ok: false });
     }
   });
 
