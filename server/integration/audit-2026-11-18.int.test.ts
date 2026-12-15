@@ -75,7 +75,9 @@ describe.skipIf(!enabled)("Audit 18 Nov 2026 fixes (real DB)", () => {
     await raw.query("INSERT INTO workforce_agents (traineeCode, candidateId, fullName, agentStatus, employeeType) VALUES ('T-901', ?, 'Some Agent', 'active', 'agent')", [cid]);
     await raw.query("DELETE FROM users WHERE openId IN ('owner-open-id','hr-open-id')");
     await raw.query("INSERT INTO users (openId, name, email, role) VALUES ('owner-open-id','Owner','owner@tanis-eg.com','owner'), ('hr-open-id','HR','hr.person@tanis-eg.com','hr')");
-    const tl = appRouter.createCaller(staff("team_lead")).workforce;
+    // Batch 49: a team lead no longer edits e-mail at all, so the rule is proven through HR, who can.
+    await expect(appRouter.createCaller(staff("team_lead")).workforce.update({ traineeCode: "T-901", email: "agent.own@gmail.com" })).rejects.toThrow(/Ask HR to change: email/);
+    const tl = appRouter.createCaller(staff("hr")).workforce;
     await expect(tl.update({ traineeCode: "T-901", email: "Owner@Tanis-EG.com" })).rejects.toThrow(/Hub staff login/);
     await expect(tl.update({ traineeCode: "T-901", email: "hr.person@tanis-eg.com" })).rejects.toThrow(/Hub staff login/);
     await tl.update({ traineeCode: "T-901", email: "agent.own@gmail.com" }); // an ordinary email still saves
@@ -140,16 +142,21 @@ describe.skipIf(!enabled)("Audit 18 Nov 2026 fixes (real DB)", () => {
     await sep.approveResignation({ agentCode: "T-A", requestId: mine, adminLastWorkingDay: "2020-01-01" });
     expect((await one<{ agentStatus: string }>("SELECT agentStatus FROM workforce_agents WHERE traineeCode='T-A'"))!.agentStatus).toBe("resigned");
     await expect(sep.approveResignation({ agentCode: "T-A", requestId: mine })).rejects.toThrow(/already resolved/);
-    await sep.terminate({ agentCode: "T-B", reason: "No show" });
+    // Batch 48: an exit needs a reason from the list and notes.
+    await expect(sep.terminate({ agentCode: "T-B", reason: "No show" })).rejects.toThrow(/Choose a reason for the termination/);
+    await sep.terminate({ agentCode: "T-B", reasonCode: "abandonment", reason: "No show for a week" });
     const actions = (await q<{ action: string }>("SELECT action FROM audit_log ORDER BY id")).map(r => r.action);
     expect(actions).toEqual(expect.arrayContaining(["approve_resignation", "terminate_agent"]));
   });
 
   it("A08: only HR / managers can blacklist a candidate, including through a stage change", async () => {
     const c = await ins("INSERT INTO candidates (name, status) VALUES ('Candidate','applied')");
-    await expect(appRouter.createCaller(staff("bd")).candidates.updateStatus({ id: c, status: "blacklisted" })).rejects.toThrow(/Only HR and managers/);
+    // Batch 47: a blacklisting needs a reason and notes; with both given, the role rule is what stops BD.
+    const why = { reasonCode: "misconduct", detail: "Abusive to the recruiter" };
+    await expect(appRouter.createCaller(staff("hr")).candidates.updateStatus({ id: c, status: "blacklisted" })).rejects.toThrow(/Choose a reason for the blacklisting/);
+    await expect(appRouter.createCaller(staff("bd")).candidates.updateStatus({ id: c, status: "blacklisted", ...why })).rejects.toThrow(/Only HR and managers/);
     await appRouter.createCaller(staff("bd")).candidates.updateStatus({ id: c, status: "whatsapp_sent" });
-    await appRouter.createCaller(staff("hr")).candidates.updateStatus({ id: c, status: "blacklisted" });
+    await appRouter.createCaller(staff("hr")).candidates.updateStatus({ id: c, status: "blacklisted", ...why });
     expect((await one<{ status: string }>("SELECT status FROM candidates WHERE id=?", [c]))!.status).toBe("blacklisted");
   });
 

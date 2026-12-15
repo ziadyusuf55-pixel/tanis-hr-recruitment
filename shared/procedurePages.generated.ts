@@ -193,6 +193,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "documents.markContractSigned": ["/all-documents"],
   "documents.review": ["/all-documents","/operations"],
   "documents.uploadForAgent": ["/all-documents"],
+  "employeeFile.download": ["/agent-profiles/_","/operations","/operations/agents/_"],
   "employees.addManagement": ["/settings"],
   "employees.deleteMyPaymentMethod": ["/my-profile"],
   "employees.linkLogin": ["/settings"],

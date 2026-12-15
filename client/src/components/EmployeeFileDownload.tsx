@@ -1,0 +1,147 @@
+import { useState } from "react";
+import * as XLSX from "xlsx";
+import { Download, Loader2 } from "lucide-react";
+import { toast } from "sonner";
+import { trpc } from "@/lib/trpc";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { getErrorMessage } from "@/lib/errorMessage";
+import { canDo, whoCan } from "@/lib/access";
+import {
+  EMPLOYEE_FILE_SECTIONS, EMPLOYEE_FILE_SECTION_LABELS, documentZipPath, employeeFileName, employeeFileSheets,
+  type EmployeeFilePayload, type EmployeeFileSection,
+} from "@shared/employeeFile";
+import { zipStore, type ZipEntry } from "@shared/zipStore";
+
+/**
+ * Batch 71 (owner decisions 15 Dec 2026): download everything the Hub holds about ONE employee (spreadsheet plus
+ * their document files, in one zip) or about ALL employees (one spreadsheet). The file only ever holds what this
+ * login already sees in the Hub; anything left out is named on screen and inside the file.
+ */
+const sticky = (text: string) => toast.warning(text, { duration: Infinity, closeButton: true });
+
+function save(bytes: Uint8Array | ArrayBuffer, name: string, type: string) {
+  const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type }));
+  const a = document.createElement("a");
+  a.href = url; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
+}
+
+function workbookBytes(file: EmployeeFilePayload): Uint8Array {
+  const wb = XLSX.utils.book_new();
+  for (const sheet of employeeFileSheets(file)) {
+    const ws = XLSX.utils.aoa_to_sheet(sheet.rows);
+    ws["!cols"] = (sheet.rows[0] ?? []).map((_, i) => ({ wch: Math.min(50, Math.max(12, ...sheet.rows.slice(0, 200).map(r => String(r[i] ?? "").length + 2))) }));
+    XLSX.utils.book_append_sheet(wb, ws, sheet.name.slice(0, 31));
+  }
+  return new Uint8Array(XLSX.write(wb, { bookType: "xlsx", type: "array" }) as ArrayBuffer);
+}
+
+export function EmployeeFileDownload({ traineeCode, employeeName, className }: { traineeCode?: string; employeeName?: string; className?: string }) {
+  const one = !!traineeCode;
+  const [open, setOpen] = useState(false);
+  const [picked, setPicked] = useState<Set<EmployeeFileSection>>(new Set(EMPLOYEE_FILE_SECTIONS));
+  const [withFiles, setWithFiles] = useState(true);
+  const [includeFormer, setIncludeFormer] = useState(false);
+  const [busy, setBusy] = useState<string | null>(null);
+  const download = trpc.employeeFile.download.useMutation();
+
+  const toggle = (s: EmployeeFileSection) => setPicked(prev => { const next = new Set(prev); if (next.has(s)) next.delete(s); else next.add(s); return next; });
+
+  async function run() {
+    if (picked.size === 0) { toast.error("Tick at least one part to download."); return; }
+    try {
+      setBusy("Collecting the data…");
+      const file = (await download.mutateAsync({
+        traineeCode: one ? traineeCode : undefined,
+        includeFormer: one ? undefined : includeFormer,
+        sections: EMPLOYEE_FILE_SECTIONS.filter(s => picked.has(s)),
+      })) as EmployeeFilePayload;
+      const notes = [...file.leftOut];
+      const sheetBytes = workbookBytes(file);
+      const docs = one && withFiles && picked.has("documents") ? (file.employees[0]?.documents ?? []) : [];
+      if (!one || docs.length === 0) {
+        save(sheetBytes, employeeFileName(file, "xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+        if (!one && picked.has("documents")) notes.push("Document FILES are not inside the all-employees download — the Documents sheet lists every document with its link. To get the files themselves, download one employee at a time.");
+      } else {
+        const entries: ZipEntry[] = [{ path: employeeFileName(file, "xlsx"), data: sheetBytes }];
+        const failed: string[] = [];
+        for (let i = 0; i < docs.length; i++) {
+          const doc = docs[i]!;
+          setBusy(`Fetching document ${i + 1} of ${docs.length}…`);
+          try {
+            const res = await fetch(String(doc.fileUrl ?? ""));
+            if (!res.ok) throw new Error(String(res.status));
+            entries.push({ path: documentZipPath(doc), data: new Uint8Array(await res.arrayBuffer()) });
+          } catch {
+            failed.push(String(doc.docType ?? "document"));
+          }
+        }
+        if (failed.length) notes.push(`${failed.length} of ${docs.length} document file(s) could NOT be put in the zip (${failed.join(", ")}). They are still listed, with their links, on the Documents sheet — open them from there.`);
+        setBusy("Building the zip…");
+        save(zipStore(entries), employeeFileName(file, "zip"), "application/zip");
+      }
+      toast.success(one ? `Employee file downloaded for ${file.employees[0]?.fullName ?? traineeCode}.` : `Downloaded the data of ${file.employees.length} employees.`);
+      for (const n of notes) sticky(n);
+      sticky("This file holds personal data. Keep it private and delete it when you no longer need it. The download was recorded in the audit log.");
+      setOpen(false);
+    } catch (e) {
+      toast.error(getErrorMessage(e, "The download failed — nothing was saved to your computer."));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <>
+      <Button size="sm" variant="outline" className={`gap-1.5 ${className ?? ""}`} title={whoCan("employeeFile.download")} disabled={!canDo("employeeFile.download")} onClick={() => setOpen(true)}>
+        <Download className="h-3.5 w-3.5" /> {one ? "Download employee file" : "Download all employee data"}
+      </Button>
+      <Dialog open={open} onOpenChange={o => { if (!busy) setOpen(o); }}>
+        <DialogContent className="max-w-lg">
+          <DialogHeader>
+            <DialogTitle>{one ? `Download the file of ${employeeName ?? traineeCode}` : "Download the data of all employees"}</DialogTitle>
+          </DialogHeader>
+          <p className="text-sm text-muted-foreground">
+            {one
+              ? "One zip: a spreadsheet with everything the Hub holds about this employee, plus their uploaded documents."
+              : "One spreadsheet with a sheet per part, covering every employee on your Agents list."}
+            {" "}Only what your login is allowed to see is included; anything left out is named in the file.
+          </p>
+          <div className="space-y-1.5 max-h-64 overflow-y-auto rounded-md border p-3">
+            {EMPLOYEE_FILE_SECTIONS.map(s => (
+              <label key={s} className="flex items-start gap-2 text-sm cursor-pointer">
+                <input type="checkbox" className="mt-1" checked={picked.has(s)} onChange={() => toggle(s)} disabled={!!busy} />
+                <span>{EMPLOYEE_FILE_SECTION_LABELS[s]}</span>
+              </label>
+            ))}
+          </div>
+          <div className="flex gap-3 text-xs">
+            <button type="button" className="underline" disabled={!!busy} onClick={() => setPicked(new Set(EMPLOYEE_FILE_SECTIONS))}>Tick all</button>
+            <button type="button" className="underline" disabled={!!busy} onClick={() => setPicked(new Set())}>Clear</button>
+          </div>
+          {one ? (
+            <label className="flex items-start gap-2 text-sm cursor-pointer">
+              <input type="checkbox" className="mt-1" checked={withFiles} onChange={e => setWithFiles(e.target.checked)} disabled={!!busy || !picked.has("documents")} />
+              <span>Put the document files themselves in the zip (ID, certificates…), not only the list</span>
+            </label>
+          ) : (
+            <label className="flex items-start gap-2 text-sm cursor-pointer">
+              <input type="checkbox" className="mt-1" checked={includeFormer} onChange={e => setIncludeFormer(e.target.checked)} disabled={!!busy} />
+              <span>Include former employees (resigned, terminated)</span>
+            </label>
+          )}
+          <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
+            This file holds personal data. Every download is recorded in the audit log with your name.
+          </div>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" size="sm" disabled={!!busy} onClick={() => setOpen(false)}>Cancel</Button>
+            <Button size="sm" className="gap-1.5" disabled={!!busy || picked.size === 0} onClick={run}>
+              {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} {busy ?? "Download"}
+            </Button>
+          </div>
+        </DialogContent>
+      </Dialog>
+    </>
+  );
+}

@@ -89,7 +89,7 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
       await expect(admin.deleteForMonth({ month: "2026-07" })).rejects.toThrow(/payments recorded/);
       expect(await q("SELECT id FROM payroll_records WHERE month='2026-07'")).toHaveLength(2);
       await row("700007", "2026-06", 3000); await row("700008", "2026-06", 3000);
-      expect(await admin.deleteForMonth({ month: "2026-06" })).toEqual({ deleted: 2 });
+      expect(await admin.deleteForMonth({ month: "2026-06" })).toEqual({ deleted: 2, keptManagement: 0 });
       expect(JSON.parse((await one<{ detail: string }>("SELECT detail FROM audit_log WHERE action='delete_payroll_month'"))!.detail).deleted).toBe(2);
     });
 
@@ -183,8 +183,8 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
     it("HR-03 / DATA-07: blacklisting a former agent blocks rehire and hiring; the flag is saved", async () => {
       const cid = await seed("T-BL", "resigned");
       const hr = appRouter.createCaller(staff("hr"));
-      await hr.candidates.blacklist({ id: cid, reason: "theft" });
-      expect(await one("SELECT agentStatus, rehireEligible, rehireNote FROM workforce_agents WHERE traineeCode='T-BL'")).toMatchObject({ agentStatus: "blacklisted", rehireEligible: 0, rehireNote: "theft" });
+      await hr.candidates.blacklist({ id: cid, reasonCode: "fraud", reason: "theft from the office" });
+      expect(await one("SELECT agentStatus, rehireEligible, rehireNote FROM workforce_agents WHERE traineeCode='T-BL'")).toMatchObject({ agentStatus: "blacklisted", rehireEligible: 0, rehireNote: expect.stringContaining("theft from the office") });
       await expect(hr.workforce.rehire({ traineeCode: "T-BL" })).rejects.toThrow(/[Bb]lacklisted/);
       await expect(hr.workforce.create({ traineeCode: "T-BL2", candidateId: cid, fullName: "again", campaignId: await camp() } as never)).rejects.toThrow(/blacklisted/);
       // The edit form's rehire flag now saves.
@@ -236,7 +236,7 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
     it("HR-11: a rejected trainee loses the portal login; a live agent never does", async () => {
       const trainee = await ins("INSERT INTO candidates (name, status) VALUES ('Trainee','whatsapp_group_added')");
       await raw.query("INSERT INTO agent_credentials (candidateId, traineeCode, passwordHash, mustChangePassword) VALUES (?, 'T-TR1', 'x', 0)", [trainee]);
-      await appRouter.createCaller(staff("hr")).candidates.updateStatus({ id: trainee, status: "rejected" } as never);
+      await appRouter.createCaller(staff("hr")).candidates.updateStatus({ id: trainee, status: "rejected", reasonCode: "no_show", detail: "Did not attend training" });
       expect(await q("SELECT id FROM agent_credentials WHERE candidateId=?", [trainee])).toHaveLength(0);
       const { revokeTraineePortalAccess } = await import("../db");
       const live = await seed("T-LIVE", "active");
@@ -255,7 +255,7 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
     it("HR-19: changing the last working day on the checklist moves the scheduled exit (Cairo end of day)", async () => {
       await seed("T-LWD", "active");
       const hr = appRouter.createCaller(staff("hr"));
-      await hr.separation.scheduleResignation({ agentCode: "T-LWD", effectiveDate: "2099-03-01", reason: "x" });
+      await hr.separation.scheduleResignation({ agentCode: "T-LWD", effectiveDate: "2099-03-01", reasonCode: "personal", reason: "Family reasons" });
       await hr.exit.upsert({ traineeCode: "T-LWD", lastWorkingDay: "2099-03-15" });
       const { businessDayEndMs } = await import("../_core/time");
       expect(await one("SELECT lastWorkingDay, effectiveAt FROM agent_separations WHERE agentCode='T-LWD' AND appliedAt IS NULL")).toMatchObject({ lastWorkingDay: "2099-03-15", effectiveAt: businessDayEndMs("2099-03-15") });
@@ -264,10 +264,10 @@ describe.skipIf(!enabled)("Batch 10 integration (real MySQL)", () => {
     it("DATA-02: terminating someone on notice cancels the scheduled resignation; the hourly job never flips them back", async () => {
       await seed("T-TRM", "active");
       const hr = appRouter.createCaller(staff("hr"));
-      await hr.separation.scheduleResignation({ agentCode: "T-TRM", effectiveDate: "2099-01-01", reason: "x" });
+      await hr.separation.scheduleResignation({ agentCode: "T-TRM", effectiveDate: "2099-01-01", reasonCode: "personal", reason: "Family reasons" });
       await raw.query("UPDATE agent_separations SET effectiveAt=? WHERE agentCode='T-TRM' AND appliedAt IS NULL", [Date.now() - 1000]);
       // A second, stale pending row the old code could leave behind (e.g. from another path):
-      await hr.separation.terminate({ agentCode: "T-TRM", reason: "misconduct" });
+      await hr.separation.terminate({ agentCode: "T-TRM", reasonCode: "misconduct", reason: "misconduct on shift" });
       expect(await q("SELECT id FROM agent_separations WHERE agentCode='T-TRM' AND appliedAt IS NULL")).toHaveLength(0);
       // Even if a pending row slips in, the job skips leavers.
       await raw.query("INSERT INTO agent_separations (agentCode, type, reason, effectiveAt, approvedBy, approvedAt) VALUES ('T-TRM','resignation_request','stale',?, 'x', ?)", [Date.now() - 1000, Date.now()]);

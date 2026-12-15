@@ -257,8 +257,10 @@ describe.skipIf(!enabled)("Batch 6 integration (real MySQL)", () => {
       const perm = await q<{ offDay1: number; offDay2: number }>("SELECT offDay1, offDay2 FROM workforce_agents WHERE traineeCode IN ('T-SW1','T-SW2') ORDER BY traineeCode");
       expect(perm).toEqual([{ offDay1: 5, offDay2: 6 }, { offDay1: 0, offDay2: 1 }]); // unchanged
     });
-    it("team leads cannot approve", async () => {
-      await expect(appRouter.createCaller(staff("team_lead")).scheduleChange.managerApprove({ id: 1, approve: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
+    it("finance, BD and IT cannot approve (team leads can since Batch 67, owner decision 11 Dec 2026)", async () => {
+      for (const role of ["finance", "bd", "it"]) {
+        await expect(appRouter.createCaller(staff(role)).scheduleChange.managerApprove({ id: 1, approve: true })).rejects.toMatchObject({ code: "FORBIDDEN" });
+      }
     });
   });
 
@@ -286,8 +288,13 @@ describe.skipIf(!enabled)("Batch 6 integration (real MySQL)", () => {
       const { resolveAgentSession, invalidateAgentSessionCache } = await import("../_core/agentAuth");
       const S = await seedAgent("T-SES", null);
       invalidateAgentSessionCache();
-      const good = jwt.sign({ type: "agent", candidateId: S.candidateId, traineeCode: "T-SES" }, ENV.cookieSecret);
-      const bad = jwt.sign({ type: "agent", candidateId: S.candidateId + 999, traineeCode: "T-SES" }, ENV.cookieSecret);
+      // Tokens are issued the way the login issues them: an old-style token with no deadline is refused outright.
+      const { signAgentSessionToken } = await import("../_core/agentSessionToken");
+      const deadline = (Math.floor(Date.now() / 1000) + 3600) * 1000;
+      const good = signAgentSessionToken({ candidateId: S.candidateId, traineeCode: "T-SES" }, deadline);
+      const bad = signAgentSessionToken({ candidateId: S.candidateId + 999, traineeCode: "T-SES" }, deadline);
+      const legacy = jwt.sign({ type: "agent", candidateId: S.candidateId, traineeCode: "T-SES" }, ENV.cookieSecret);
+      expect(await resolveAgentSession({ headers: { cookie: `tanis_agent_session=${legacy}` } } as never)).toBeNull();
       expect(await resolveAgentSession({ headers: { cookie: `tanis_agent_session=${good}` } } as never)).toMatchObject({ traineeCode: "T-SES", mustChangePassword: false });
       expect(await resolveAgentSession({ headers: { cookie: `tanis_agent_session=${bad}` } } as never)).toBeNull();
       await raw.query("UPDATE agent_credentials SET mustChangePassword = 1 WHERE traineeCode='T-SES'");

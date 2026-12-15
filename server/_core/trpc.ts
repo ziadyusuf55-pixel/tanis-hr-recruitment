@@ -5,10 +5,16 @@ import { assertModuleAccess, moduleAccessAllowed, modulePermissionsEnforced } fr
 import { ROLE_LABELS } from "../../client/src/lib/roleTabs";
 import { assertPayAccess, payBlockedNow, runWithPayScope } from "./payScope";
 import superjson from "superjson";
+import { inputProblemText } from "@shared/inputProblem";
 import type { TrpcContext } from "./context";
 
 const t = initTRPC.context<TrpcContext>().create({
   transformer: superjson,
+  // Batch 71: a refused input reaches every screen as plain sentences, not as a block of technical text.
+  errorFormatter({ shape, error }) {
+    const plain = error.code === "BAD_REQUEST" ? inputProblemText(shape.message) : null;
+    return plain ? { ...shape, message: plain } : shape;
+  },
 });
 
 export const router = t.router;

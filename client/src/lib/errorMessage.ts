@@ -1,3 +1,4 @@
+import { inputProblemText } from "@shared/inputProblem";
 /**
  * Maps raw tRPC/database error messages to human-readable ones.
  * Use this instead of `e.message` in toast.error() calls.
@@ -9,6 +10,10 @@ export function getErrorMessage(err: unknown, fallback = "Something went wrong. 
     typeof err === "string"
       ? err
       : (err as { message?: string })?.message ?? fallback;
+
+  // Batch 71: a refused input (bad date, range too long) — show the sentences written for the person.
+  const inputProblem = inputProblemText(raw);
+  if (inputProblem) return inputProblem;
 
   // MySQL duplicate entry errors
   if (/Duplicate entry/i.test(raw)) {

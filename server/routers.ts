@@ -10,6 +10,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { isExcused } from "@shared/attendanceExcuse";
 import { canAccessPath } from "../client/src/lib/roleTabs";
+import { EMPLOYEE_FILE_SECTIONS, type EmployeeFileSection } from "@shared/employeeFile";
 import { isRealDay } from "@shared/realDay";
 import { parse as parseCookieHeader } from "cookie";
 import { getSessionCookieOptions } from "./_core/cookies";
@@ -13677,6 +13678,162 @@ const teamsRouter = router({
     }),
 });
 
+
+// ════════════════════════════════════════════════════════════════════════════
+// EMPLOYEE FILE — Batch 71 (owner decisions 15 Dec 2026): download everything the Hub holds about one employee,
+// or about all of them. Anyone who can open the Agents tab may download.
+//
+// The rule that keeps this safe: the file is built ONLY by asking the Hub's existing screens' endpoints, as the
+// person who pressed the button. So a file can never hold more than that login already sees on screen — national ID,
+// documents, pay and bank details follow exactly the rules they follow everywhere else, and a part the login may
+// not see is left out and NAMED in the file. Every download is written to the audit log.
+// ════════════════════════════════════════════════════════════════════════════
+const EMPLOYEE_FILE_MAX_PEOPLE = 1000;
+
+type FileRows = Array<Record<string, unknown>>;
+/** The existing endpoints the file is built from — called as the signed-in person, so their rules apply unchanged. */
+type EmployeeFileSource = {
+  workforce: {
+    getAgentFullProfile(i: { traineeCode: string }): Promise<null | { agent: Record<string, unknown> | null; candidate?: Record<string, unknown> | null; documents?: FileRows; comments?: FileRows; paymentMethods?: FileRows; payroll?: FileRows; adjustments?: FileRows }>;
+    list(i: { includeFormer?: boolean }): Promise<FileRows>;
+  };
+  leave: { listRequests(): Promise<FileRows>; listBalances(): Promise<FileRows> };
+  warnings: { listAll(): Promise<FileRows> };
+  timeTracking: { allExceptions(i: Record<string, never>): Promise<FileRows> };
+  overtimeRequests: { list(i: Record<string, never>): Promise<{ rows: FileRows }> };
+  appraisals: { listAll(): Promise<FileRows> };
+  separation: { getByAgent(i: { agentCode: string }): Promise<FileRows> };
+};
+/** Set once, right after the app router exists (it cannot name itself while it is being built). */
+let employeeFileSource: ((ctx: unknown) => EmployeeFileSource) | null = null;
+
+function canDownloadEmployeeFile(user: { role?: string | null; permissions?: unknown } | null | undefined): boolean {
+  if (!user?.role) return false;
+  if (user.role === "owner") return true;
+  if (user.permissions === null) return false; // access revoked
+  // "The Agents tab" (Operations → Agents) — and HR's own list of the same people, Agent Profiles, which opens the
+  // same profile page. Without the second, HR could not download by default.
+  const pages = user.permissions as string[] | undefined;
+  return canAccessPath(user.role, "/operations", pages) || canAccessPath(user.role, "/agent-profiles", pages);
+}
+
+const employeeFileRouter = router({
+  /** A mutation on purpose: every call is a download and is audited; nothing refetches it in the background. */
+  download: staffProcedure
+    .input(z.object({
+      /** One employee. Leave out for everyone the login can see on the Agents tab. */
+      traineeCode: z.string().trim().min(1).max(100).optional(),
+      includeFormer: z.boolean().optional(),
+      sections: z.array(z.enum(EMPLOYEE_FILE_SECTIONS)).min(1).max(EMPLOYEE_FILE_SECTIONS.length),
+    }))
+    .mutation(async ({ ctx, input }) => {
+      if (!canDownloadEmployeeFile(ctx.user)) {
+        throw new TRPCError({ code: "FORBIDDEN", message: "Employee files are downloaded by whoever can open the Agents tab (or HR's Agent Profiles). Neither is switched on for your login — ask the owner to enable one in Settings." });
+      }
+      const want = new Set<EmployeeFileSection>(input.sections);
+      if (!employeeFileSource) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub is still starting. Try again in a moment." });
+      // Written inner["router"]["procedure"] on purpose: the page-map generator reads dotted router.procedure chains
+      // in every file the client shell can reach (this one included, through the client's type import) and would
+      // re-classify these endpoints as open to every staff page. Bracket access keeps their page rules intact.
+      const inner = employeeFileSource(ctx);
+      const role = ctx.user?.role ?? null;
+      /** Parts that are not in the file, each with the reason — shown on screen and written into the file. */
+      const leftOut: string[] = [];
+      const note = (text: string) => { if (!leftOut.includes(text)) leftOut.push(text); };
+      const refused = (e: unknown) => e instanceof TRPCError && (e.code === "FORBIDDEN" || e.code === "UNAUTHORIZED");
+      /** Ask an existing endpoint; a refusal leaves that part out and says so — it never fails the whole file. */
+      const ask = async <T>(label: string, run: () => Promise<T>, empty: T): Promise<T> => {
+        try { return await run(); }
+        catch (e) {
+          if (refused(e)) note(`${label}: not included — your login is not allowed to see it in the Hub.`);
+          else { console.error("[employee file]", label, e); note(`${label}: could not be read just now, so it is MISSING from this file. Download again; if it repeats, tell the owner.`); }
+          return empty;
+        }
+      };
+
+      // Who: one named employee, or everyone on the login's own Agents list.
+      type Person = Record<string, unknown> & { id: number; traineeCode: string; fullName?: string | null };
+      let people: Person[] = [];
+      if (input.traineeCode) {
+        const full = await inner["workforce"]["getAgentFullProfile"]({ traineeCode: input.traineeCode });
+        if (!full?.agent) throw new TRPCError({ code: "NOT_FOUND", message: `No employee was found for "${input.traineeCode}". Nothing was downloaded.` });
+        people = [full.agent as Person];
+      } else {
+        people = (await inner["workforce"]["list"]({ includeFormer: input.includeFormer ?? false })) as Person[];
+        if (people.length > EMPLOYEE_FILE_MAX_PEOPLE) throw new TRPCError({ code: "BAD_REQUEST", message: `There are ${people.length} employees — more than one file can carry (${EMPLOYEE_FILE_MAX_PEOPLE}). Nothing was downloaded; tell the owner.` });
+      }
+      const codes = new Set(people.map(p => p.traineeCode));
+      const mine = <T extends { traineeCode?: unknown }>(rows: T[]) => rows.filter(r => typeof r.traineeCode === "string" && codes.has(r.traineeCode));
+
+      // Lists that exist once for everybody are read once and cut down to the people in this file.
+      const leaveRequests = want.has("leave") ? mine(await ask("Leave requests", () => inner["leave"]["listRequests"](), [])) : [];
+      const leaveBalances = want.has("leave") ? mine(await ask("Leave balances", () => inner["leave"]["listBalances"](), [])) : [];
+      const warningRows = want.has("warnings") ? mine(await ask("Warnings", () => inner["warnings"]["listAll"](), [])) : [];
+      const attendance = want.has("attendance") ? mine(await ask("Attendance exceptions (late / left early)", () => inner["timeTracking"]["allExceptions"]({}), [])) : [];
+      const overtime = want.has("overtime") ? mine(await ask("Overtime requests", async () => (await inner["overtimeRequests"]["list"]({})).rows, [])) : [];
+      const ids = new Set(people.map(p => p.id));
+      const appraisals = want.has("appraisals")
+        ? (await ask("Appraisals", () => inner["appraisals"]["listAll"](), [])).filter(a => typeof a.workforceAgentId === "number" && ids.has(a.workforceAgentId))
+        : [];
+
+      const perPerson = want.has("profile") || want.has("documents") || want.has("comments") || want.has("pay");
+      const employees: Array<{
+        traineeCode: string; fullName: string;
+        profile: Record<string, unknown> | null; candidate: Record<string, unknown> | null;
+        documents: Array<Record<string, unknown>>; comments: Array<Record<string, unknown>>; exit: Array<Record<string, unknown>>;
+        paymentMethods: Array<Record<string, unknown>>; payroll: Array<Record<string, unknown>>; adjustments: Array<Record<string, unknown>>;
+      }> = [];
+      for (const person of people) {
+        const code = person.traineeCode;
+        const full = perPerson
+          ? await ask(`Profile of ${code}`, () => inner["workforce"]["getAgentFullProfile"]({ traineeCode: code }), null)
+          : null;
+        const agentRow: Record<string, unknown> = full?.agent ?? person;
+        // A looked-up profile must be the person asked for — never somebody else's row under this code.
+        const sameRow = !full?.agent || full.agent.traineeCode === code;
+        const exit = want.has("exit") ? await ask("Exit / separation records", () => inner["separation"]["getByAgent"]({ agentCode: code }), []) : [];
+        employees.push({
+          traineeCode: code, fullName: String(agentRow.fullName ?? code),
+          profile: want.has("profile") && sameRow ? agentRow : null,
+          candidate: want.has("profile") && sameRow ? (full?.candidate ?? null) : null,
+          documents: want.has("documents") && sameRow ? (full?.documents ?? []) : [],
+          comments: want.has("comments") && sameRow ? (full?.comments ?? []) : [],
+          exit: exit.filter(x => x.agentCode === code),
+          paymentMethods: want.has("pay") && sameRow ? (full?.paymentMethods ?? []) : [],
+          payroll: want.has("pay") && sameRow ? (full?.payroll ?? []) : [],
+          adjustments: want.has("pay") && sameRow ? (full?.adjustments ?? []) : [],
+        });
+      }
+
+      // The standing privacy rules, said in words — so an empty sheet is never mistaken for "there is nothing".
+      if (!canSeeMoney(role)) {
+        if (want.has("profile")) note("Profile: national ID, bank and other private identity fields are blank — the Hub shows them to HR, managers, finance and the owner only.");
+        if (want.has("documents")) note("Documents: not included — identity documents are for HR, managers, finance and the owner only.");
+        if (want.has("pay")) note("Pay: not included — salaries, payslips and payment details are for the people who handle pay only.");
+      } else if (!canSeePay(role)) {
+        if (want.has("pay")) note("Pay: not included — your login has no payroll access.");
+      } else if (want.has("pay") && people.some(p => p.employeeType && p.employeeType !== "agent") && !(await import("./db")).canSeeManagementPay(role)) {
+        note("Pay of management employees: not included — management salaries are handled by HR and the owner only.");
+      }
+
+      const counts = {
+        employees: employees.length, documents: employees.reduce((n, e) => n + e.documents.length, 0),
+        payrollMonths: employees.reduce((n, e) => n + e.payroll.length, 0),
+      };
+      await auditEntry(ctx.user, input.traineeCode ? "employee_file_download" : "employee_file_download_all", "agent", input.traineeCode ? employees[0]!.traineeCode : "ALL",
+        JSON.stringify({ sections: input.sections, includeFormer: input.includeFormer ?? false, ...counts, leftOut: leftOut.length }));
+
+      return {
+        generatedAt: Date.now(),
+        generatedBy: ctx.user?.name ?? ctx.user?.email ?? "unknown",
+        scope: input.traineeCode ? "one" as const : "all" as const,
+        sections: input.sections,
+        employees, leaveRequests, leaveBalances, warnings: warningRows, appraisals, attendance, overtime,
+        leftOut,
+      };
+    }),
+});
+
 export const appRouter = router({
   auth: authRouter,
   candidates: candidatesRouter,
@@ -13809,6 +13966,7 @@ export const appRouter = router({
   violations: violationsRouter,
   ot: otRouter,
   overtimeRequests: overtimeRequestsRouter,
+  employeeFile: employeeFileRouter,
   dialerCheck: dialerCheckRouter,
   employees: employeesRouter,
   academy: academyRouter,
@@ -13838,4 +13996,6 @@ export const appRouter = router({
   clients: clientsRouter,
   timeTracking: timeTrackingRouter,
 });
+
+employeeFileSource = (ctx) => appRouter.createCaller(ctx as never) as unknown as EmployeeFileSource;
 export type AppRouter = typeof appRouter;

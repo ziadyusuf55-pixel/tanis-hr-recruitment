@@ -24,6 +24,7 @@ import {
   DropdownMenuSeparator, DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { toast } from "sonner";
+import { EmployeeFileDownload } from "@/components/EmployeeFileDownload";
 import { IssueWarningForm, PolicyLine } from "@/components/IssueWarningForm";
 import { useAuth } from "@/_core/hooks/useAuth";
 import { Eye } from "lucide-react";
@@ -376,10 +377,13 @@ export default function AgentProfilePage() {
 
   return (
     <div className="p-6 max-w-5xl mx-auto space-y-6">
-      {/* Back button */}
-      <Button variant="ghost" size="sm" className="gap-1.5 -ml-2 text-muted-foreground hover:text-foreground" onClick={() => navigate(backTo)}>
-        <ArrowLeft className="h-4 w-4" /> Back
-      </Button>
+      {/* Back button — and, Batch 71, this employee's whole file as one download */}
+      <div className="flex items-center justify-between gap-2">
+        <Button variant="ghost" size="sm" className="gap-1.5 -ml-2 text-muted-foreground hover:text-foreground" onClick={() => navigate(backTo)}>
+          <ArrowLeft className="h-4 w-4" /> Back
+        </Button>
+        <EmployeeFileDownload traineeCode={agent.traineeCode} employeeName={agent.fullName} />
+      </div>
 
       {/* Profile Header Card */}
       <Card className="border-0 shadow-sm">
