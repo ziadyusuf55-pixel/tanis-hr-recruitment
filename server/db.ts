@@ -2141,6 +2141,9 @@ export async function getWorkforceAgentByCode(traineeCode: string) {
     nestingStatus: workforceAgents.nestingStatus,
     workLocation: workforceAgents.workLocation,
     avatarUrl: workforceAgents.avatarUrl,
+    // Batch 72: the profile's "management pay is for HR and the owner only" rule (Batch 31) reads this field. It was
+    // never selected here, so on a real database the rule saw "not management" for everyone and withheld nothing.
+    employeeType: workforceAgents.employeeType,
     nationalId: workforceAgents.nationalId,
     nationalIdExpiry: workforceAgents.nationalIdExpiry,
     dateOfBirth: workforceAgents.dateOfBirth,
@@ -2484,6 +2487,7 @@ export async function upsertPaymentMethod(data: {
   const other = data.type === "wallet"
     ? { bankName: null, bankAccountOrPhone: null, bankFullName: null }
     : { walletProvider: null, walletPhone: null, walletName: null };
+  let rowId: number | undefined = data.id;
   if (data.id) {
     const { id, ...rest } = data;
     // Owner check: the row must already belong to this traineeCode (prevents overwriting another agent's bank details).
@@ -2492,8 +2496,58 @@ export async function upsertPaymentMethod(data: {
     const affected = (r as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
     if (affected === 0) throw new TRPCError({ code: "FORBIDDEN", message: "Payment method not found for this agent" });
   } else {
-    await db.insert(agentPaymentMethods).values({ ...data, ...other });
+    const r = await db.insert(agentPaymentMethods).values({ ...data, ...other });
+    const newId = (r as unknown as [{ insertId?: number }])[0]?.insertId;
+    rowId = typeof newId === "number" && newId > 0 ? newId : undefined;
   }
+  // Batch 72 (CTO review 15 Dec 2026): a save can carry a "preferred" flag of its own — two first methods added at
+  // the same moment both arrived as preferred, and an edit could switch the only preferred one off. Every write now
+  // ends by putting the person back to exactly one preferred method.
+  await keepOnePreferredPaymentMethod(data.traineeCode, data.isPreferred === true ? rowId : undefined);
+}
+
+/**
+ * After any change to a person's payment methods: exactly ONE is preferred (none only when they have no method).
+ * `prefer` wins when it is one of theirs; otherwise the method already preferred stays (the oldest, if several);
+ * otherwise their oldest method. The person's rows are locked, so two changes at once are settled one after the other.
+ */
+export async function keepOnePreferredPaymentMethod(traineeCode: string, prefer?: number) {
+  const db = await getDb();
+  if (!db) return;
+  const { agentPaymentMethods } = await import("../drizzle/schema");
+  const settle = () => db.transaction(async (tx) => {
+    const mine = (await tx.select({ id: agentPaymentMethods.id, traineeCode: agentPaymentMethods.traineeCode, isPreferred: agentPaymentMethods.isPreferred }).from(agentPaymentMethods)
+      .where(eq(agentPaymentMethods.traineeCode, traineeCode)).for("update")).filter(m => m.traineeCode === traineeCode);
+    if (mine.length === 0) return;
+    const ids = mine.map(m => m.id).sort((a, b) => a - b);
+    const preferred = mine.filter(m => !!m.isPreferred).map(m => m.id).sort((a, b) => a - b);
+    const keep = prefer !== undefined && ids.includes(prefer) ? prefer : (preferred[0] ?? ids[0]!);
+    if (mine.every(m => !!m.isPreferred === (m.id === keep))) return; // already exactly one, and the right one
+    await tx.update(agentPaymentMethods).set({ isPreferred: sql`${agentPaymentMethods.id} = ${keep}` as unknown as boolean })
+      .where(eq(agentPaymentMethods.traineeCode, traineeCode));
+  });
+  // Found by the real-database test: several saves for one person at the same moment make the database cancel one
+  // of these as a deadlock — after that save's own row was already stored. The check is safe to repeat, so it is
+  // repeated; the save is not reported as failed for a tidy-up the next attempt completes.
+  await retryOnLockClash(settle);
+}
+const PREFERRED_RETRIES = 6;
+/** Runs a self-contained transaction again when the database cancelled it for a lock clash (nothing was saved by it). */
+async function retryOnLockClash<T>(run: () => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try { return await run(); }
+    catch (error) {
+      if (attempt >= PREFERRED_RETRIES || !isLockClash(error)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 15 * attempt + Math.floor(Math.random() * 25)));
+    }
+  }
+}
+/** MySQL / TiDB: deadlock (1213), lock wait timeout (1205), TiDB write conflict (9007) — all mean "try again". */
+function isLockClash(error: unknown): boolean {
+  for (let e = error as { errno?: number; code?: string; cause?: unknown } | undefined, depth = 0; e && depth < 4; e = e.cause as typeof e, depth++) {
+    if (e.errno === 1213 || e.errno === 1205 || e.errno === 9007 || e.code === "ER_LOCK_DEADLOCK" || e.code === "ER_LOCK_WAIT_TIMEOUT") return true;
+  }
+  return false;
 }
 
 export async function setPaymentMethodPreferred(id: number, traineeCode: string) {
@@ -2503,13 +2557,14 @@ export async function setPaymentMethodPreferred(id: number, traineeCode: string)
   // Batch 69 (CTO re-audit 14 Dec 2026, finding 05): this used to clear every "preferred" and then set one, as two
   // separate writes — an interruption left NONE, two people at once could leave TWO. Now the person's methods are
   // locked, the chosen one is checked to be theirs, and ONE statement sets every row to "is this the chosen one?".
-  await db.transaction(async (tx) => {
+  // Batch 72: a lock clash with another save for the same person is retried (the cancelled attempt saved nothing).
+  await retryOnLockClash(() => db.transaction(async (tx) => {
     const mine = await tx.select({ id: agentPaymentMethods.id, traineeCode: agentPaymentMethods.traineeCode }).from(agentPaymentMethods)
       .where(eq(agentPaymentMethods.traineeCode, traineeCode)).for("update");
     if (!mine.some(m => m.id === id && m.traineeCode === traineeCode)) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found for this person — nothing was changed." });
     await tx.update(agentPaymentMethods).set({ isPreferred: sql`${agentPaymentMethods.id} = ${id}` as unknown as boolean })
       .where(eq(agentPaymentMethods.traineeCode, traineeCode));
-  });
+  }));
 }
 
 export async function addPaymentMethodComment(id: number, comment: string) {
@@ -2523,7 +2578,10 @@ export async function deletePaymentMethod(id: number) {
   const db = await getDb();
   if (!db) return;
   const { agentPaymentMethods } = await import("../drizzle/schema");
+  const [row] = await db.select({ id: agentPaymentMethods.id, traineeCode: agentPaymentMethods.traineeCode }).from(agentPaymentMethods).where(eq(agentPaymentMethods.id, id)).limit(1);
   await db.delete(agentPaymentMethods).where(eq(agentPaymentMethods.id, id));
+  // Batch 72: deleting the preferred method must not leave the person with methods but none preferred.
+  if (row?.id === id && row.traineeCode) await keepOnePreferredPaymentMethod(row.traineeCode);
 }
 
 // ─── Agent Documents ──────────────────────────────────────────────────────────

@@ -184,7 +184,7 @@ describe("employee file: what is inside follows what the login already sees", ()
   it("a manager gets an agent's pay part but is told a management employee's pay is left out", async () => {
     const out = await appRouter.createCaller(staff("manager")).employeeFile.download({ traineeCode: "MGMT-3", sections: ["profile", "pay"] });
     expect(out.employees[0]!.payroll).toEqual([]);
-    expect(out.leftOut.join("\n")).toMatch(/management employees: not included/);
+    expect(out.leftOut.join("\n")).toMatch(/Pay of management employees \(1 in this file\): not included/);
     const agentFile = await appRouter.createCaller(staff("manager")).employeeFile.download({ traineeCode: "T-1", sections: ["pay"] });
     expect(agentFile.employees[0]!.paymentMethods).toHaveLength(1);
     expect(agentFile.leftOut.join("\n")).not.toMatch(/management/);
@@ -258,8 +258,8 @@ describe("employee file: what is inside follows what the login already sees", ()
 });
 
 const payload = (over: Partial<EmployeeFilePayload> = {}): EmployeeFilePayload => ({
-  generatedAt: Date.UTC(2026, 11, 15, 9, 30), generatedBy: "Ziad", scope: "one", sections: ["profile", "documents", "leave", "pay"],
-  employees: [{ traineeCode: "T-1", fullName: "Hossam Ahmed", profile: { id: 1, traineeCode: "T-1", fullName: "Hossam Ahmed", nationalId: "299", createdAt: 1765000000000, offDay1: 5, isDemo: false },
+  generatedAt: Date.UTC(2026, 11, 15, 9, 30), generatedBy: "Ziad", reference: "AB12CD34EF", sheetStatus: {}, scope: "one", sections: ["profile", "documents", "leave", "pay"],
+  employees: [{ workforceAgentId: 1, traineeCode: "T-1", fullName: "Hossam Ahmed", profile: { id: 1, traineeCode: "T-1", fullName: "Hossam Ahmed", nationalId: "299", createdAt: 1765000000000, offDay1: 5, isDemo: false },
     candidate: null, documents: [{ docType: "national_id", fileUrl: "https://files.example/x/scan%20one.jpg", fileName: null, status: "approved" }], comments: [], exit: [], paymentMethods: [], payroll: [], adjustments: [] }],
   leaveRequests: [{ id: 1, traineeCode: "T-1", status: "approved", startDate: "2026-12-01" }], leaveBalances: [], warnings: [], appraisals: [], attendance: [], overtime: [],
   leftOut: ["Pay: not included — your login has no payroll access."], ...over,
@@ -271,7 +271,8 @@ describe("employee file: the spreadsheet", () => {
     const readme = sheets[0]!;
     expect(readme.name).toBe("Read me");
     const text = readme.rows.map(r => r.join(" | ")).join("\n");
-    expect(text).toMatch(/Downloaded by \| Ziad/);
+    expect(text).toMatch(/Requested by \| Ziad/);
+    expect(text).toMatch(/Audit reference \| AB12CD34EF/);
     expect(text).toMatch(/Hossam Ahmed \(T-1\)/);
     expect(text).toMatch(/NOT in this file/);
     expect(text).toMatch(/Pay: not included/);
@@ -304,11 +305,12 @@ describe("employee file: the spreadsheet", () => {
   it("documents: the sheet says where each file sits in the zip (one employee) and keeps the link", () => {
     const docs = employeeFileSheets(payload()).find(s => s.name === "Documents")!;
     expect(docs.rows[0]!.slice(0, 3)).toEqual(["Employee code", "Employee name", "File in this zip"]);
-    expect(docs.rows[1]![2]).toBe("Documents/national_id - scan one.jpg");
+    expect(docs.rows[1]![2]).toBe("Not downloaded (list only) — open it from the link in this row.");
+    expect(employeeFileSheets(payload(), { documentPaths: ["Documents/national_id - scan one.jpg"] }).find(s => s.name === "Documents")!.rows[1]![2]).toBe("Documents/national_id - scan one.jpg");
     expect(docs.rows[1]).toContain("https://files.example/x/scan%20one.jpg");
     expect(documentZipPath({ docType: "c/v", fileName: "my:cv?.pdf" })).toBe("Documents/c_v - my_cv_.pdf");
     const all = employeeFileSheets(payload({ scope: "all" })).find(s => s.name === "Documents")!;
-    expect(all.rows[1]![2]).toBe("");
+    expect(all.rows[1]![2]).toMatch(/list only/);
   });
 
   it("opens as a real workbook: every sheet name is unique and within Excel's 31 characters, and the cells read back", async () => {

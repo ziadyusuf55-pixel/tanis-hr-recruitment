@@ -126,7 +126,7 @@ describe("what a pay-blocked HR login gets", () => {
   });
   it("the profile bundles give a pay-blocked login the person but no pay, bank details or revenue", () => {
     const src = readFileSync(new URL("./routers.ts", import.meta.url), "utf8");
-    expect(src).toContain("return { agent, documents, paymentMethods: [] as typeof paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments };");
+    expect(src).toContain("return { agent, documents, paymentMethods: [] as typeof paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments, payIncomplete: false };");
     expect(src).toContain("performance: perf.map(r => ({ ...r, revenue: null, profit: null, commissionEgp: null })) as unknown as typeof perf,\n          candidate, joinDate");
     expect(src).toContain("payroll: pay$ ? pay : ([] as typeof pay),");
     expect(src).toContain("totalPaidEgp: pay$ ? pay.reduce(");

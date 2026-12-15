@@ -10,7 +10,7 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { isExcused } from "@shared/attendanceExcuse";
 import { canAccessPath } from "../client/src/lib/roleTabs";
-import { EMPLOYEE_FILE_SECTIONS, type EmployeeFileSection } from "@shared/employeeFile";
+import { EMPLOYEE_FILE_SECTIONS, type EmployeeFileSection, type EmployeeFileSheetKey, type EmployeeFileSheetStatus } from "@shared/employeeFile";
 import { isRealDay } from "@shared/realDay";
 import { parse as parseCookieHeader } from "cookie";
 import { getSessionCookieOptions } from "./_core/cookies";
@@ -3565,7 +3565,8 @@ const workforceRouter = router({
     }),
   getEligibleCandidates: staffProcedure.query(() => getEligibleCandidatesForOps()),
   getAgentFullProfile: staffProcedure
-    .input(z.object({ traineeCode: z.string() }))
+    // Batch 72: `withPay: false` skips every pay query (the employee-file export asks for only what was ticked).
+    .input(z.object({ traineeCode: z.string(), withPay: z.boolean().optional() }))
     .query(async ({ ctx, input }) => {
       const lookup = decodeURIComponent(input.traineeCode).trim();
       // Try exact traineeCode match first
@@ -3605,7 +3606,11 @@ const workforceRouter = router({
       // the profile's Payroll/Commission tabs said "no records" while the History
       // tab (crdts-keyed) listed every month. Union both sources, dedupe by id.
       const candidate = agent.candidateId ? await getCandidateById(agent.candidateId) : undefined;
-      let payroll = agent.candidateId ? await getPayrollByCandidateId(agent.candidateId) : [];
+      const wantPay = input.withPay !== false;
+      // Batch 72 (CTO review 15 Dec 2026): true when a pay lookup failed — the rows below are then NOT the whole
+      // history, and whoever shows or exports them must say so. It used to be swallowed as "non-fatal".
+      let payIncomplete = false;
+      let payroll = wantPay && agent.candidateId ? await getPayrollByCandidateId(agent.candidateId) : [];
       // Fetch manual adjustments (bonus/deduction entries) for this agent
       let adjustments: Array<{ id: number; crdts: string; month: string; type: string; amount: string; label: string; createdAt: number; createdBy: string | null }> = [];
       try {
@@ -3613,7 +3618,8 @@ const workforceRouter = router({
         const { payrollRecords, payrollAdjustments } = await import("../drizzle/schema");
         const { desc } = await import("drizzle-orm");
         const db = await getDb();
-        if (db && agent.crdts) {
+        if (wantPay && !db) payIncomplete = true;
+        if (wantPay && db && agent.crdts) {
           const identity = new Set(await expandCrdtsIdentity(agent.crdts));
           const ids = Array.from(identity);
           if (ids.length) {
@@ -3629,27 +3635,30 @@ const workforceRouter = router({
               .filter(a => adjOwnedBy(a, agent.id, identity)) as typeof adjustments;
           }
         }
-      } catch { /* non-fatal */ }
+      } catch (error) {
+        payIncomplete = true;
+        console.error("[getAgentFullProfile] pay lookup failed for", agent.traineeCode, error);
+      }
       // Identity documents, bank details and pay only leave for MONEY_ROLES.
       if (!canSeeMoney(ctx.user?.role)) {
         return {
           agent: redactAgentRow(agent as unknown as Record<string, unknown>, ctx.user?.role) as typeof agent,
           documents: [] as typeof documents, paymentMethods: [] as typeof paymentMethods, comments,
           candidate: (candidate ? redactAgentRow(candidate as unknown as Record<string, unknown>, ctx.user?.role) : null) as typeof candidate | null,
-          payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments,
+          payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments, payIncomplete: false,
         };
       }
       // Batch 44: a login with no payroll access keeps identity details and documents, but gets no pay and no
       // bank / wallet details.
       if (!canSeePay(ctx.user?.role)) {
-        return { agent, documents, paymentMethods: [] as typeof paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments };
+        return { agent, documents, paymentMethods: [] as typeof paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments, payIncomplete: false };
       }
       // Batch 31: a management employee's pay leaves for HR and the owner only.
       if ((agent as { employeeType?: string | null }).employeeType && (agent as { employeeType?: string | null }).employeeType !== "agent"
         && !(await import("./db")).canSeeManagementPay(ctx.user?.role)) {
-        return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments };
+        return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments, payIncomplete: false };
       }
-      return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: payroll ?? [], adjustments };
+      return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: payroll ?? [], adjustments, payIncomplete: wantPay && payIncomplete };
     }),
 
   getMyOperationPlan: agentProcedure
@@ -13694,7 +13703,7 @@ type FileRows = Array<Record<string, unknown>>;
 /** The existing endpoints the file is built from — called as the signed-in person, so their rules apply unchanged. */
 type EmployeeFileSource = {
   workforce: {
-    getAgentFullProfile(i: { traineeCode: string }): Promise<null | { agent: Record<string, unknown> | null; candidate?: Record<string, unknown> | null; documents?: FileRows; comments?: FileRows; paymentMethods?: FileRows; payroll?: FileRows; adjustments?: FileRows }>;
+    getAgentFullProfile(i: { traineeCode: string; withPay?: boolean }): Promise<null | { agent: Record<string, unknown> | null; candidate?: Record<string, unknown> | null; documents?: FileRows; comments?: FileRows; paymentMethods?: FileRows; payroll?: FileRows; adjustments?: FileRows; payIncomplete?: boolean }>;
     list(i: { includeFormer?: boolean }): Promise<FileRows>;
   };
   leave: { listRequests(): Promise<FileRows>; listBalances(): Promise<FileRows> };
@@ -13706,6 +13715,8 @@ type EmployeeFileSource = {
 };
 /** Set once, right after the app router exists (it cannot name itself while it is being built). */
 let employeeFileSource: ((ctx: unknown) => EmployeeFileSource) | null = null;
+/** How many employees' profiles are read at the same time for an all-employees file. */
+const EMPLOYEE_FILE_BATCH = 5;
 
 function canDownloadEmployeeFile(user: { role?: string | null; permissions?: unknown } | null | undefined): boolean {
   if (!user?.role) return false;
@@ -13718,7 +13729,7 @@ function canDownloadEmployeeFile(user: { role?: string | null; permissions?: unk
 }
 
 const employeeFileRouter = router({
-  /** A mutation on purpose: every call is a download and is audited; nothing refetches it in the background. */
+  /** A mutation on purpose: every call is a release of personal data and is audited; nothing refetches it. */
   download: staffProcedure
     .input(z.object({
       /** One employee. Leave out for everyone the login can see on the Agents tab. */
@@ -13737,16 +13748,25 @@ const employeeFileRouter = router({
       // re-classify these endpoints as open to every staff page. Bracket access keeps their page rules intact.
       const inner = employeeFileSource(ctx);
       const role = ctx.user?.role ?? null;
-      /** Parts that are not in the file, each with the reason — shown on screen and written into the file. */
+      /** Parts that are not (fully) in the file, each with the reason — shown on screen and written into the file. */
       const leftOut: string[] = [];
       const note = (text: string) => { if (!leftOut.includes(text)) leftOut.push(text); };
+      /**
+       * Batch 72 (CTO review 15 Dec 2026): what each sheet's emptiness MEANS. "withheld" = the login may not see it;
+       * "incomplete" = it could not be read, so rows are missing; "partial" = some people's rows or some fields are
+       * left out on purpose. A sheet with no entry here is complete — empty then really means "no records".
+       */
+      const sheetStatus: Partial<Record<EmployeeFileSheetKey, EmployeeFileSheetStatus>> = {};
+      const mark = (keys: EmployeeFileSheetKey[], status: EmployeeFileSheetStatus) => {
+        for (const k of keys) if (sheetStatus[k] !== "incomplete") sheetStatus[k] = status; // "incomplete" is never downgraded
+      };
       const refused = (e: unknown) => e instanceof TRPCError && (e.code === "FORBIDDEN" || e.code === "UNAUTHORIZED");
-      /** Ask an existing endpoint; a refusal leaves that part out and says so — it never fails the whole file. */
-      const ask = async <T>(label: string, run: () => Promise<T>, empty: T): Promise<T> => {
+      /** Ask an existing endpoint; a refusal or a failure leaves that part out and says which of the two it was. */
+      const ask = async <T>(label: string, keys: EmployeeFileSheetKey[], run: () => Promise<T>, empty: T): Promise<T> => {
         try { return await run(); }
         catch (e) {
-          if (refused(e)) note(`${label}: not included — your login is not allowed to see it in the Hub.`);
-          else { console.error("[employee file]", label, e); note(`${label}: could not be read just now, so it is MISSING from this file. Download again; if it repeats, tell the owner.`); }
+          if (refused(e)) { mark(keys, "withheld"); note(`${label}: not included — your login is not allowed to see it in the Hub.`); }
+          else { console.error("[employee file]", label, e); mark(keys, "incomplete"); note(`${label}: could not be read just now, so it is MISSING from this file — not empty. Download again; if it repeats, tell the owner.`); }
           return empty;
         }
       };
@@ -13755,7 +13775,7 @@ const employeeFileRouter = router({
       type Person = Record<string, unknown> & { id: number; traineeCode: string; fullName?: string | null };
       let people: Person[] = [];
       if (input.traineeCode) {
-        const full = await inner["workforce"]["getAgentFullProfile"]({ traineeCode: input.traineeCode });
+        const full = await inner["workforce"]["getAgentFullProfile"]({ traineeCode: input.traineeCode, withPay: false });
         if (!full?.agent) throw new TRPCError({ code: "NOT_FOUND", message: `No employee was found for "${input.traineeCode}". Nothing was downloaded.` });
         people = [full.agent as Person];
       } else {
@@ -13766,70 +13786,97 @@ const employeeFileRouter = router({
       const mine = <T extends { traineeCode?: unknown }>(rows: T[]) => rows.filter(r => typeof r.traineeCode === "string" && codes.has(r.traineeCode));
 
       // Lists that exist once for everybody are read once and cut down to the people in this file.
-      const leaveRequests = want.has("leave") ? mine(await ask("Leave requests", () => inner["leave"]["listRequests"](), [])) : [];
-      const leaveBalances = want.has("leave") ? mine(await ask("Leave balances", () => inner["leave"]["listBalances"](), [])) : [];
-      const warningRows = want.has("warnings") ? mine(await ask("Warnings", () => inner["warnings"]["listAll"](), [])) : [];
-      const attendance = want.has("attendance") ? mine(await ask("Attendance exceptions (late / left early)", () => inner["timeTracking"]["allExceptions"]({}), [])) : [];
-      const overtime = want.has("overtime") ? mine(await ask("Overtime requests", async () => (await inner["overtimeRequests"]["list"]({})).rows, [])) : [];
+      const leaveRequests = want.has("leave") ? mine(await ask("Leave requests", ["leaveRequests"], () => inner["leave"]["listRequests"](), [])) : [];
+      const leaveBalances = want.has("leave") ? mine(await ask("Leave balances", ["leaveBalances"], () => inner["leave"]["listBalances"](), [])) : [];
+      const warningRows = want.has("warnings") ? mine(await ask("Warnings", ["warnings"], () => inner["warnings"]["listAll"](), [])) : [];
+      const attendance = want.has("attendance") ? mine(await ask("Attendance exceptions (late / left early)", ["attendance"], () => inner["timeTracking"]["allExceptions"]({}), [])) : [];
+      const overtime = want.has("overtime") ? mine(await ask("Overtime requests", ["overtime"], async () => (await inner["overtimeRequests"]["list"]({})).rows, [])) : [];
       const ids = new Set(people.map(p => p.id));
       const appraisals = want.has("appraisals")
-        ? (await ask("Appraisals", () => inner["appraisals"]["listAll"](), [])).filter(a => typeof a.workforceAgentId === "number" && ids.has(a.workforceAgentId))
+        ? (await ask("Appraisals", ["appraisals"], () => inner["appraisals"]["listAll"](), [])).filter(a => typeof a.workforceAgentId === "number" && ids.has(a.workforceAgentId))
         : [];
 
+      // Per person. The full profile is asked for only when a ticked part needs it, and its pay queries only when
+      // Pay is ticked — a documents-only file reads no pay table at all. People are read a few at a time.
       const perPerson = want.has("profile") || want.has("documents") || want.has("comments") || want.has("pay");
-      const employees: Array<{
-        traineeCode: string; fullName: string;
-        profile: Record<string, unknown> | null; candidate: Record<string, unknown> | null;
-        documents: Array<Record<string, unknown>>; comments: Array<Record<string, unknown>>; exit: Array<Record<string, unknown>>;
-        paymentMethods: Array<Record<string, unknown>>; payroll: Array<Record<string, unknown>>; adjustments: Array<Record<string, unknown>>;
-      }> = [];
-      for (const person of people) {
+      const seesManagementPay = (await import("./db")).canSeeManagementPay(role);
+      const PERSON_SHEETS: EmployeeFileSheetKey[] = [
+        ...(want.has("profile") ? ["employees", "recruitment"] as EmployeeFileSheetKey[] : []),
+        ...(want.has("documents") ? ["documents"] as EmployeeFileSheetKey[] : []),
+        ...(want.has("comments") ? ["comments"] as EmployeeFileSheetKey[] : []),
+        ...(want.has("pay") ? ["payroll", "adjustments", "paymentMethods"] as EmployeeFileSheetKey[] : []),
+      ];
+      let managementPayWithheld = 0;
+      const readPerson = async (person: Person) => {
         const code = person.traineeCode;
         const full = perPerson
-          ? await ask(`Profile of ${code}`, () => inner["workforce"]["getAgentFullProfile"]({ traineeCode: code }), null)
+          ? await ask(`Profile of ${code}`, PERSON_SHEETS, () => inner["workforce"]["getAgentFullProfile"]({ traineeCode: code, withPay: want.has("pay") }), null)
           : null;
         const agentRow: Record<string, unknown> = full?.agent ?? person;
         // A looked-up profile must be the person asked for — never somebody else's row under this code.
-        const sameRow = !full?.agent || full.agent.traineeCode === code;
-        const exit = want.has("exit") ? await ask("Exit / separation records", () => inner["separation"]["getByAgent"]({ agentCode: code }), []) : [];
-        employees.push({
-          traineeCode: code, fullName: String(agentRow.fullName ?? code),
+        const sameRow = !!full?.agent && full.agent.traineeCode === code;
+        const exit = want.has("exit") ? await ask("Exit / separation records", ["exit"], () => inner["separation"]["getByAgent"]({ agentCode: code }), []) : [];
+        if (want.has("pay") && sameRow && full?.payIncomplete) {
+          mark(["payroll", "adjustments"], "incomplete");
+          note(`Pay of ${String(agentRow.fullName ?? code)} (${code}): a payroll lookup failed, so the payslips and adjustments shown for them are INCOMPLETE. Do not treat this file as their full pay history; download again.`);
+        }
+        // Batch 72 (CTO review 15 Dec 2026): when a management employee's pay is withheld from this login, their
+        // bank and wallet details are withheld WITH it — the Pay part is all-or-nothing per person.
+        const management = !!agentRow.employeeType && agentRow.employeeType !== "agent";
+        const payAllowed = want.has("pay") && sameRow && canSeeMoney(role) && canSeePay(role) && (!management || seesManagementPay);
+        if (want.has("pay") && sameRow && canSeeMoney(role) && canSeePay(role) && management && !seesManagementPay) managementPayWithheld++;
+        return {
+          workforceAgentId: person.id, traineeCode: code, fullName: String(agentRow.fullName ?? code),
           profile: want.has("profile") && sameRow ? agentRow : null,
           candidate: want.has("profile") && sameRow ? (full?.candidate ?? null) : null,
           documents: want.has("documents") && sameRow ? (full?.documents ?? []) : [],
           comments: want.has("comments") && sameRow ? (full?.comments ?? []) : [],
           exit: exit.filter(x => x.agentCode === code),
-          paymentMethods: want.has("pay") && sameRow ? (full?.paymentMethods ?? []) : [],
-          payroll: want.has("pay") && sameRow ? (full?.payroll ?? []) : [],
-          adjustments: want.has("pay") && sameRow ? (full?.adjustments ?? []) : [],
-        });
+          paymentMethods: payAllowed ? (full?.paymentMethods ?? []) : [],
+          payroll: payAllowed ? (full?.payroll ?? []) : [],
+          adjustments: payAllowed ? (full?.adjustments ?? []) : [],
+        };
+      };
+      const employees: Array<Awaited<ReturnType<typeof readPerson>>> = [];
+      for (let i = 0; i < people.length; i += EMPLOYEE_FILE_BATCH) {
+        employees.push(...await Promise.all(people.slice(i, i + EMPLOYEE_FILE_BATCH).map(readPerson)));
       }
 
       // The standing privacy rules, said in words — so an empty sheet is never mistaken for "there is nothing".
       if (!canSeeMoney(role)) {
-        if (want.has("profile")) note("Profile: national ID, bank and other private identity fields are blank — the Hub shows them to HR, managers, finance and the owner only.");
-        if (want.has("documents")) note("Documents: not included — identity documents are for HR, managers, finance and the owner only.");
-        if (want.has("pay")) note("Pay: not included — salaries, payslips and payment details are for the people who handle pay only.");
+        if (want.has("profile")) { mark(["employees", "recruitment"], "partial"); note("Profile: national ID, bank and other private identity fields are blank — the Hub shows them to HR, managers, finance and the owner only."); }
+        if (want.has("documents")) { mark(["documents"], "withheld"); note("Documents: not included — identity documents are for HR, managers, finance and the owner only."); }
+        if (want.has("pay")) { mark(["payroll", "adjustments", "paymentMethods"], "withheld"); note("Pay: not included — salaries, payslips and payment details are for the people who handle pay only."); }
       } else if (!canSeePay(role)) {
-        if (want.has("pay")) note("Pay: not included — your login has no payroll access.");
-      } else if (want.has("pay") && people.some(p => p.employeeType && p.employeeType !== "agent") && !(await import("./db")).canSeeManagementPay(role)) {
-        note("Pay of management employees: not included — management salaries are handled by HR and the owner only.");
+        if (want.has("pay")) { mark(["payroll", "adjustments", "paymentMethods"], "withheld"); note("Pay: not included — your login has no payroll access."); }
+      } else if (managementPayWithheld > 0) {
+        mark(["payroll", "adjustments", "paymentMethods"], managementPayWithheld === employees.length ? "withheld" : "partial");
+        note(`Pay of management employees (${managementPayWithheld} in this file): not included — their salaries, payslips, bank and wallet details are for HR and the owner only.`);
       }
 
       const counts = {
         employees: employees.length, documents: employees.reduce((n, e) => n + e.documents.length, 0),
         payrollMonths: employees.reduce((n, e) => n + e.payroll.length, 0),
       };
-      await auditEntry(ctx.user, input.traineeCode ? "employee_file_download" : "employee_file_download_all", "agent", input.traineeCode ? employees[0]!.traineeCode : "ALL",
-        JSON.stringify({ sections: input.sections, includeFormer: input.includeFormer ?? false, ...counts, leftOut: leftOut.length }));
+      // Batch 72 (CTO review 15 Dec 2026): nothing is released unless the release is on record. The audit row is
+      // written FIRST and must succeed; if the log cannot be written, the person gets an error and no data.
+      // What is recorded is that the Hub handed the data to this login — it cannot know if a file was then saved.
+      const reference = crypto.randomBytes(5).toString("hex").toUpperCase();
+      const { writeAudit } = await import("./audit");
+      const recorded = await writeAudit(ctx.user, input.traineeCode ? "employee_file_download" : "employee_file_download_all", "agent", input.traineeCode ? employees[0]!.traineeCode : "ALL",
+        JSON.stringify({ reference, sections: input.sections, includeFormer: input.includeFormer ?? false, ...counts, leftOut: leftOut.length, incomplete: Object.values(sheetStatus).filter(v => v === "incomplete").length }));
+      if (recorded !== true) {
+        throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not record this download in its audit log, so nothing was released. Try again in a minute; if it repeats, tell the owner." });
+      }
 
       return {
         generatedAt: Date.now(),
         generatedBy: ctx.user?.name ?? ctx.user?.email ?? "unknown",
+        reference,
         scope: input.traineeCode ? "one" as const : "all" as const,
         sections: input.sections,
         employees, leaveRequests, leaveBalances, warnings: warningRows, appraisals, attendance, overtime,
-        leftOut,
+        leftOut, sheetStatus,
       };
     }),
 });

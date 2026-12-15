@@ -8,8 +8,8 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { getErrorMessage } from "@/lib/errorMessage";
 import { canDo, whoCan } from "@/lib/access";
 import {
-  EMPLOYEE_FILE_SECTIONS, EMPLOYEE_FILE_SECTION_LABELS, documentZipPath, employeeFileName, employeeFileSheets,
-  type EmployeeFilePayload, type EmployeeFileSection,
+  EMPLOYEE_FILE_SECTIONS, EMPLOYEE_FILE_SECTION_LABELS, allocateDocumentPaths, employeeFileName, employeeFileSheets,
+  type EmployeeFilePayload, type EmployeeFileSection, type EmployeeFileSheetOptions,
 } from "@shared/employeeFile";
 import { zipStore, type ZipEntry } from "@shared/zipStore";
 
@@ -27,9 +27,9 @@ function save(bytes: Uint8Array | ArrayBuffer, name: string, type: string) {
   setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
-function workbookBytes(file: EmployeeFilePayload): Uint8Array {
+function workbookBytes(file: EmployeeFilePayload, options: EmployeeFileSheetOptions): Uint8Array {
   const wb = XLSX.utils.book_new();
-  for (const sheet of employeeFileSheets(file)) {
+  for (const sheet of employeeFileSheets(file, options)) {
     const ws = XLSX.utils.aoa_to_sheet(sheet.rows);
     ws["!cols"] = (sheet.rows[0] ?? []).map((_, i) => ({ wch: Math.min(50, Math.max(12, ...sheet.rows.slice(0, 200).map(r => String(r[i] ?? "").length + 2))) }));
     XLSX.utils.book_append_sheet(wb, ws, sheet.name.slice(0, 31));
@@ -57,14 +57,19 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
         includeFormer: one ? undefined : includeFormer,
         sections: EMPLOYEE_FILE_SECTIONS.filter(s => picked.has(s)),
       })) as EmployeeFilePayload;
-      const notes = [...file.leftOut];
-      const sheetBytes = workbookBytes(file);
+      // Batch 72 (CTO review 15 Dec 2026): documents are fetched FIRST and the spreadsheet is written from the
+      // result — so a file that could not be fetched is never listed as present, every listed path exists exactly
+      // once, and each warning is written into the file itself, not only shown on screen.
+      const notes: string[] = [];
       const docs = one && withFiles && picked.has("documents") ? (file.employees[0]?.documents ?? []) : [];
       if (!one || docs.length === 0) {
-        save(sheetBytes, employeeFileName(file, "xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
         if (!one && picked.has("documents")) notes.push("Document FILES are not inside the all-employees download — the Documents sheet lists every document with its link. To get the files themselves, download one employee at a time.");
+        if (one && picked.has("documents") && !withFiles) notes.push("Document files were not asked for — the Documents sheet lists each document with its link.");
+        save(workbookBytes(file, { notes }), employeeFileName(file, "xlsx"), "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
       } else {
-        const entries: ZipEntry[] = [{ path: employeeFileName(file, "xlsx"), data: sheetBytes }];
+        const paths = allocateDocumentPaths(docs);
+        const written: Array<string | null> = [];
+        const entries: ZipEntry[] = [];
         const failed: string[] = [];
         for (let i = 0; i < docs.length; i++) {
           const doc = docs[i]!;
@@ -72,18 +77,21 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
           try {
             const res = await fetch(String(doc.fileUrl ?? ""));
             if (!res.ok) throw new Error(String(res.status));
-            entries.push({ path: documentZipPath(doc), data: new Uint8Array(await res.arrayBuffer()) });
+            entries.push({ path: paths[i]!, data: new Uint8Array(await res.arrayBuffer()) });
+            written.push(paths[i]!);
           } catch {
             failed.push(String(doc.docType ?? "document"));
+            written.push(null);
           }
         }
         if (failed.length) notes.push(`${failed.length} of ${docs.length} document file(s) could NOT be put in the zip (${failed.join(", ")}). They are still listed, with their links, on the Documents sheet — open them from there.`);
         setBusy("Building the zip…");
-        save(zipStore(entries), employeeFileName(file, "zip"), "application/zip");
+        save(zipStore([{ path: employeeFileName(file, "xlsx"), data: workbookBytes(file, { documentPaths: written, notes }) }, ...entries]), employeeFileName(file, "zip"), "application/zip");
       }
+      notes.unshift(...file.leftOut);
       toast.success(one ? `Employee file downloaded for ${file.employees[0]?.fullName ?? traineeCode}.` : `Downloaded the data of ${file.employees.length} employees.`);
       for (const n of notes) sticky(n);
-      sticky("This file holds personal data. Keep it private and delete it when you no longer need it. The download was recorded in the audit log.");
+      sticky(`This file holds personal data. Keep it private and delete it when you no longer need it. The audit log recorded that the data was handed to you (reference ${file.reference}).`);
       setOpen(false);
     } catch (e) {
       toast.error(getErrorMessage(e, "The download failed — nothing was saved to your computer."));
@@ -132,7 +140,7 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
             </label>
           )}
           <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
-            This file holds personal data. Every download is recorded in the audit log with your name.
+            This file holds personal data. The Hub records in its audit log, with your name, that the data was handed to you — and hands over nothing if that record cannot be written.
           </div>
           <div className="flex justify-end gap-2">
             <Button variant="outline" size="sm" disabled={!!busy} onClick={() => setOpen(false)}>Cancel</Button>
