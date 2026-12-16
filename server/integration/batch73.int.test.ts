@@ -34,6 +34,12 @@ const noon = (day: string) => Date.parse(`${day}T10:00:00Z`);
 const monthBefore = (day: string, months: number) => { const d = new Date(`${day}T00:00:00Z`); d.setUTCMonth(d.getUTCMonth() - months); return d.toISOString().slice(0, 7); };
 const cycleKey = (day: string) => { const d = new Date(`${day}T00:00:00Z`); if (d.getUTCDate() >= 26) d.setUTCMonth(d.getUTCMonth() + 1); return d.toISOString().slice(0, 7); };
 /** Everything the Hub holds under a label or number, per table. */
+/** Batch 74: the repair applies only what was reviewed — look first, then send back the versions that were shown. */
+const fixReviewed = async (role = "admin") => {
+  const seen = await appRouter.createCaller(staff("hr")).crdtsArchive.independenceCheck();
+  if (!seen.found.length) return { checked: 0, found: [] as typeof seen.found, skipped: [] as Array<{ number: string; why: string }> };
+  return appRouter.createCaller(staff(role)).crdtsArchive.independenceFix({ reviewed: seen.found.map(f => ({ number: f.number, version: f.version })) });
+};
 const under = async (label: string) => {
   const out: Record<string, number> = {};
   for (const t of HISTORY) {
@@ -142,7 +148,7 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     const check = await appRouter.createCaller(staff("hr")).crdtsArchive.independenceCheck();
     expect(check.found.map(r => [r.number, r.unowned, r.moved])).toEqual([["114041", DAILY.length, 0]]);
     await raw.query("UPDATE workforce_agents SET joinDate=? WHERE traineeCode='T-MI'", [noon(cairoDay(1))]);
-    const fixed = await appRouter.createCaller(staff("admin")).crdtsArchive.independenceFix();
+    const fixed = await fixReviewed();
     expect(fixed.found[0]).toMatchObject({ number: "114041", moved: DAILY.length, unowned: 0 });
     expect(await under("114041 (0)")).toEqual({});
     expect((await q<{ date: string; workforceAgentId: number }>("SELECT date, workforceAgentId FROM client_logouts WHERE crdts = '114041' ORDER BY date")).map(r => [r.date, r.workforceAgentId])).toEqual([[cairoDay(1), mia], [cairoDay(3), mia]]);
@@ -159,7 +165,9 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     expect(((saved as { warnings?: string[] }).warnings ?? []).join("\n")).toMatch(/Omar Stays's own records under CRDTS 114500 \(\d+ records?\) were set aside and stay theirs\. Whoever is given 114500 next starts with nothing from Omar Stays\./);
     expect(await under("114500")).toEqual({});
     expect(await under("114500 (1)")).toEqual({ ...all(DAILY), commissions: 1, coaching_cases: 1 });
-    expect(await q("SELECT crdts, previousAgentId, previousStatus FROM crdts_archive")).toEqual([{ crdts: "114500 (1)", previousAgentId: omar, previousStatus: "number removed" }]);
+    expect(await q("SELECT crdts, previousAgentId, previousStatus FROM crdts_archive WHERE previousStatus <> 'number given'")).toEqual([{ crdts: "114500 (1)", previousAgentId: omar, previousStatus: "number removed" }]);
+    // Batch 74: the day a number is GIVEN is recorded too, so the rule never has to guess it from the hiring date.
+    expect(await q("SELECT crdts, newAgentId, previousStatus FROM crdts_archive WHERE previousStatus = 'number given'")).toEqual([{ crdts: "114777", newAgentId: omar, previousStatus: "number given" }]);
 
     const nour = await person("T-NO", "Nour Next", cairoDay(0));
     const given = await appRouter.createCaller(staff("hr")).workforce.update({ traineeCode: "T-NO", crdts: "114500" });
@@ -170,7 +178,12 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     await dbFns.upsertCycleStats([{ crdts: "114500", date: cairoDay(-5), cycleKey: cycleKey(cairoDay(-5)), loginHours: 8, totalCalls: 80, revenue: 40, cost: 10, profit: 30 }]);
     await dbFns.upsertCycleStats([{ crdts: "114500", date: cairoDay(0), cycleKey: cycleKey(cairoDay(0)), loginHours: 8, totalCalls: 90, revenue: 40, cost: 10, profit: 30 }]);
     expect((await q<{ date: string }>("SELECT date FROM cycle_stats WHERE crdts = '114500 (1)' ORDER BY date")).map(r => r.date)).toEqual([cairoDay(-20), cairoDay(-5)]);
-    expect((await q<{ date: string }>("SELECT date FROM cycle_stats WHERE crdts = '114500'")).map(r => r.date)).toEqual([cairoDay(0)]);
+    // Batch 74: the hand-over DAY itself — Omar gave the number up and Nour received it on the same day, so either
+    // may have dialled. It is nobody's and flagged; from the next day on the number is Nour's alone.
+    expect(await under("114500")).toEqual({});
+    expect((await q<{ date: string }>("SELECT date FROM cycle_stats WHERE crdts = '114500 (0)'")).map(r => r.date)).toEqual([cairoDay(0)]);
+    await dbFns.upsertCycleStats([{ crdts: "114500", date: cairoDay(1), cycleKey: cycleKey(cairoDay(1)), loginHours: 8, totalCalls: 95, revenue: 40, cost: 10, profit: 30 }]);
+    expect((await q<{ date: string }>("SELECT date FROM cycle_stats WHERE crdts = '114500'")).map(r => r.date)).toEqual([cairoDay(1)]);
     void nour;
   });
 
@@ -219,8 +232,8 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     expect(before.found[0]!.to).toEqual({ "Emma Leaver (T-EM)": 3 });
     expect(await under("114041")).toEqual({ cycle_stats: 2, commissions: 2 }); // the check changed nothing
 
-    await expect(appRouter.createCaller(staff("hr")).crdtsArchive.independenceFix()).rejects.toMatchObject({ code: "FORBIDDEN" });
-    const fixed = await appRouter.createCaller(staff("admin")).crdtsArchive.independenceFix();
+    await expect(fixReviewed("hr")).rejects.toMatchObject({ code: "FORBIDDEN" });
+    const fixed = await fixReviewed();
     expect(fixed.found[0]).toMatchObject({ number: "114041", moved: 2, clashes: 1 });
     // Emma's old dialer day and one commission moved to her; Mia keeps only her own day.
     expect((await q<{ date: string }>("SELECT date FROM cycle_stats WHERE crdts='114041'")).map(r => r.date)).toEqual([cairoDay(-1)]);
@@ -232,7 +245,7 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     expect((await appRouter.createCaller(staff("hr")).workforce.getAgentFullProfile({ traineeCode: "T-MI" }))!.payroll).toEqual([]);
     expect(await q("SELECT action FROM audit_log WHERE action='crdts_independence_fix'")).toHaveLength(1);
     // Running it again moves nothing more.
-    expect((await appRouter.createCaller(staff("admin")).crdtsArchive.independenceFix()).found.reduce((n, r) => n + r.moved, 0)).toBe(0);
+    expect((await fixReviewed()).found.reduce((n, r) => n + r.moved, 0)).toBe(0);
     void mia;
   });
 
@@ -255,7 +268,7 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     expect(check.found[0]!.to).toEqual({ "Kenzy Moved (T-KZ)": 2 });
     expect(await q("SELECT id FROM crdts_archive")).toEqual([]); // looking changed nothing
 
-    await appRouter.createCaller(staff("admin")).crdtsArchive.independenceFix();
+    await fixReviewed();
     expect(await q("SELECT crdts, previousAgentId, previousStatus FROM crdts_archive")).toEqual([{ crdts: "114321 (1)", previousAgentId: kenzy, previousStatus: "found from salary records" }]);
     expect((await q<{ date: string }>("SELECT date FROM cycle_stats WHERE crdts='114321'")).map(r => r.date)).toEqual([cairoDay(-2)]);
     expect((await q<{ date: string }>("SELECT date FROM cycle_stats WHERE crdts='114321 (1)'")).map(r => r.date)).toEqual([cairoDay(-150)]);
@@ -283,7 +296,7 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     expect(((back as { warnings?: string[] } | undefined)?.warnings ?? []).join("\n")).toMatch(/Kenzy Moved held CRDTS 114055 before and nobody had it in between, so 1 record of theirs under it is joined back to the number\./);
     expect(await under("114055")).toEqual({ cycle_stats: 1 });
     expect(await under("114055 (1)")).toEqual({});
-    expect(await q("SELECT previousStatus FROM crdts_archive")).toEqual([{ previousStatus: "number returned" }]);
+    expect(await q("SELECT previousStatus FROM crdts_archive WHERE previousStatus <> 'number given'")).toEqual([{ previousStatus: "number returned" }]);
   });
 
   it("…but if someone else held the number in between, the two stretches stay apart", async () => {
@@ -291,8 +304,10 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     await dbFns.upsertCycleStats([{ crdts: "114066", date: cairoDay(-100), cycleKey: "x", loginHours: 8, totalCalls: 1, revenue: 1, cost: 1, profit: 1 }]);
     const hr = appRouter.createCaller(staff("hr")).workforce;
     await hr.update({ traineeCode: "T-A", crdts: "114067" });                            // first person loses 114066
+    await raw.query("UPDATE crdts_archive SET archivedAt=?", [noon(cairoDay(-60))]);      // …which happened 60 days ago
     await person("T-B", "Second Person", cairoDay(-50));
     await hr.update({ traineeCode: "T-B", crdts: "114066" });
+    await raw.query("UPDATE crdts_archive SET archivedAt=? WHERE crdts='114066' AND previousStatus='number given'", [noon(cairoDay(-50))]);
     await dbFns.upsertCycleStats([{ crdts: "114066", date: cairoDay(-20), cycleKey: "x", loginHours: 8, totalCalls: 1, revenue: 1, cost: 1, profit: 1 }]);
     await hr.update({ traineeCode: "T-B", crdts: "114068" });                            // second person loses it too
     await hr.update({ traineeCode: "T-A", crdts: "114066" });                            // …and the first gets it back
@@ -356,6 +371,6 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     expect((saved as { warnings?: string[] } | undefined)?.warnings ?? []).toEqual([]);
     await dbFns.upsertCycleStats([{ crdts: "114999", date: cairoDay(0), cycleKey: cycleKey(cairoDay(0)), loginHours: 8, totalCalls: 80, revenue: 40, cost: 10, profit: 30 }]);
     expect(await under("114999")).toEqual({ cycle_stats: 1 });
-    expect(await q("SELECT id FROM crdts_archive")).toEqual([]);
+    expect(await q("SELECT id FROM crdts_archive WHERE previousStatus <> 'number given'")).toEqual([]);
   });
 });

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { toCsv } from "@/lib/paymentCsv";
 import { trpc } from "@/lib/trpc";
 import { recentMonths } from "@/lib/cycle";
 import { Card, CardContent } from "@/components/ui/card";
@@ -263,7 +264,7 @@ export default function PerformanceReports() {
   function exportCSV() {
     const header = ["CRDTS", "Agent Code", "Alias", "Revenue ($)", "Login Hours", "Profit ($)", "Rev/Hr ($)"];
     const rows = filtered.map(s => [s.crdts, s.agentCode ?? "", s.alias ?? "", s.totalRevenue.toFixed(2), s.totalLoginHours.toFixed(1), s.totalProfit.toFixed(2), s.avgRevPerHr.toFixed(2)]);
-    const csv = [header, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const csv = toCsv([header, ...rows]); // Batch 74 (S7): names and aliases are written as text, never run as formulas
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");

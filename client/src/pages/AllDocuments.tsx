@@ -16,6 +16,7 @@ import {
   MessageSquare, ChevronDown, ChevronRight, Upload, PlusCircle,
 } from "lucide-react";
 import { toast } from "sonner";
+import { documentCsvRows, toCsv, type DocGroup } from "@/lib/paymentCsv";
 
 type AgentDocument = {
   id: number;
@@ -201,29 +202,17 @@ export default function AllDocuments() {
     });
   }
 
+  // Batch 74 (engineering audit S6): the file is exactly the people and documents on screen.
+  const exportRows = documentCsvRows(filteredGroups as DocGroup[], statusFilter, docTypeLabel);
+  const exportPeople = new Set(exportRows.slice(1).map(r => r[0])).size;
   function exportCSV() {
-    const docs = allDocs as AgentDocument[];
-    if (docs.length === 0) { toast.error("Nothing to export"); return; }
-    const agentMap: Record<string, { fullName: string; alias?: string | null }> = {};
-    for (const a of agentList) agentMap[a.traineeCode] = { fullName: a.fullName, alias: a.alias };
-    const headers = ["Agent Code", "Full Name", "Alias", "Document Type", "File Name", "Status", "Upload Date", "Admin Note"];
-    const rows = docs.map(d => [
-      d.traineeCode,
-      agentMap[d.traineeCode]?.fullName ?? "",
-      agentMap[d.traineeCode]?.alias ?? "",
-      docTypeLabel(d.docType),
-      d.fileName ?? "",
-      d.status,
-      d.uploadedAt ? new Date(d.uploadedAt).toLocaleDateString("en-US") : "",
-      d.adminComment ?? "",
-    ]);
-    const csv = [headers, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
-    const blob = new Blob([csv], { type: "text/csv" });
+    if (exportRows.length <= 1) { toast.error("Nothing on screen to export"); return; }
+    const blob = new Blob([toCsv(exportRows)], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
-    a.href = url; a.download = `documents-${new Date().toISOString().slice(0, 10)}.csv`; a.click();
+    a.href = url; a.download = `documents-${statusFilter}-${new Date().toISOString().slice(0, 10)}.csv`; a.click();
     URL.revokeObjectURL(url);
-    toast.success(`Exported ${docs.length} records`);
+    toast.success(`Exported ${exportRows.length - 1} row(s) for ${exportPeople} ${exportPeople === 1 ? "person" : "people"} — what is on screen`);
   }
 
   return (
@@ -243,7 +232,7 @@ export default function AllDocuments() {
             </Button>
           </div>
           <Button size="sm" variant="outline" className="gap-1.5" onClick={exportCSV}>
-            <Download className="h-3.5 w-3.5" /> Export CSV
+            <Download className="h-3.5 w-3.5" /> Export CSV ({exportPeople} {exportPeople === 1 ? "person" : "people"}, {Math.max(0, exportRows.length - 1)} rows)
           </Button>
         </div>
 

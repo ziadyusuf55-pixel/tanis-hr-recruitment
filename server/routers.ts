@@ -3598,9 +3598,14 @@ const workforceRouter = router({
       if (!agent) return null;
       // Use the resolved traineeCode for sub-queries
       const resolvedCode = agent.traineeCode ?? lookup;
+      // Batch 74 (engineering audit S4, P2): bank and wallet details are pay data. They are read only when pay is asked
+      // for AND this login may see this person's pay — the same rule on the profile, the lists and the download.
+      const _isManagement = !!(agent as { employeeType?: string | null }).employeeType && (agent as { employeeType?: string | null }).employeeType !== "agent";
+      const _mayReadBank = input.withPay !== false && canSeeMoney(ctx.user?.role) && canSeePay(ctx.user?.role)
+        && (!_isManagement || (await import("./db")).canSeeManagementPay(ctx.user?.role));
       const [documents, paymentMethods, comments] = await Promise.all([
         getDocumentsByCode(resolvedCode),
-        getPaymentMethodsByCode(resolvedCode),
+        _mayReadBank ? getPaymentMethodsByCode(resolvedCode) : Promise.resolve([] as Awaited<ReturnType<typeof getPaymentMethodsByCode>>),
         getCommentsByCode(resolvedCode),
       ]);
       // Payroll: the live v2 pipeline inserts rows with candidateId NULL and keys
@@ -3658,7 +3663,7 @@ const workforceRouter = router({
       // Batch 31: a management employee's pay leaves for HR and the owner only.
       if ((agent as { employeeType?: string | null }).employeeType && (agent as { employeeType?: string | null }).employeeType !== "agent"
         && !(await import("./db")).canSeeManagementPay(ctx.user?.role)) {
-        return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments, payIncomplete: false };
+        return { agent, documents, paymentMethods: [] as typeof paymentMethods, comments, candidate: candidate ?? null, payroll: ([] as typeof payroll), adjustments: [] as typeof adjustments, payIncomplete: false, payWithheld: "management" as const };
       }
       return { agent, documents, paymentMethods, comments, candidate: candidate ?? null, payroll: payroll ?? [], adjustments, payIncomplete: wantPay && payIncomplete };
     }),
@@ -3904,8 +3909,19 @@ const agentCommentsRouter = router({
 const paymentMethodsRouter = router({
   listMine: agentProcedure.query(({ ctx }) => getPaymentMethodsByCode(ctx.agent.traineeCode)),
 
-  listAll: roleProcedure("hr", "finance", "manager").query(() => listAllPaymentMethods()),
-  listGrouped: roleProcedure("hr", "finance", "manager").query(() => listPaymentMethodsGrouped()),
+  // Batch 74 (engineering audit S4): a management employee's bank and wallet details are part of their pay — HR and
+  // the owner only, on every screen. Managers and finance get the same lists without those people.
+  listAll: roleProcedure("hr", "finance", "manager").query(async ({ ctx }) => {
+    const rows = await listAllPaymentMethods();
+    return (await import("./db")).hideManagementPayRows(ctx.user.role, rows.map(r => ({ ...r, agentCode: r.traineeCode }))).then(kept => kept.map(({ agentCode: _a, ...r }) => r));
+  }),
+  listGrouped: roleProcedure("hr", "finance", "manager").query(async ({ ctx }) => {
+    const groups = await listPaymentMethodsGrouped();
+    const { canSeeManagementPay, managementPayrollIdentity } = await import("./db");
+    if (canSeeManagementPay(ctx.user.role)) return groups;
+    const m = await managementPayrollIdentity();
+    return groups.filter(g => !m.codes.has((g as { traineeCode: string }).traineeCode));
+  }),
 
   upsert: agentProcedure
     .input(z.object({
@@ -3952,6 +3968,7 @@ const paymentMethodsRouter = router({
     .mutation(async ({ ctx, input }) => {
       const before = await paymentMethodById(input.id);
       if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found" });
+      await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { agentCode: before.traineeCode }); // Batch 74 (S4)
       await addPaymentMethodComment(input.id, input.comment);
       await auditEntry(ctx.user, "payment_method_comment", "agent", before.traineeCode, JSON.stringify({ id: input.id, comment: input.comment }));
     }),
@@ -3972,6 +3989,7 @@ const paymentMethodsRouter = router({
     }))
     .mutation(async ({ ctx, input }) => {
       if (!(await getWorkforceAgentByCode(input.traineeCode))) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
+      await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { agentCode: input.traineeCode }); // Batch 74 (S4)
       const before = input.id ? await paymentMethodById(input.id) : null;
       await upsertPaymentMethod(input);
       await auditEntry(ctx.user, input.id ? "payment_method_update" : "payment_method_add", "agent", input.traineeCode, undefined, { before, after: input });
@@ -3983,6 +4001,7 @@ const paymentMethodsRouter = router({
       // dialer agents and blocked nothing. Deleting is allowed; it is logged with the full record that was removed.
       const before = await paymentMethodById(input.id);
       if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found" });
+      await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { agentCode: before.traineeCode }); // Batch 74 (S4)
       await deletePaymentMethod(input.id);
       await auditEntry(ctx.user, "payment_method_delete", "agent", before.traineeCode, undefined, { before });
     }),
@@ -3992,6 +4011,7 @@ const paymentMethodsRouter = router({
       // The method must be this person's — otherwise the old code cleared their preferred method and set none.
       const target = await paymentMethodById(input.id);
       if (!target || target.traineeCode !== input.traineeCode) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found for this employee" });
+      await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { agentCode: input.traineeCode }); // Batch 74 (S4)
       await setPaymentMethodPreferred(input.id, input.traineeCode);
       await auditEntry(ctx.user, "payment_method_set_preferred", "agent", input.traineeCode, JSON.stringify({ id: input.id }));
     }),
@@ -8533,7 +8553,7 @@ const adjustmentsRouter = router({
       const crdts = await resolveCrdtsForWrite(input.crdts);
       const { resolveWorkforceAgentIdForWrite } = await import("./db");
       // Batch 6 item 13. A04: agents with no dialer number are entered by staff code — resolve that to the owner too.
-      const workforceAgentId = await resolveWorkforceAgentIdForWrite(crdts, crdts);
+      const workforceAgentId = await resolveWorkforceAgentIdForWrite(crdts, crdts, undefined, input.month); // Batch 74: owned by whoever held the number in THAT month
       // Batch 31: bonuses and deductions on a management employee are entered by HR or the owner only.
       await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { workforceAgentId, crdts });
       const result = await db.insert(payrollAdjustments).values({
@@ -8658,7 +8678,9 @@ const commissionRouter = router({
         const own = fileOwner(r.crdts, period);
         ownerOf.set(r, own);
         if (own.why === "two-people") {
-          warnings.push({ crdts: r.crdts, type: "number_changed_hands", message: `CRDTS ${r.crdts} changed hands during ${period}: ${own.other?.fullName ?? own.other?.traineeCode ?? "the previous holder"} and ${own.holder?.fullName ?? own.holder?.traineeCode ?? "the present holder"} both worked under it. The file has ONE figure (EGP ${r.commissionEgp}); the Hub cannot split it. It is saved under the number as it is now — check it by hand before anyone is paid from it.` });
+          warnings.push({ crdts: r.crdts, type: "number_changed_hands", message: `NOT SAVED: CRDTS ${r.crdts} changed hands during ${period} — ${own.other?.fullName ?? own.other?.traineeCode ?? "the previous holder"} and ${own.holder?.fullName ?? own.holder?.traineeCode ?? "the present holder"} both worked under it. The file has ONE figure (EGP ${r.commissionEgp}) and the Hub cannot split it, so nothing was saved and no employee sees it. Decide each person's share and type it on each person's payroll row by hand — the Hub keeps no commission record for this period.` });
+        } else if (own.why === "nobody" || (own.why === "no-period" && own.workforceAgentId == null && own.holder)) {
+          warnings.push({ crdts: r.crdts, type: "nobody_held_number", message: `NOT SAVED: nobody the Hub knows held CRDTS ${r.crdts} in ${period ?? "that period"} (it was between two people then), so EGP ${r.commissionEgp} was not saved. If a join date or a last working day is wrong, correct it and upload again.` });
         } else if (own.why === "previous" && own.holder) {
           warnings.push({ crdts: r.crdts, type: "previous_holder", message: `CRDTS ${r.crdts} for ${period} was earned by ${own.holder.fullName ?? own.holder.traineeCode} (${own.holder.traineeCode}), who held the number then — EGP ${r.commissionEgp} is filed under them, not under the person who holds ${r.crdts} today.` });
         }
@@ -8666,8 +8688,10 @@ const commissionRouter = router({
       /** What a row is stored under: its owner's label when the Hub knows who held the number then. */
       const storedAs = (row: typeof candidateRows[number]) => {
         const own = ownerOf.get(row);
-        return own && (own.why === "previous" || own.why === "current" || own.why === "two-people") ? own.crdts : (legacyMap.get(row.crdts) ?? row.crdts);
+        return own && (own.why === "previous" || own.why === "current") ? own.crdts : (legacyMap.get(row.crdts) ?? row.crdts);
       };
+      /** Ambiguous or nobody's: kept out of the commission ledger altogether (engineering audit S2). */
+      const undecided = (row: typeof candidateRows[number]) => { const own = ownerOf.get(row); return !!own && (own.why === "two-people" || own.why === "nobody" || (own.why === "no-period" && own.workforceAgentId == null && !!own.holder)); };
       // Rows that match no agent (current number or a leaver's archived label) are skipped and listed.
       const { workforceAgents: _cuWa } = await import("../drizzle/schema");
       const { crdtsCandidates: _cuCands } = await import("./db");
@@ -8675,9 +8699,20 @@ const commissionRouter = router({
       const knownIds = new Set<string>();
       for (const a of _cuRoster) if (a.crdts) for (const id of _cuCands(String(a.crdts))) knownIds.add(id);
       // A row for a month in which NOBODY the Hub knows held the number is not saved under today's holder.
-      const isKnown = (row: typeof candidateRows[number]) => ownerOf.get(row)?.why !== "nobody" && (knownIds.has(String(row.crdts).trim()) || knownIds.has(crdtsMap.get(row.crdts) ?? "") || knownIds.has(storedAs(row)));
-      const validRows = candidateRows.filter(r => isKnown(r));
-      const unmatched = candidateRows.filter(r => !isKnown(r));
+      const isKnown = (row: typeof candidateRows[number]) => knownIds.has(String(row.crdts).trim()) || knownIds.has(crdtsMap.get(row.crdts) ?? "") || knownIds.has(storedAs(row));
+      const decided = candidateRows.filter(r => !undecided(r));
+      const heldBack = candidateRows.filter(undecided);
+      // A row already on file for the same number and cycle that is tied to a DIFFERENT person is never overwritten.
+      const onFile = await db.select({ crdts: commissions.crdts, paymentCycle: commissions.paymentCycle, workforceAgentId: commissions.workforceAgentId }).from(commissions).where((await import("drizzle-orm")).eq(commissions.paymentCycle, input.paymentCycle));
+      const otherOwner = (row: typeof candidateRows[number]) => {
+        const mineId = ownerOf.get(row)?.workforceAgentId ?? null;
+        const there = onFile.find(o => o.crdts === storedAs(row) && o.paymentCycle === input.paymentCycle);
+        return !!there && there.workforceAgentId != null && mineId != null && there.workforceAgentId !== mineId;
+      };
+      const conflicting = decided.filter(r => isKnown(r) && otherOwner(r));
+      for (const r of conflicting) warnings.push({ crdts: r.crdts, type: "owner_conflict", message: `NOT SAVED: a commission for CRDTS ${r.crdts} in ${input.paymentCycle} is already on file for a different person. EGP ${r.commissionEgp} was not saved and the existing record was not changed — check both by hand.` });
+      const validRows = decided.filter(r => isKnown(r) && !otherOwner(r));
+      const unmatched = decided.filter(r => !isKnown(r));
       for (const r of unmatched) {
         warnings.push({ crdts: r.crdts, type: "unmatched_agent", message: `Skipped: no agent holds "${r.crdts}"${r.alias ? ` (${r.alias})` : ""} — EGP ${r.commissionEgp} was NOT saved. Fix the number on the agent's profile or in the file and upload again.` });
       }
@@ -8688,7 +8723,7 @@ const commissionRouter = router({
         const chunk = validRows.slice(i, i + CHUNK);
         const values = chunk.map(row => ({
           crdts: storedAs(row),
-          workforceAgentId: ownerOf.get(row)?.why === "two-people" ? null : (ownerOf.get(row)?.workforceAgentId ?? null),
+          workforceAgentId: ownerOf.get(row)?.workforceAgentId ?? null,
           alias: row.alias ?? null,
           commissionEgp: String(row.commissionEgp),
           performanceMonth: row.performanceMonth ?? null,
@@ -8709,12 +8744,15 @@ const commissionRouter = router({
           });
           count += chunk.length;
         } catch (err) {
-          warnings.push({ crdts: chunk.map(r => r.crdts).join(", "), type: "insert_error", message: String(err) });
+          // Batch 74 (engineering audit S8): the database's own error text can carry row data — it goes to the server log.
+          const ref = crypto.randomBytes(4).toString("hex").toUpperCase();
+          console.error(`[commission upload ${ref}]`, err);
+          warnings.push({ crdts: chunk.map(r => r.crdts).join(", "), type: "insert_error", message: `NOT SAVED: these rows could not be written (reference ${ref}). Nothing was saved for them — upload again; if it repeats, give the owner this reference.` });
         }
       }
       void writeCommissionToPayroll; void toSubunit; // no longer used here (kept exported for the data-repair script)
       await auditEntry(ctx.user, "commission_upload", "commission", input.paymentCycle, JSON.stringify({ count, skippedUnmatched: unmatched.map(r => r.crdts), warnings: warnings.length, uploadedBy: ctx.user?.name ?? ctx.user?.email }));
-      return { count, skipped: unmatched.length, warnings };
+      return { count, skipped: unmatched.length + heldBack.length + conflicting.length, warnings };
     }),
 
   // Update a single commission record amount. Reference data only — payroll is never touched (owner decision 18 Nov 2026).
@@ -8851,17 +8889,20 @@ const commissionRouter = router({
       const { eq, or } = await import("drizzle-orm");
       const agent = await getWorkforceAgentByCode(ctx.agent.traineeCode);
       const crdts = agent?.crdts || ctx.agent.traineeCode;
-      const rows = await db.select().from(commissions)
+      // Batch 74 (engineering audit S2): a reused number is not an identity. A row tied to ANOTHER person is never
+      // this person's, whatever number it sits under; an untied (older) row is matched by the number as before.
+      const mine = <T extends { workforceAgentId?: number | null }>(r: T) => r.workforceAgentId == null || (agent?.id != null && r.workforceAgentId === agent.id);
+      const rows = (await db.select().from(commissions)
         .where(or(eq(commissions.crdts, crdts), eq(commissions.crdts, ctx.agent.traineeCode)))
-        .orderBy(commissions.paymentCycle);
+        .orderBy(commissions.paymentCycle)).filter(mine);
       // Batch 10 (FIN-07): a commission is "upcoming" only until the payroll month it rides on is paid.
       // Nothing marks commission rows paid, so without this every past commission showed as "due" forever.
       const { payrollRecords } = await import("../drizzle/schema");
       const { and: andOp, inArray: inArr } = await import("drizzle-orm");
       const months = Array.from(new Set(rows.map(r => r.paymentCycle).filter(Boolean)));
       if (!months.length) return rows;
-      const paid = await db.select({ month: payrollRecords.month, crdts: payrollRecords.crdts }).from(payrollRecords)
-        .where(andOp(inArr(payrollRecords.month, months), eq(payrollRecords.paymentStatus, "paid")));
+      const paid = (await db.select({ month: payrollRecords.month, crdts: payrollRecords.crdts, workforceAgentId: payrollRecords.workforceAgentId }).from(payrollRecords)
+        .where(andOp(inArr(payrollRecords.month, months), eq(payrollRecords.paymentStatus, "paid")))).filter(mine); // someone else's paid salary never hides this person's commission
       const paidKey = new Set(paid.map(p => `${p.crdts}|${p.month}`));
       return rows
         .filter(r => !paidKey.has(`${r.crdts}|${r.paymentCycle}`))
@@ -10384,12 +10425,18 @@ const crdtsArchiveRouter = router({
   independenceCheck: roleProcedure("hr", "manager").query(async () => {
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was checked." });
-    const { refileNumber } = await import("./crdtsOwnership");
+    const { refileNumber, loadSnapshot, reportVersion } = await import("./crdtsOwnership");
     const numbers = await everyKnownNumber(db);
+    // Batch 74 (engineering audit P1, S3): who held what is read ONCE for the whole check; a number that cannot be
+    // read is listed as failed, never as clean; the preview shows everything the repair would do, ties included.
+    let snapshot;
+    try { snapshot = await loadSnapshot(db); }
+    catch (error) { console.error("[independenceCheck]", error); throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not read who held which number, so nothing was checked. This is not the same as finding nothing — try again." }); }
+    for (const n of Array.from(snapshot.untraced.keys())) if (!numbers.includes(n)) numbers.push(n);
     const found = [];
     for (const n of numbers) {
-      const r = await refileNumber(db, n, { dryRun: true });
-      if (r.moved || r.clashes || r.twoPeople || r.unowned) found.push(r);
+      const r = await refileNumber(db, n, { dryRun: true, snapshot });
+      if (r.failed || r.moved || r.tied || r.clashes || r.twoPeople || r.unowned) found.push({ ...r, version: reportVersion(r) });
     }
     // Staff codes (T-…): one code must mean one person, and one person should have one record.
     const { workforceAgents, agentCredentials, batchCandidates } = await import("../drizzle/schema");
@@ -10416,23 +10463,34 @@ const crdtsArchiveRouter = router({
       .sort((a, b) => a.name.localeCompare(b.name));
     return { checked: numbers.length, found, sharedCodes, twice };
   }),
-  /** Moves those records to the people they belong to. Owner / admin only; audited; no amount is changed, nothing is deleted. */
-  independenceFix: adminProcedure.mutation(async ({ ctx }) => {
-    const db = await getDb();
-    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was changed." });
-    const { refileNumber } = await import("./crdtsOwnership");
-    const numbers = await everyKnownNumber(db);
-    const done = [];
-    for (const n of numbers) {
-      const r = await refileNumber(db, n);
-      if (r.moved || r.tied || r.clashes || r.twoPeople || r.unowned) done.push(r);
-    }
-    await auditEntry(ctx.user, "crdts_independence_fix", "crdts", "ALL", JSON.stringify({
-      checked: numbers.length, moved: done.reduce((n, r) => n + r.moved, 0), tied: done.reduce((n, r) => n + r.tied, 0),
-      clashes: done.reduce((n, r) => n + r.clashes, 0), numbers: done.filter(r => r.moved).map(r => ({ number: r.number, moved: r.moved, to: r.to })),
-    }));
-    return { checked: numbers.length, found: done };
-  }),
+  /**
+   * Moves those records to the people they belong to. Owner / admin only; no amount is changed, nothing is deleted.
+   * Batch 74 (engineering audit S3): it applies only what the person REVIEWED — each number comes with the version
+   * shown on the check; a number that changed since is skipped and said so. Each number is one transaction (all or
+   * nothing) and is written to the audit log as soon as it is done, not at the end.
+   */
+  independenceFix: adminProcedure
+    .input(z.object({ reviewed: z.array(z.object({ number: z.string().regex(/^\d{3,12}$/), version: z.string().max(80) })).min(1).max(1000) }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was changed." });
+      const { refileNumber, loadSnapshot, reportVersion } = await import("./crdtsOwnership");
+      const done = [];
+      const skipped: Array<{ number: string; why: string }> = [];
+      for (const item of input.reviewed) {
+        let snapshot;
+        try { snapshot = await loadSnapshot(db); }
+        catch (error) { console.error("[independenceFix]", error); skipped.push({ number: item.number, why: "the list of who held this number could not be read" }); continue; }
+        const now = await refileNumber(db, item.number, { dryRun: true, snapshot });
+        if (now.failed) { skipped.push({ number: item.number, why: now.failed }); continue; }
+        if (reportVersion(now) !== item.version) { skipped.push({ number: item.number, why: "its records changed since you looked — check again" }); continue; }
+        const r = await refileNumber(db, item.number, { snapshot });
+        if (r.failed) { skipped.push({ number: item.number, why: r.failed }); continue; }
+        done.push(r);
+        await auditEntry(ctx.user, "crdts_independence_fix", "crdts", item.number, JSON.stringify({ moved: r.moved, tied: r.tied, clashes: r.clashes, unowned: r.unowned, twoPeople: r.twoPeople, to: r.to, tables: r.tables.filter(t => t.moved || t.tied || t.clashes) }));
+      }
+      return { checked: input.reviewed.length, found: done, skipped };
+    }),
   // Is this CRDTS already held by another agent? Flags if that agent is resigned/terminated.
   checkReuse: staffProcedure
     .input(z.object({ crdts: z.string(), excludeCode: z.string().optional() }))

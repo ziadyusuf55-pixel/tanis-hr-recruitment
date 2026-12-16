@@ -53,7 +53,8 @@ describe("who a record under a reused number belongs to", () => {
   it("a period in which the number changed hands is owned by nobody and flagged — one figure cannot be split", () => {
     // 2026-12 = 26 Nov → 25 Dec: Yassmin until 5 Dec, Mariam from 13 Dec.
     const own = ownerForPeriod("114041", ALL, periodDays("2026-12"));
-    expect(own).toMatchObject({ crdts: "114041", workforceAgentId: null, why: "two-people" });
+    // Batch 74: it is filed for NOBODY — never under the present holder's number, where their screens would show it.
+    expect(own).toMatchObject({ crdts: "114041 (0)", workforceAgentId: null, why: "two-people" });
     expect([own.holder?.fullName, own.other?.fullName]).toEqual(["Mariam", "Yassmin"]);
     // 2026-08 = 26 Jul → 25 Aug: Adam had left on 15 Jul, so it is all Yassmin's even though she started on 1 Aug.
     expect(ownerForPeriod("114041", ALL, periodDays("2026-08"))).toMatchObject({ crdts: "114041 (2)", workforceAgentId: 46820, why: "previous" });
@@ -68,10 +69,12 @@ describe("who a record under a reused number belongs to", () => {
     expect(day("2026-12-10").why).toBe("nobody");
   });
 
-  it("a record with no usable date goes to the present holder, or to the most recent holder when there is none", () => {
-    expect(ownerForPeriod("114041", ALL, periodDays(null))).toMatchObject({ crdts: "114041", workforceAgentId: 130, why: "no-period" });
-    expect(ownerForPeriod("114041", [ADAM, YASSMIN], periodDays("October"))).toMatchObject({ crdts: "114041 (2)", workforceAgentId: 46820, why: "no-period" });
+  it("a record with no usable date on a REUSED number is nobody's — it is not given to the present holder (Batch 74)", () => {
+    expect(ownerForPeriod("114041", ALL, periodDays(null))).toMatchObject({ crdts: "114041 (0)", workforceAgentId: null, why: "no-period" });
+    expect(ownerForPeriod("114041", [ADAM, YASSMIN], periodDays("October"))).toMatchObject({ crdts: "114041 (0)", workforceAgentId: null, why: "no-period" });
     expect(ownerForPeriod("114041", [], periodDays(null))).toMatchObject({ crdts: "114041", workforceAgentId: null });
+    // a number one person ever held: an undated record is still theirs
+    expect(ownerForPeriod("114041", [MARIAM], periodDays(null))).toMatchObject({ crdts: "114041", workforceAgentId: 130 });
   });
 
   it("someone with no join date on file is treated as having held the number from the start", () => {
@@ -136,7 +139,7 @@ describe("the rule is applied everywhere a number is written", () => {
     const own = read("./crdtsOwnership.ts");
     expect(own).toMatch(/Their salary, commission and dialer records stay theirs — nothing is carried over to/);
     expect(own).toMatch(/Whoever is given \$\{num\} next starts with nothing from/);
-    expect(own).toMatch(/the Hub cannot split it/);
+    expect(read("./routers.ts")).toMatch(/the Hub cannot split it, so nothing was saved and no employee sees it/);
     expect(own).not.toMatch(/follow the number/);
     const ui = read("../client/src/components/ReusedNumbersCheck.tsx");
     expect(ui).toMatch(/Opening this changes nothing/);
@@ -148,7 +151,7 @@ describe("the rule is applied everywhere a number is written", () => {
     const own = read("./crdtsOwnership.ts");
     expect(own).toMatch(/name: "Salary rows", table: payrollRecords,[^\n]*financial: true/);
     expect(own).toMatch(/name: "Pay adjustments", table: payrollAdjustments,[^\n]*financial: true/);
-    expect(own).toMatch(/const label = spec\.financial \? num : /);
+    expect(own).toMatch(/const label = spec\.financial \? num : stamped != null/);
     expect(own).not.toMatch(/\.delete\(/);
   });
 });

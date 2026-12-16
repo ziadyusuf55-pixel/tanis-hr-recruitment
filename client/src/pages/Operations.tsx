@@ -1,4 +1,5 @@
 import { canDo, whoCan } from "@/lib/access";
+import { toCsv } from "@/lib/paymentCsv";
 import { useState, useMemo, useEffect, useRef } from "react";
 import { getErrorMessage } from "@/lib/errorMessage";
 import { useLocation, useSearch } from "wouter";
@@ -1084,7 +1085,7 @@ export default function Operations() {
     const orderedCols = EXPORT_COLUMNS.filter(c => selectedExportCols.has(c.key));
     const headers = orderedCols.map(c => c.label);
     const rows = (exportAgents as WorkforceAgent[]).map(a => orderedCols.map(c => getAgentFieldValue(a, c.key)));
-    const csv = [headers, ...rows].map(row => row.map(v => `"${String(v).replace(/"/g, '""')}"`).join(",")).join("\n");
+    const csv = toCsv([headers, ...rows]); // Batch 74 (S7): names and aliases are written as text, never run as formulas
     const blob = new Blob([csv], { type: "text/csv" });
     const url = URL.createObjectURL(blob);
     const a2 = document.createElement("a");

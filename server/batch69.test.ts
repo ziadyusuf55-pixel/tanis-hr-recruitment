@@ -117,7 +117,8 @@ describe("01 — the payment export is exactly what is on screen", () => {
     expect(paymentCsvCount([], "preferred_only")).toEqual({ people: 0, rows: 0 });
   });
   it("a value that Excel would run as a formula is written as text", () => {
-    expect(toCsv([["=1+1", 'a"b', "-5", "ok"]])).toBe(`"'=1+1","a""b","'-5","ok"`);
+    // Batch 74: a plain number (a negative amount) stays a number; text that starts like a formula is still text.
+    expect(toCsv([["=1+1", 'a"b', "-5", "ok", "-5 EGP", "+201000000000"]])).toBe(`"'=1+1","a""b","-5","ok","'-5 EGP","'+201000000000"`);
   });
   it("the page builds the file from the filtered list and shows the count on the button", () => {
     const page = read("../client/src/pages/PaymentPreferences.tsx");

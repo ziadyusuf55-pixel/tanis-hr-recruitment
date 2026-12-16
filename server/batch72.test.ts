@@ -378,9 +378,11 @@ describe("payment methods — exactly one preferred after every write", () => {
   it("every save and every delete ends with that check", () => {
     const db = read("./db.ts");
     const upsert = db.slice(db.indexOf("export async function upsertPaymentMethod"), db.indexOf("export async function keepOnePreferredPaymentMethod"));
-    expect(upsert).toMatch(/await keepOnePreferredPaymentMethod\(data\.traineeCode, data\.isPreferred === true \? rowId : undefined\);\n\}/);
+    // Batch 74: the write and the check are ONE transaction on the person's locked rows.
+    expect(upsert).toMatch(/await keepOnePreferredPaymentMethod\(data\.traineeCode, data\.isPreferred === true \? rowId : undefined, tx as unknown as DbExec\);\n  \}\)\);\n\}/);
+    expect(upsert).toMatch(/await retryOnLockClash\(\(\) => db\.transaction\(async \(tx\) => \{\n    await tx\.select\(\{ id: agentPaymentMethods\.id \}\)[^\n]*\.for\("update"\);/);
     const del = db.slice(db.indexOf("export async function deletePaymentMethod"), db.indexOf("// ─── Agent Documents"));
-    expect(del).toMatch(/await keepOnePreferredPaymentMethod\(row\.traineeCode\)/);
+    expect(del).toMatch(/await keepOnePreferredPaymentMethod\(code, undefined, tx as unknown as DbExec\)/);
     expect(db).toMatch(/\.for\("update"\)\)\.filter\(m => m\.traineeCode === traineeCode\)/);
   });
 });

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import * as XLSX from "xlsx";
 import { Download, Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -18,6 +18,9 @@ import { zipStore, type ZipEntry } from "@shared/zipStore";
  * their document files, in one zip) or about ALL employees (one spreadsheet). The file only ever holds what this
  * login already sees in the Hub; anything left out is named on screen and inside the file.
  */
+/** Batch 74 (engineering audit P3): the browser holds every document in memory while it builds the zip. */
+export const ZIP_MAX_FILES = 80;
+export const ZIP_MAX_BYTES = 250 * 1024 * 1024;
 const sticky = (text: string) => toast.warning(text, { duration: Infinity, closeButton: true });
 
 function save(bytes: Uint8Array | ArrayBuffer, name: string, type: string) {
@@ -45,6 +48,7 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
   const [includeFormer, setIncludeFormer] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const download = trpc.employeeFile.download.useMutation();
+  const stop = useRef<AbortController | null>(null);
 
   const toggle = (s: EmployeeFileSection) => setPicked(prev => { const next = new Set(prev); if (next.has(s)) next.delete(s); else next.add(s); return next; });
 
@@ -71,19 +75,29 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
         const written: Array<string | null> = [];
         const entries: ZipEntry[] = [];
         const failed: string[] = [];
+        const tooMuch: string[] = [];
+        let bytes = 0;
+        stop.current = new AbortController();
         for (let i = 0; i < docs.length; i++) {
           const doc = docs[i]!;
+          if (stop.current.signal.aborted) throw new DOMException("cancelled", "AbortError");
+          if (entries.length >= ZIP_MAX_FILES || bytes >= ZIP_MAX_BYTES) { tooMuch.push(String(doc.docType ?? "document")); written.push(null); continue; }
           setBusy(`Fetching document ${i + 1} of ${docs.length}…`);
           try {
-            const res = await fetch(String(doc.fileUrl ?? ""));
+            const res = await fetch(String(doc.fileUrl ?? ""), { signal: stop.current.signal });
             if (!res.ok) throw new Error(String(res.status));
-            entries.push({ path: paths[i]!, data: new Uint8Array(await res.arrayBuffer()) });
+            const data = new Uint8Array(await res.arrayBuffer());
+            if (bytes + data.length > ZIP_MAX_BYTES) { tooMuch.push(String(doc.docType ?? "document")); written.push(null); continue; }
+            bytes += data.length;
+            entries.push({ path: paths[i]!, data });
             written.push(paths[i]!);
-          } catch {
+          } catch (e) {
+            if ((e as { name?: string })?.name === "AbortError") throw e;
             failed.push(String(doc.docType ?? "document"));
             written.push(null);
           }
         }
+        if (tooMuch.length) notes.push(`${tooMuch.length} document file(s) were left out of the zip because together they are too large for one download (${tooMuch.join(", ")}). They are listed with their links on the Documents sheet — open them from there.`);
         if (failed.length) notes.push(`${failed.length} of ${docs.length} document file(s) could NOT be put in the zip (${failed.join(", ")}). They are still listed, with their links, on the Documents sheet — open them from there.`);
         setBusy("Building the zip…");
         save(zipStore([{ path: employeeFileName(file, "xlsx"), data: workbookBytes(file, { documentPaths: written, notes }) }, ...entries]), employeeFileName(file, "zip"), "application/zip");
@@ -94,8 +108,10 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
       sticky(`This file holds personal data. Keep it private and delete it when you no longer need it. The audit log recorded that the data was handed to you (reference ${file.reference}).`);
       setOpen(false);
     } catch (e) {
-      toast.error(getErrorMessage(e, "The download failed — nothing was saved to your computer."));
+      if ((e as { name?: string })?.name === "AbortError") toast.message("Cancelled — nothing was saved to your computer.");
+      else toast.error(getErrorMessage(e, "The download failed — nothing was saved to your computer."));
     } finally {
+      stop.current = null;
       setBusy(null);
     }
   }
@@ -143,7 +159,7 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
             This file holds personal data. The Hub records in its audit log, with your name, that the data was handed to you — and hands over nothing if that record cannot be written.
           </div>
           <div className="flex justify-end gap-2">
-            <Button variant="outline" size="sm" disabled={!!busy} onClick={() => setOpen(false)}>Cancel</Button>
+            <Button variant="outline" size="sm" onClick={() => { if (busy && stop.current) stop.current.abort(); else if (!busy) setOpen(false); }} disabled={!!busy && !stop.current}>{busy && stop.current ? "Stop" : "Cancel"}</Button>
             <Button size="sm" className="gap-1.5" disabled={!!busy || picked.size === 0} onClick={run}>
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />} {busy ?? "Download"}
             </Button>

@@ -923,8 +923,15 @@ export default function AgentProfilePage() {
                   </tbody>
                 </table>
               </div>
-            ) : (
-              <p className="text-sm text-muted-foreground">No payroll records yet.</p>
+            ) : profile?.payIncomplete ? null : (
+              <p className="text-sm text-muted-foreground">{(profile as { payWithheld?: string } | undefined)?.payWithheld === "management" ? "Salary and payment details of management employees are shown to HR and the owner only." : "No payroll records yet."}</p>
+            )}
+            {/* Batch 74 (engineering audit M2): a lookup that failed is never shown as "no records". */}
+            {profile?.payIncomplete && (
+              <div className="rounded-md border border-red-300 bg-red-50 p-3 text-sm text-red-900 flex items-center justify-between gap-3">
+                <span>The payroll history could not be loaded completely. What is shown here is NOT the full record — do not rely on it.</span>
+                <Button size="sm" variant="outline" onClick={() => refetch()}>Try again</Button>
+              </div>
             )}
             {/* ── Manual Adjustments ── */}
             {adjustments.length > 0 && (

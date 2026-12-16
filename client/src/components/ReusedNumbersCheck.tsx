@@ -21,13 +21,15 @@ export function ReusedNumbersCheck() {
       const moved = out.found.reduce((n, r) => n + r.moved, 0);
       const clashes = out.found.reduce((n, r) => n + r.clashes, 0);
       toast.success(moved ? `${moved} record(s) moved to the people they belong to.` : "Nothing needed moving.");
+      for (const s of out.skipped) toast.warning(`CRDTS ${s.number} was NOT changed: ${s.why}.`, { duration: Infinity, closeButton: true });
       if (clashes) toast.warning(`${clashes} record(s) could not be moved because the owner already has a record for the same period. They are listed below — sort them by hand.`, { duration: Infinity, closeButton: true });
       utils.crdtsArchive.independenceCheck.invalidate();
     },
     onError: (e) => toast.error(getErrorMessage(e, "Nothing was changed.")),
   });
   const found = check.data?.found ?? [];
-  const toMove = found.reduce((n, r) => n + r.moved, 0);
+  const ready = found.filter(r => !r.failed && (r.moved > 0 || r.tied > 0));
+  const toMove = ready.reduce((n, r) => n + r.moved + r.tied, 0);
 
   return (
     <>
@@ -58,15 +60,16 @@ export function ReusedNumbersCheck() {
                     <tr key={r.number} className="border-t align-top">
                       <td className="p-2 font-mono">{r.number}</td>
                       <td className="p-2">
-                        {r.tables.filter(t => t.moved || t.clashes || t.twoPeople).map(t => (
+                        {r.failed && <div className="text-red-800 font-medium">COULD NOT BE CHECKED: {r.failed}. Nothing is known about this number — try again.</div>}
+                        {r.tables.filter(t => t.moved || t.tied || t.clashes || t.twoPeople).map(t => (
                           <div key={t.name}>
-                            {t.name}: {t.moved ? `${t.moved} to move` : ""}{t.clashes ? ` · ${t.clashes} cannot be moved (owner already has that period)` : ""}{t.twoPeople ? ` · ${t.twoPeople} cover a hand-over period — check by hand` : ""}
+                            {t.name}: {[t.moved ? `${t.moved} to move` : "", t.tied ? `${t.tied} to tie to their owner (not moved)` : "", t.clashes ? `${t.clashes} cannot be moved (owner already has that period)` : "", t.twoPeople ? `${t.twoPeople} cover a hand-over period` : ""].filter(Boolean).join(" · ")}
                           </div>
                         ))}
                       </td>
                       <td className="p-2">
                         {Object.entries(r.to).map(([who, n]) => <div key={who}>{who}: {n}</div>)}
-                        {r.unowned > 0 && <div className="text-amber-800">{r.unowned} dated when nobody held the number — they count for nobody. If a join date or last working day is wrong, correct it and check again.</div>}
+                        {r.unowned > 0 && <div className="text-amber-800">{r.unowned} belong to nobody (dated between two people, or in a period two people share). No employee sees them. If a join date or last working day is wrong, correct it and check again; a shared period has to be split by hand.</div>}
                       </td>
                     </tr>
                   ))}
@@ -96,15 +99,16 @@ export function ReusedNumbersCheck() {
           )}
           {toMove > 0 && (
             <div className="rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
-              Moving files each record under the person it belongs to. No amount is changed, nothing is deleted, salary rows are not moved, and the action is written to the audit log.
-              Only the owner or an admin can do it.
+              Applying files each record under the person it belongs to. No amount is changed, nothing is deleted, salary rows are not moved (only tied to their owner), and each number is written to the audit log.
+              Only what is listed here is applied: if a number's records changed since this list was made, it is skipped and you are told. Only the owner or an admin can do it.
             </div>
           )}
           <div className="flex justify-end gap-2">
             <Button variant="outline" size="sm" disabled={fix.isPending} onClick={() => setOpen(false)}>Close</Button>
             {toMove > 0 && (
-              <Button size="sm" className="gap-1.5" title={whoCan("crdtsArchive.independenceFix")} disabled={!canDo("crdtsArchive.independenceFix") || fix.isPending} onClick={() => fix.mutate()}>
-                {fix.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Move {toMove} record(s) to their owners
+              <Button size="sm" className="gap-1.5" title={whoCan("crdtsArchive.independenceFix")} disabled={!canDo("crdtsArchive.independenceFix") || fix.isPending}
+                onClick={() => fix.mutate({ reviewed: ready.map(r => ({ number: r.number, version: r.version })) })}>
+                {fix.isPending && <Loader2 className="h-3.5 w-3.5 animate-spin" />} Apply exactly what is listed ({toMove} record(s))
               </Button>
             )}
           </div>

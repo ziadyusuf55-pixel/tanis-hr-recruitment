@@ -2523,23 +2523,26 @@ export async function upsertPaymentMethod(data: {
   const other = data.type === "wallet"
     ? { bankName: null, bankAccountOrPhone: null, bankFullName: null }
     : { walletProvider: null, walletPhone: null, walletName: null };
-  let rowId: number | undefined = data.id;
-  if (data.id) {
-    const { id, ...rest } = data;
-    // Owner check: the row must already belong to this traineeCode (prevents overwriting another agent's bank details).
-    const r = await db.update(agentPaymentMethods).set({ ...rest, ...other })
-      .where(and(eq(agentPaymentMethods.id, id), eq(agentPaymentMethods.traineeCode, data.traineeCode)));
-    const affected = (r as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
-    if (affected === 0) throw new TRPCError({ code: "FORBIDDEN", message: "Payment method not found for this agent" });
-  } else {
-    const r = await db.insert(agentPaymentMethods).values({ ...data, ...other });
-    const newId = (r as unknown as [{ insertId?: number }])[0]?.insertId;
-    rowId = typeof newId === "number" && newId > 0 ? newId : undefined;
-  }
-  // Batch 72 (CTO review 15 Dec 2026): a save can carry a "preferred" flag of its own — two first methods added at
-  // the same moment both arrived as preferred, and an edit could switch the only preferred one off. Every write now
-  // ends by putting the person back to exactly one preferred method.
-  await keepOnePreferredPaymentMethod(data.traineeCode, data.isPreferred === true ? rowId : undefined);
+  // Batch 74 (engineering audit, 16 Dec 2026): the write and the "exactly one preferred" check are ONE transaction
+  // on the person's locked rows. A crash between the two can no longer leave two preferred methods or none; a lock
+  // clash with another save for the same person rolls the whole thing back and it is run again.
+  await retryOnLockClash(() => db.transaction(async (tx) => {
+    await tx.select({ id: agentPaymentMethods.id }).from(agentPaymentMethods).where(eq(agentPaymentMethods.traineeCode, data.traineeCode)).for("update");
+    let rowId: number | undefined = data.id;
+    if (data.id) {
+      const { id, ...rest } = data;
+      // Owner check: the row must already belong to this traineeCode (prevents overwriting another agent's bank details).
+      const r = await tx.update(agentPaymentMethods).set({ ...rest, ...other })
+        .where(and(eq(agentPaymentMethods.id, id), eq(agentPaymentMethods.traineeCode, data.traineeCode)));
+      const affected = (r as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
+      if (affected === 0) throw new TRPCError({ code: "FORBIDDEN", message: "Payment method not found for this agent" });
+    } else {
+      const r = await tx.insert(agentPaymentMethods).values({ ...data, ...other });
+      const newId = (r as unknown as [{ insertId?: number }])[0]?.insertId;
+      rowId = typeof newId === "number" && newId > 0 ? newId : undefined;
+    }
+    await keepOnePreferredPaymentMethod(data.traineeCode, data.isPreferred === true ? rowId : undefined, tx as unknown as DbExec);
+  }));
 }
 
 /**
@@ -2547,11 +2550,11 @@ export async function upsertPaymentMethod(data: {
  * `prefer` wins when it is one of theirs; otherwise the method already preferred stays (the oldest, if several);
  * otherwise their oldest method. The person's rows are locked, so two changes at once are settled one after the other.
  */
-export async function keepOnePreferredPaymentMethod(traineeCode: string, prefer?: number) {
+export async function keepOnePreferredPaymentMethod(traineeCode: string, prefer?: number, exec?: DbExec) {
   const db = await getDb();
   if (!db) return;
   const { agentPaymentMethods } = await import("../drizzle/schema");
-  const settle = () => db.transaction(async (tx) => {
+  const inside = async (tx: Pick<DbExec, "select" | "update">) => {
     const mine = (await tx.select({ id: agentPaymentMethods.id, traineeCode: agentPaymentMethods.traineeCode, isPreferred: agentPaymentMethods.isPreferred }).from(agentPaymentMethods)
       .where(eq(agentPaymentMethods.traineeCode, traineeCode)).for("update")).filter(m => m.traineeCode === traineeCode);
     if (mine.length === 0) return;
@@ -2561,7 +2564,9 @@ export async function keepOnePreferredPaymentMethod(traineeCode: string, prefer?
     if (mine.every(m => !!m.isPreferred === (m.id === keep))) return; // already exactly one, and the right one
     await tx.update(agentPaymentMethods).set({ isPreferred: sql`${agentPaymentMethods.id} = ${keep}` as unknown as boolean })
       .where(eq(agentPaymentMethods.traineeCode, traineeCode));
-  });
+  };
+  if (exec) return inside(exec); // already inside the caller's transaction, on rows the caller locked
+  const settle = () => db.transaction(async (tx) => inside(tx as unknown as DbExec));
   // Found by the real-database test: several saves for one person at the same moment make the database cancel one
   // of these as a deadlock — after that save's own row was already stored. The check is safe to repeat, so it is
   // repeated; the save is not reported as failed for a tidy-up the next attempt completes.
@@ -2615,9 +2620,15 @@ export async function deletePaymentMethod(id: number) {
   if (!db) return;
   const { agentPaymentMethods } = await import("../drizzle/schema");
   const [row] = await db.select({ id: agentPaymentMethods.id, traineeCode: agentPaymentMethods.traineeCode }).from(agentPaymentMethods).where(eq(agentPaymentMethods.id, id)).limit(1);
-  await db.delete(agentPaymentMethods).where(eq(agentPaymentMethods.id, id));
-  // Batch 72: deleting the preferred method must not leave the person with methods but none preferred.
-  if (row?.id === id && row.traineeCode) await keepOnePreferredPaymentMethod(row.traineeCode);
+  if (!row || row.id !== id || !row.traineeCode) { await db.delete(agentPaymentMethods).where(eq(agentPaymentMethods.id, id)); return; }
+  // Batch 72 / 74: deleting the preferred method must not leave the person with methods but none preferred — the
+  // delete and the check are one transaction on the person's locked rows.
+  const code = row.traineeCode;
+  await retryOnLockClash(() => db.transaction(async (tx) => {
+    await tx.select({ id: agentPaymentMethods.id }).from(agentPaymentMethods).where(eq(agentPaymentMethods.traineeCode, code)).for("update");
+    await tx.delete(agentPaymentMethods).where(eq(agentPaymentMethods.id, id));
+    await keepOnePreferredPaymentMethod(code, undefined, tx as unknown as DbExec);
+  }));
 }
 
 // ─── Agent Documents ──────────────────────────────────────────────────────────
@@ -4544,34 +4555,26 @@ export async function resolveWorkforceAgentIdForWrite(crdtsRaw: string | null | 
   const raw = String(crdtsRaw ?? "").trim();
   if (!raw) return null;
   const entries = crdtsCandidates(raw).filter(e => !e.includes(",")); // individual ids (the full string is also a candidate)
-  const roster = await db.select({ id: workforceAgents.id, crdts: workforceAgents.crdts })
-    .from(workforceAgents).where(isNotNull(workforceAgents.crdts));
+  // Batch 74 (engineering audit M1): ONE rule. Salary rows are owned exactly the way commission, dialer and quality
+  // rows are — by whoever held the number during the row's period. An undated row on a reused number, a period two
+  // people share, or a gap between two people has no owner: null, never a guess.
+  const ownership = await import("./crdtsOwnership");
+  const snap = await ownership.loadSnapshot(db);
+  const period = ownership.periodDays(periodKey);
   const owners = new Set<number>();
   for (const e of entries.length ? entries : [raw]) {
-    const holders = roster.filter(a => crdtsCandidates(String(a.crdts)).includes(e));
-    if (/\(\d+\)\s*$/.test(e)) { if (holders.length !== 1) return null; owners.add(holders[0]!.id); continue; }
-    let reuse: Array<{ previousAgentId: number | null; archivedAt: number }> = [];
-    try { reuse = await db.select({ previousAgentId: crdtsArchive.previousAgentId, archivedAt: crdtsArchive.archivedAt }).from(crdtsArchive).where(eq(crdtsArchive.crdts, e)); } catch { reuse = []; }
-    if (!reuse.length) {
-      // Batch 73: a file uploaded AFTER a hand-over for a month BEFORE it belongs to whoever held the number then —
-      // never to "whoever holds it now". (People who leave have no hand-over row; their label and exit date do it.)
-      const ownership = await import("./crdtsOwnership");
-      const period = ownership.periodDays(periodKey);
-      if (period && !e.includes(",")) {
-        const own = ownership.ownerForPeriod(e, (await ownership.loadHolders(db, [e])).get(e) ?? [], period);
-        if (own.why === "previous" && own.workforceAgentId != null) { owners.add(own.workforceAgentId); continue; }
-        if (own.why === "nobody" || own.why === "two-people") return null;
-      }
-      if (holders.length !== 1) return null; owners.add(holders[0]!.id); continue;
+    const num = ownership.bareNumber(e);
+    const { holders, ghosts } = ownership.holdersIn(snap, num);
+    if (e !== num) { // an archived label names its one holder
+      const named = holders.filter(h => h.label === e);
+      if (named.length !== 1) return null;
+      owners.add(named[0]!.agentId); continue;
     }
-    // The number was reused: decide by the PERIOD the row covers, never by "whoever holds it now".
-    const span = periodSpanMs(periodKey);
-    if (!span) return null;
-    const sorted = reuse.slice().sort((x, y) => x.archivedAt - y.archivedAt);
-    const before = sorted.find(r => span.end <= r.archivedAt);
-    if (before) { if (before.previousAgentId == null) return null; owners.add(before.previousAgentId); continue; }
-    if (span.start >= sorted[sorted.length - 1]!.archivedAt && holders.length === 1) { owners.add(holders[0]!.id); continue; }
-    return null; // the period straddles a hand-over → ambiguous
+    const everyone = holders.concat(ghosts);
+    if (!everyone.length) return null;
+    const own = ownership.ownerForPeriod(num, everyone, period);
+    if (own.workforceAgentId == null) return null;
+    owners.add(own.workforceAgentId);
   }
   return owners.size === 1 ? Array.from(owners)[0]! : null;
 }

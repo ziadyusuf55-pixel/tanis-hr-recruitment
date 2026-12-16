@@ -21,9 +21,37 @@ export function paymentCsvRows(shown: CsvGroup[], filter: "all" | "submitted" | 
   return rows;
 }
 
-/** A value starting with = + - @ is read as a formula by Excel; it is written as text. */
-const cell = (v: string) => { const t = String(v); return `"${(/^[=+\-@\t\r]/.test(t) ? `'${t}` : t).replace(/"/g, '""')}"`; };
-export const toCsv = (rows: string[][]) => rows.map(r => r.map(cell).join(",")).join("\n");
+/**
+ * One CSV cell. A value that starts with = + - @ (or a tab / line break) is run as a formula by Excel, so names,
+ * aliases and notes are written as text. A plain number — including a negative amount — stays a number.
+ * Batch 74 (engineering audit S7): every CSV the Hub writes goes through this one function.
+ */
+export const csvCell = (v: unknown): string => {
+  const t = v === null || v === undefined ? "" : String(v);
+  const plainNumber = /^-?\d+(\.\d+)?$/.test(t);
+  return `"${(!plainNumber && /^[=+\-@\t\r\n]/.test(t) ? `'${t}` : t).replace(/"/g, '""')}"`;
+};
+export const toCsv = (rows: unknown[][]) => rows.map(r => r.map(csvCell).join(",")).join("\n");
+
+export type DocGroup = { traineeCode: string; fullName: string; alias: string | null; docs: Array<{ docType: string; fileName?: string | null; status: string; uploadedAt?: number | Date | string | null; adminComment?: string | null }> };
+/**
+ * Batch 74 (engineering audit S6): the Documents export wrote EVERY document whatever was on screen — filtering to
+ * "Not submitted" and exporting produced the people who HAD submitted, with file names and admin notes. The file is
+ * now exactly the people on screen. People with no documents get a roster with no document columns; "Pending" keeps
+ * only the pending documents.
+ */
+export function documentCsvRows(shown: DocGroup[], filter: string, typeLabel: (docType: string) => string): string[][] {
+  if (filter === "not_submitted") return [["Agent Code", "Full Name", "Alias", "Status"], ...shown.filter(g => g.docs.length === 0).map(g => [g.traineeCode, g.fullName, g.alias ?? "", "No documents submitted"])];
+  const rows: string[][] = [["Agent Code", "Full Name", "Alias", "Document Type", "File Name", "Status", "Upload Date", "Admin Note"]];
+  for (const g of shown) {
+    if (g.docs.length === 0 && filter === "all") { rows.push([g.traineeCode, g.fullName, g.alias ?? "", "", "", "No documents submitted", "", ""]); continue; }
+    for (const d of g.docs) {
+      if (filter === "pending" && d.status !== "pending") continue;
+      rows.push([g.traineeCode, g.fullName, g.alias ?? "", typeLabel(d.docType), d.fileName ?? "", d.status, d.uploadedAt ? new Date(d.uploadedAt as number).toISOString().slice(0, 10) : "", d.adminComment ?? ""]);
+    }
+  }
+  return rows;
+}
 
 /** How many people and rows the file will hold — shown on the button before it is downloaded. */
 export function paymentCsvCount(shown: CsvGroup[], filter: Parameters<typeof paymentCsvRows>[1]) {
