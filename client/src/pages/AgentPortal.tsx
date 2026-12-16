@@ -2559,7 +2559,11 @@ function PaymentMethodsTab({ theme }: { theme: Theme }) {
     onSuccess: () => utils.paymentMethods.listMine.invalidate(),
   });
   const deleteMutation = trpc.paymentMethods.delete.useMutation({
-    onSuccess: () => utils.paymentMethods.listMine.invalidate(),
+    onSuccess: (out) => {
+      utils.paymentMethods.listMine.invalidate();
+      // Batch 75 (R9): where the salary goes now is said, and stays on screen.
+      for (const w of (out as { warnings?: string[] } | undefined)?.warnings ?? []) toast.warning(w, { duration: Infinity, closeButton: true });
+    },
   });
   const [showForm, setShowForm] = useState(false);
   const [formType, setFormType] = useState<"wallet" | "bank">("wallet");

@@ -305,7 +305,7 @@ export default function AgentProfilePage() {
     onError: (e) => toast.error(e.message),
   });
   const deletePayment = trpc.paymentMethods.adminDelete.useMutation({
-    onSuccess: () => { refetch(); toast.success("Payment method deleted"); },
+    onSuccess: (out) => { refetch(); toast.success("Payment method deleted"); for (const w of (out as { warnings?: string[] } | undefined)?.warnings ?? []) toast.warning(w, { duration: Infinity, closeButton: true }); },
     onError: (e) => toast.error(e.message),
   });
   const setPreferred = trpc.paymentMethods.adminSetPreferred.useMutation({

@@ -6,7 +6,7 @@
  */
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { cairoDayOf, middayOf, ownerForPeriod, periodDays, reportVersion, tenuresOf, type NumberHolder, type RefileReport } from "./crdtsOwnership";
+import { cairoDayOf, middayOf, ownerForPeriod, periodDays, tenuresOf, type NumberHolder } from "./crdtsOwnership";
 import { csvCell, documentCsvRows, toCsv, type DocGroup } from "../client/src/lib/paymentCsv";
 
 const read = (p: string) => readFileSync(new URL(p, import.meta.url), "utf8");
@@ -102,23 +102,17 @@ describe("S10 — dates", () => {
 });
 
 describe("S3 — the repair applies what was reviewed", () => {
-  const report = (over: Partial<RefileReport>): RefileReport => ({ number: "114700", moved: 2, tied: 1, clashes: 0, twoPeople: 0, unowned: 0, to: {}, tables: [], ...over } as RefileReport);
-  it("the version changes when anything the person saw changes", () => {
-    const seen = reportVersion(report({}));
-    expect(reportVersion(report({}))).toBe(seen);
-    for (const change of [{ moved: 3 }, { tied: 0 }, { unowned: 1 }, { twoPeople: 1 }, { number: "114701" }]) expect(reportVersion(report(change))).not.toBe(seen);
-  });
-  it("the endpoint takes the reviewed versions, re-checks each, and works in one transaction per number", () => {
+  // Batch 75 replaced the count-based version with a hash of the plan itself; its behaviour is tested in batch75.
+  it("the endpoint takes the reviewed versions and executes only that plan, in one transaction per number", () => {
     const routers = read("./routers.ts");
-    const fix = routers.slice(routers.indexOf("independenceFix: adminProcedure"), routers.indexOf("checkReuse: staffProcedure"));
+    const fix = routers.slice(routers.indexOf("independenceFix: adminProcedure"), routers.indexOf("setUsedSince: roleProcedure"));
     expect(fix).toMatch(/reviewed: z\.array\(z\.object\(\{ number: z\.string\(\)\.regex\(\/\^\\d\{3,12\}\$\/\), version: z\.string\(\)\.max\(80\) \}\)\)\.min\(1\)/);
-    expect(fix).toMatch(/if \(reportVersion\(now\) !== item\.version\) \{ skipped\.push/);
-    expect(fix).toMatch(/if \(now\.failed\) \{ skipped\.push/);
+    expect(fix).toMatch(/expect: item\.version/);
+    expect(fix).toMatch(/if \(r\.failed\) \{ skipped\.push/);
     const rule = read("./crdtsOwnership.ts");
     const refile = rule.slice(rule.indexOf("export async function refileNumber"), rule.indexOf("export async function nextLabel"));
-    expect(refile).toMatch(/\.transaction\(async \(tx\) => \{/);
+    expect(refile).toMatch(/await transaction\(async \(tx\) => \{/);
     expect(refile).not.toMatch(/catch \{\s*\}/); // no failure is swallowed as "nothing found"
-    // the screen sends exactly what it showed and keeps a skipped number on screen
     const ui = read("../client/src/components/ReusedNumbersCheck.tsx");
     expect(ui).toMatch(/reviewed: /);
     expect(ui).toMatch(/duration: Infinity/);
@@ -140,7 +134,7 @@ describe("S2 / S8 — commission", () => {
   });
   it("the portal never shows a commission tied to another person, whatever number it sits under", () => {
     const portal = routers.slice(routers.indexOf("getMyUpcomingCommission: agentProcedure"), routers.indexOf("getLeaderboardCycles:"));
-    expect(portal).toMatch(/r\.workforceAgentId == null \|\| \(agent\?\.id != null && r\.workforceAgentId === agent\.id\)/);
+    expect(portal).toMatch(/r\.workforceAgentId != null \? \(agent\?\.id != null && r\.workforceAgentId === agent\.id\)/);
     expect(portal.match(/\.filter\(mine\)/g)).toHaveLength(2);
   });
 });

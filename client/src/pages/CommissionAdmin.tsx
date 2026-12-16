@@ -266,8 +266,18 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
 
   const uploadMutation = trpc.commission.upload.useMutation({
     onSuccess: (data) => {
-      const d = data as { count: number; warnings: Warning[] };
+      const d = data as { count: number; warnings: Warning[]; summary?: { rows: number; fileEgp: number; saved: number; savedEgp: number; held: number; heldEgp: number; rejected: number; rejectedEgp: number; ignored: number; balanced: boolean } };
       const warns = d.warnings ?? [];
+      // Batch 75 (R3): the file is reconciled on screen — saved, held for Finance and not saved, with amounts.
+      const s = d.summary;
+      if (s && (s.held > 0 || s.rejected > 0 || !s.balanced)) {
+        const egp = (n: number) => `EGP ${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+        toast.warning(
+          `File: ${s.rows} rows, ${egp(s.fileEgp)}. Saved: ${s.saved} (${egp(s.savedEgp)}). HELD for Finance: ${s.held} (${egp(s.heldEgp)}). Not saved: ${s.rejected} (${egp(s.rejectedEgp)}).${s.ignored ? ` Ignored (no number or zero amount): ${s.ignored}.` : ""}`
+          + ` Saved here means recorded for reference — it does not mean paid. Held and not-saved rows are listed below with the reason; no employee sees them.${s.balanced ? "" : " WARNING: these counts do not add up to the file — tell the owner before relying on this upload."}`,
+          { duration: Infinity, closeButton: true },
+        );
+      }
       if (warns.length > 0) {
         setUploadWarnings(warns);
         toast.success(`Uploaded ${d.count} commission records — ${warns.length} warning${warns.length > 1 ? "s" : ""}`);

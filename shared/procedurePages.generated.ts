@@ -173,6 +173,7 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "crdtsArchive.checkReuse": ["/operations"],
   "crdtsArchive.independenceCheck": ["/operations"],
   "crdtsArchive.independenceFix": ["/operations"],
+  "crdtsArchive.setUsedSince": ["/operations"],
   "cycleTracker.deleteStatsForCycle": ["/cycle-tracker"],
   "cycleTracker.deleteStatsForDate": ["/cycle-tracker"],
   "cycleTracker.getAgentDailyStats": ["/performance-reports"],

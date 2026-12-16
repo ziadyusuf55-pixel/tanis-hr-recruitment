@@ -86,3 +86,27 @@ export function zipStore(entries: ZipEntry[], when: Date = new Date()): Uint8Arr
   for (const p of [...parts, ...central, new Uint8Array(end.buffer)]) { out.set(p, at); at += p.length; }
   return out;
 }
+
+/**
+ * Batch 75 (re-audit R8): a file that would not fit the zip is refused BEFORE it is held in memory.
+ */
+/** The body of a response, or null when it is larger than `budget` bytes. Never holds more than `budget` in memory. */
+export async function readWithinBudget(res: Response, budget: number): Promise<Uint8Array | null> {
+  const declared = Number(res.headers.get("content-length") ?? "");
+  if (Number.isFinite(declared) && declared > budget) { await res.body?.cancel().catch(() => {}); return null; }
+  const reader = res.body?.getReader();
+  if (!reader) { const all = new Uint8Array(await res.arrayBuffer()); return all.length > budget ? null : all; }
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > budget) { await reader.cancel().catch(() => {}); return null; }
+    parts.push(value);
+  }
+  const out = new Uint8Array(size);
+  let at = 0;
+  for (const p of parts) { out.set(p, at); at += p.length; }
+  return out;
+}

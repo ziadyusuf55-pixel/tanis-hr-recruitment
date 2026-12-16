@@ -3960,7 +3960,11 @@ const paymentMethodsRouter = router({
       const [pm] = await db.select({ id: agentPaymentMethods.id }).from(agentPaymentMethods)
         .where(and(eq(agentPaymentMethods.id, input.id), eq(agentPaymentMethods.traineeCode, _pmDCode))).limit(1);
       if (!pm) throw new TRPCError({ code: "FORBIDDEN", message: "You can only delete your own payment methods." });
-      return deletePaymentMethod(input.id);
+      const out = await deletePaymentMethod(input.id);
+      // Batch 75 (R9): say what the Hub actually did with the preferred method.
+      const warnings = out.left === 0 ? ["You now have no payment method on record. Add one so your salary can be paid."]
+        : out.switched ? [`That was your preferred method. Your salary is now set to go to ${out.nowPreferred} — the Hub picked it because it is the one you have left${out.left > 1 ? " that was added first" : ""}. Check that it is right, or choose another one as preferred.`] : [];
+      return { ok: true, warnings };
     }),
 
   addComment: roleProcedure("hr", "finance", "manager")
@@ -4002,8 +4006,12 @@ const paymentMethodsRouter = router({
       const before = await paymentMethodById(input.id);
       if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "Payment method not found" });
       await (await import("./db")).assertManagementPayAllowed(ctx.user.role, { agentCode: before.traineeCode }); // Batch 74 (S4)
-      await deletePaymentMethod(input.id);
-      await auditEntry(ctx.user, "payment_method_delete", "agent", before.traineeCode, undefined, { before });
+      const out = await deletePaymentMethod(input.id);
+      await auditEntry(ctx.user, "payment_method_delete", "agent", before.traineeCode, JSON.stringify({ wasPreferred: out.wasPreferred, left: out.left, switchedPreferred: out.switched }), { before });
+      // Batch 75 (R9): the employee did not choose the method that is now preferred — the person deleting is told.
+      const warnings = out.left === 0 ? [`${before.traineeCode} now has no payment method on record.`]
+        : out.switched ? [`That was ${before.traineeCode}'s preferred method. The Hub has made ${out.nowPreferred} their preferred one because it is what is left — the employee did NOT choose it. Confirm it with them before paying.`] : [];
+      return { ok: true, warnings };
     }),
   adminSetPreferred: roleProcedure("hr", "finance", "manager")
     .input(z.object({ id: z.number(), traineeCode: z.string() }))
@@ -6809,11 +6817,11 @@ const employeesRouter = router({
     const existing = await getPaymentMethodsByCode(me.traineeCode);
     const before = existing.find(m => m.id === input.id);
     if (!before) throw new TRPCError({ code: "NOT_FOUND", message: "That payment method is not yours." });
-    await deletePaymentMethod(input.id);
-    await auditEntry(ctx.user, "own_payment_method_delete", "employee", me.traineeCode, undefined, { before });
-    const left = existing.filter(m => m.id !== input.id);
-    const warnings = left.length === 0 ? ["You now have no payment method on record. Add one so your salary can be paid."]
-      : before.isPreferred ? ["That was your preferred method. Choose another one as preferred."] : [];
+    const out = await deletePaymentMethod(input.id);
+    await auditEntry(ctx.user, "own_payment_method_delete", "employee", me.traineeCode, JSON.stringify({ wasPreferred: out.wasPreferred, left: out.left, switchedPreferred: out.switched }), { before });
+    // Batch 75 (R9): the old text said "choose another" while the Hub had already made another one preferred.
+    const warnings = out.left === 0 || existing.length <= 1 ? ["You now have no payment method on record. Add one so your salary can be paid."]
+      : out.switched ? [`That was your preferred method. Your salary is now set to go to ${out.nowPreferred} — the Hub picked it because it is the one you have left${out.left > 1 ? " that was added first" : ""}. Check that it is right, or choose another one as preferred.`] : [];
     return { ok: true, warnings };
   }),
 
@@ -8637,7 +8645,7 @@ const commissionRouter = router({
   // Upload commission records from parsed Excel rows
   upload: roleProcedure("finance", "hr", "manager")
     .input(z.object({
-      paymentCycle: z.string().regex(/^\d{4}-\d{2}$/, "Payment cycle must be YYYY-MM"),
+      paymentCycle: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, "Payment cycle must be a real month, written YYYY-MM"), // Batch 75 (R3): 2026-13 is not a month
       rows: z.array(z.object({
         crdts: z.string(),
         alias: z.string().optional(),
@@ -8669,15 +8677,26 @@ const commissionRouter = router({
       // have given the number to someone else. Each row is filed under whoever held the number in the month it was
       // EARNED (the performance month; the payment cycle only when the file gives no performance month).
       const ownership = await import("./crdtsOwnership");
-      const fileOwner = await ownership.makeOwnerResolver(db, candidateRows.map(r => r.crdts));
+      const snap = await ownership.loadSnapshot(db);
+      const fileOwner = await ownership.makeOwnerResolver(db, undefined, snap);
+      /** More than one person has held this number, so only the month it was EARNED can say whose a commission is. */
+      const reused = (crdts: string) => { const h = ownership.holdersIn(snap, ownership.bareNumber(String(crdts).trim())); return h.holders.length + h.ghosts.length > 1; };
+      const noEarningMonth = new Set<typeof candidateRows[number]>();
       const legacyMap = await batchResolveCrdtsForWrite(candidateRows.map(r => r.crdts));
       const ownerOf = new Map<typeof candidateRows[number], import("./crdtsOwnership").Ownership>();
       const crdtsMap = { get: (raw: string) => legacyMap.get(raw) };
       for (const r of candidateRows) {
-        const period = ownership.periodDays(r.performanceMonth) ? r.performanceMonth : input.paymentCycle;
+        const earned = /^\d{4}-\d{2}$/.test(String(r.performanceMonth ?? "").trim()) && ownership.periodDays(String(r.performanceMonth).trim()) ? String(r.performanceMonth).trim() : null;
+        const period = earned ?? input.paymentCycle;
         const own = fileOwner(r.crdts, period);
         ownerOf.set(r, own);
-        if (own.why === "two-people") {
+        // Batch 75 (R3): commission is paid months after it is earned. On a reused number the PAYMENT month would
+        // hand a May commission paid in August to whoever holds the number in August — so without the earning
+        // month the row is held for Finance, per row, whatever the rest of the file has.
+        if (!earned && reused(r.crdts)) {
+          noEarningMonth.add(r);
+          warnings.push({ crdts: r.crdts, type: "earning_month_missing", message: `NOT SAVED — Finance must check: the row for CRDTS ${r.crdts}${r.alias ? ` (${r.alias})` : ""} has ${String(r.performanceMonth ?? "").trim() ? `an earning month the Hub cannot read ("${String(r.performanceMonth).trim()}")` : "no earning month"}, and ${r.crdts} has been held by more than one person. The payment month cannot say who earned EGP ${r.commissionEgp}. Put the month it was earned (YYYY-MM) on this row and upload again.` });
+        } else if (own.why === "two-people") {
           warnings.push({ crdts: r.crdts, type: "number_changed_hands", message: `NOT SAVED: CRDTS ${r.crdts} changed hands during ${period} — ${own.other?.fullName ?? own.other?.traineeCode ?? "the previous holder"} and ${own.holder?.fullName ?? own.holder?.traineeCode ?? "the present holder"} both worked under it. The file has ONE figure (EGP ${r.commissionEgp}) and the Hub cannot split it, so nothing was saved and no employee sees it. Decide each person's share and type it on each person's payroll row by hand — the Hub keeps no commission record for this period.` });
         } else if (own.why === "nobody" || (own.why === "no-period" && own.workforceAgentId == null && own.holder)) {
           warnings.push({ crdts: r.crdts, type: "nobody_held_number", message: `NOT SAVED: nobody the Hub knows held CRDTS ${r.crdts} in ${period ?? "that period"} (it was between two people then), so EGP ${r.commissionEgp} was not saved. If a join date or a last working day is wrong, correct it and upload again.` });
@@ -8691,7 +8710,7 @@ const commissionRouter = router({
         return own && (own.why === "previous" || own.why === "current") ? own.crdts : (legacyMap.get(row.crdts) ?? row.crdts);
       };
       /** Ambiguous or nobody's: kept out of the commission ledger altogether (engineering audit S2). */
-      const undecided = (row: typeof candidateRows[number]) => { const own = ownerOf.get(row); return !!own && (own.why === "two-people" || own.why === "nobody" || (own.why === "no-period" && own.workforceAgentId == null && !!own.holder)); };
+      const undecided = (row: typeof candidateRows[number]) => { const own = ownerOf.get(row); return noEarningMonth.has(row) || !!own && (own.why === "two-people" || own.why === "nobody" || (own.why === "no-period" && own.workforceAgentId == null && !!own.holder)); };
       // Rows that match no agent (current number or a leaver's archived label) are skipped and listed.
       const { workforceAgents: _cuWa } = await import("../drizzle/schema");
       const { crdtsCandidates: _cuCands } = await import("./db");
@@ -8718,6 +8737,7 @@ const commissionRouter = router({
       }
 
       let count = 0;
+      let failedToWrite: typeof validRows = [];
       const CHUNK = 100;
       for (let i = 0; i < validRows.length; i += CHUNK) {
         const chunk = validRows.slice(i, i + CHUNK);
@@ -8747,12 +8767,27 @@ const commissionRouter = router({
           // Batch 74 (engineering audit S8): the database's own error text can carry row data — it goes to the server log.
           const ref = crypto.randomBytes(4).toString("hex").toUpperCase();
           console.error(`[commission upload ${ref}]`, err);
+          failedToWrite = failedToWrite.concat(chunk);
           warnings.push({ crdts: chunk.map(r => r.crdts).join(", "), type: "insert_error", message: `NOT SAVED: these rows could not be written (reference ${ref}). Nothing was saved for them — upload again; if it repeats, give the owner this reference.` });
         }
       }
       void writeCommissionToPayroll; void toSubunit; // no longer used here (kept exported for the data-repair script)
       await auditEntry(ctx.user, "commission_upload", "commission", input.paymentCycle, JSON.stringify({ count, skippedUnmatched: unmatched.map(r => r.crdts), warnings: warnings.length, uploadedBy: ctx.user?.name ?? ctx.user?.email }));
-      return { count, skipped: unmatched.length + heldBack.length + conflicting.length, warnings };
+      // Batch 75 (R3 / A06): every row of the file is counted exactly once, with its amount, so the file can be
+      // reconciled: saved + held + not saved + ignored = rows in the file.
+      const egp = (rows: Array<{ commissionEgp: number }>) => Math.round(rows.reduce((n, r) => n + (Number(r.commissionEgp) || 0), 0) * 100) / 100;
+      const saved = validRows.filter(r => !failedToWrite.includes(r));
+      const rejected = [...unmatched, ...conflicting, ...failedToWrite];
+      const ignored = input.rows.filter(r => !candidateRows.includes(r));
+      const summary = {
+        rows: input.rows.length, fileEgp: egp(input.rows),
+        saved: saved.length, savedEgp: egp(saved),
+        held: heldBack.length, heldEgp: egp(heldBack),
+        rejected: rejected.length, rejectedEgp: egp(rejected),
+        ignored: ignored.length, // no number, or an amount of zero or less
+        balanced: saved.length + heldBack.length + rejected.length + ignored.length === input.rows.length,
+      };
+      return { count, skipped: unmatched.length + heldBack.length + conflicting.length, warnings, summary };
     }),
 
   // Update a single commission record amount. Reference data only — payroll is never touched (owner decision 18 Nov 2026).
@@ -8889,23 +8924,38 @@ const commissionRouter = router({
       const { eq, or } = await import("drizzle-orm");
       const agent = await getWorkforceAgentByCode(ctx.agent.traineeCode);
       const crdts = agent?.crdts || ctx.agent.traineeCode;
-      // Batch 74 (engineering audit S2): a reused number is not an identity. A row tied to ANOTHER person is never
-      // this person's, whatever number it sits under; an untied (older) row is matched by the number as before.
-      const mine = <T extends { workforceAgentId?: number | null }>(r: T) => r.workforceAgentId == null || (agent?.id != null && r.workforceAgentId === agent.id);
-      const rows = (await db.select().from(commissions)
-        .where(or(eq(commissions.crdts, crdts), eq(commissions.crdts, ctx.agent.traineeCode)))
-        .orderBy(commissions.paymentCycle)).filter(mine);
+      // Batch 75 (R4): commission is read by the PERSON. A row tied to this person is theirs under any number or
+      // label (it no longer disappears when their number changes). A row tied to someone else never is. An old row
+      // tied to nobody is matched by the number ONLY while that number has had a single holder — once a number has
+      // been reused, an untied row could be anyone's and is shown to no one until the repair ties it.
+      const ownership = await import("./crdtsOwnership");
+      const myNumbers = Array.from(new Set(String(crdts).split(",").map(x => x.trim()).filter(Boolean).concat(ctx.agent.traineeCode)));
+      let snap: Awaited<ReturnType<typeof ownership.loadSnapshot>> | null = null;
+      try { snap = await ownership.loadSnapshot(db); } catch (error) { console.error("[getMyUpcomingCommission] ownership", error); }
+      const single = (label: string | null | undefined) => {
+        const raw = String(label ?? "").trim();
+        if (!snap || !raw) return false; // cannot tell: an untied row is not shown
+        const h = ownership.holdersIn(snap, ownership.bareNumber(raw));
+        const all = h.holders.concat(h.ghosts);
+        return all.length <= 1 && all.every(x => x.agentId === agent?.id);
+      };
+      const mine = <T extends { workforceAgentId?: number | null; crdts?: string | null }>(r: T) =>
+        r.workforceAgentId != null ? (agent?.id != null && r.workforceAgentId === agent.id) : (myNumbers.includes(String(r.crdts ?? "").trim()) && single(r.crdts));
+      const { inArray: inArr, and: andOp } = await import("drizzle-orm");
+      const match = agent?.id != null ? or(inArr(commissions.crdts, myNumbers), eq(commissions.workforceAgentId, agent.id)) : inArr(commissions.crdts, myNumbers);
+      const rows = (await db.select().from(commissions).where(match).orderBy(commissions.paymentCycle)).filter(mine);
       // Batch 10 (FIN-07): a commission is "upcoming" only until the payroll month it rides on is paid.
       // Nothing marks commission rows paid, so without this every past commission showed as "due" forever.
       const { payrollRecords } = await import("../drizzle/schema");
-      const { and: andOp, inArray: inArr } = await import("drizzle-orm");
       const months = Array.from(new Set(rows.map(r => r.paymentCycle).filter(Boolean)));
       if (!months.length) return rows;
+      // The paid salary row is matched by the person too: someone else's paid salary never hides this person's
+      // commission, and their own still counts after their number changed.
       const paid = (await db.select({ month: payrollRecords.month, crdts: payrollRecords.crdts, workforceAgentId: payrollRecords.workforceAgentId }).from(payrollRecords)
-        .where(andOp(inArr(payrollRecords.month, months), eq(payrollRecords.paymentStatus, "paid")))).filter(mine); // someone else's paid salary never hides this person's commission
-      const paidKey = new Set(paid.map(p => `${p.crdts}|${p.month}`));
+        .where(andOp(inArr(payrollRecords.month, months), eq(payrollRecords.paymentStatus, "paid")))).filter(mine);
+      const paidMonths = new Set(paid.map(p => p.month));
       return rows
-        .filter(r => !paidKey.has(`${r.crdts}|${r.paymentCycle}`))
+        .filter(r => !paidMonths.has(r.paymentCycle))
         .map(r => ({ ...r, paymentStatus: r.paymentStatus === "paid" ? "paid" : "pending" }));
     }),
 
@@ -10413,7 +10463,8 @@ async function everyKnownNumber(db: NonNullable<Awaited<ReturnType<typeof getDb>
   for (const a of await db.select({ crdts: workforceAgents.crdts }).from(workforceAgents)) {
     for (const e of String(a.crdts ?? "").split(",").map(x => x.trim()).filter(Boolean)) out.add(bareNumber(e));
   }
-  try { for (const r of await db.select({ crdts: crdtsArchive.crdts }).from(crdtsArchive)) if (r.crdts) out.add(bareNumber(r.crdts)); } catch { /* table absent */ }
+  try { for (const r of await db.select({ crdts: crdtsArchive.crdts }).from(crdtsArchive)) if (r.crdts) out.add(bareNumber(r.crdts)); }
+  catch (error) { if (!(await import("./defaultTeam")).isMissingTable(error, "crdts_archive")) throw error; } // only "no such table" is empty; any other failure is a failure
   return Array.from(out).filter(n => /^\d{3,12}$/.test(n)).sort();
 }
 
@@ -10425,7 +10476,7 @@ const crdtsArchiveRouter = router({
   independenceCheck: roleProcedure("hr", "manager").query(async () => {
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was checked." });
-    const { refileNumber, loadSnapshot, reportVersion } = await import("./crdtsOwnership");
+    const { refileNumber, loadSnapshot, reportVersion, holdersIn, tenuresOf } = await import("./crdtsOwnership");
     const numbers = await everyKnownNumber(db);
     // Batch 74 (engineering audit P1, S3): who held what is read ONCE for the whole check; a number that cannot be
     // read is listed as failed, never as clean; the preview shows everything the repair would do, ties included.
@@ -10436,7 +10487,11 @@ const crdtsArchiveRouter = router({
     const found = [];
     for (const n of numbers) {
       const r = await refileNumber(db, n, { dryRun: true, snapshot });
-      if (r.failed || r.moved || r.tied || r.clashes || r.twoPeople || r.unowned) found.push({ ...r, version: reportVersion(r) });
+      if (!(r.failed || r.moved || r.tied || r.clashes || r.twoPeople || r.unowned)) continue;
+      // Batch 75 (R1): the dates the rule is using for this number are shown, so a wrong one can be seen and corrected.
+      const { holders, ghosts } = holdersIn(snapshot, n);
+      const times = tenuresOf(holders.concat(ghosts)).map(h => ({ agentId: h.agentId, traineeCode: h.traineeCode, name: h.fullName ?? h.traineeCode, from: h.from, to: h.to, current: h.current, joined: h.startDay, givenRecorded: !!h.givenDay }));
+      found.push({ ...r, version: reportVersion(r), times });
     }
     // Staff codes (T-…): one code must mean one person, and one person should have one record.
     const { workforceAgents, agentCredentials, batchCandidates } = await import("../drizzle/schema");
@@ -10474,22 +10529,67 @@ const crdtsArchiveRouter = router({
     .mutation(async ({ ctx, input }) => {
       const db = await getDb();
       if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was changed." });
-      const { refileNumber, loadSnapshot, reportVersion } = await import("./crdtsOwnership");
+      const { refileNumber, loadSnapshot } = await import("./crdtsOwnership");
+      const { auditLog } = await import("../drizzle/schema");
+      const { currentRequestId } = await import("./_core/requestContext");
       const done = [];
       const skipped: Array<{ number: string; why: string }> = [];
+      // Batch 75 (R7): who held what is read once and re-read only after a repair that added a hand-over row.
+      let snapshot: Awaited<ReturnType<typeof loadSnapshot>> | null = null;
       for (const item of input.reviewed) {
-        let snapshot;
-        try { snapshot = await loadSnapshot(db); }
-        catch (error) { console.error("[independenceFix]", error); skipped.push({ number: item.number, why: "the list of who held this number could not be read" }); continue; }
-        const now = await refileNumber(db, item.number, { dryRun: true, snapshot });
-        if (now.failed) { skipped.push({ number: item.number, why: now.failed }); continue; }
-        if (reportVersion(now) !== item.version) { skipped.push({ number: item.number, why: "its records changed since you looked — check again" }); continue; }
-        const r = await refileNumber(db, item.number, { snapshot });
+        if (!snapshot) {
+          try { snapshot = await loadSnapshot(db); }
+          catch (error) { console.error("[independenceFix]", error); skipped.push({ number: item.number, why: "the list of who held this number could not be read" }); continue; }
+        }
+        // Batch 75 (R2): the plan is built, executed and compared with the reviewed version inside ONE transaction;
+        // if it is not exactly the plan that was reviewed — a different row, owner, date or outcome — nothing is
+        // committed. The audit record is written in that same transaction: no record, no change.
+        const r = await refileNumber(db, item.number, {
+          snapshot, expect: item.version,
+          record: async (tx, report) => {
+            await tx.insert(auditLog).values({
+              actorName: ctx.user?.name ?? "system", actorOpenId: ctx.user?.openId ?? null, actorRole: ctx.user?.role ?? null,
+              action: "crdts_independence_fix", targetType: "crdts", targetId: item.number, requestId: currentRequestId(), createdAt: Date.now(),
+              detail: JSON.stringify({ version: report.version, moved: report.moved, tied: report.tied, clashes: report.clashes, unowned: report.unowned, twoPeople: report.twoPeople, to: report.to, tables: report.tables.filter(x => x.moved || x.tied || x.clashes) }),
+            } as never);
+          },
+        });
+        if (snapshot.untraced.has(item.number)) snapshot = null;
         if (r.failed) { skipped.push({ number: item.number, why: r.failed }); continue; }
         done.push(r);
-        await auditEntry(ctx.user, "crdts_independence_fix", "crdts", item.number, JSON.stringify({ moved: r.moved, tied: r.tied, clashes: r.clashes, unowned: r.unowned, twoPeople: r.twoPeople, to: r.to, tables: r.tables.filter(t => t.moved || t.tied || t.clashes) }));
       }
       return { checked: input.reviewed.length, found: done, skipped };
+    }),
+  /**
+   * Batch 75 (R1): the first day the present holder actually used a number. The Hub records the day the number was
+   * TYPED IN; when the person was using it before that (HR entered it late), those days are otherwise nobody's.
+   * HR, manager, admin, owner; audited. It moves nothing — "Reused numbers check" then shows what it changes.
+   */
+  setUsedSince: roleProcedure("hr", "manager")
+    .input(z.object({ traineeCode: z.string().min(1).max(40), number: z.string().regex(/^\d{3,12}$/), day: DAY_KEY }))
+    .mutation(async ({ ctx, input }) => {
+      const db = await getDb();
+      if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was changed." });
+      const { isRealDay } = await import("@shared/realDay");
+      const { cairoDayOf, middayOf, GIVEN } = await import("./crdtsOwnership");
+      const { crdtsArchive } = await import("../drizzle/schema");
+      const { and, eq, desc } = await import("drizzle-orm");
+      if (!isRealDay(input.day)) throw new TRPCError({ code: "BAD_REQUEST", message: `${input.day} is not a real date.` });
+      const who = await getWorkforceAgentByCode(input.traineeCode);
+      if (!who) throw new TRPCError({ code: "NOT_FOUND", message: "Employee not found" });
+      if (!String(who.crdts ?? "").split(",").map(x => x.trim()).includes(input.number)) throw new TRPCError({ code: "BAD_REQUEST", message: `${who.fullName ?? who.traineeCode} does not hold CRDTS ${input.number} today.` });
+      const today = cairoDayOf(Date.now())!;
+      if (input.day > today) throw new TRPCError({ code: "BAD_REQUEST", message: "The first day of use cannot be in the future." });
+      const joined = cairoDayOf((who as { joinDate?: number | null }).joinDate ?? null);
+      if (joined && input.day < joined) throw new TRPCError({ code: "BAD_REQUEST", message: `${who.fullName ?? who.traineeCode} joined on ${joined}. They cannot have used the number before that — if the join date is wrong, correct it first.` });
+      const rows = await db.select({ id: crdtsArchive.id, archivedAt: crdtsArchive.archivedAt }).from(crdtsArchive)
+        .where(and(eq(crdtsArchive.crdts, input.number), eq(crdtsArchive.newAgentId, who.id), eq(crdtsArchive.previousStatus, GIVEN))).orderBy(desc(crdtsArchive.archivedAt));
+      const before = rows[0] ? cairoDayOf(rows[0].archivedAt) : null;
+      const by = ctx.user?.name ?? ctx.user?.email ?? null;
+      if (rows[0]) await db.update(crdtsArchive).set({ archivedAt: middayOf(input.day), archivedBy: by }).where(eq(crdtsArchive.id, rows[0].id));
+      else await db.insert(crdtsArchive).values({ crdts: input.number, newAgentId: who.id, newAgentCode: who.traineeCode, newAgentName: who.fullName, previousStatus: GIVEN, archivedBy: by, archivedAt: middayOf(input.day) });
+      await auditEntry(ctx.user, "crdts_used_since", "agent", who.traineeCode, JSON.stringify({ number: input.number }), { before: { usedSince: before }, after: { usedSince: input.day } });
+      return { ok: true, before, after: input.day };
     }),
   // Is this CRDTS already held by another agent? Flags if that agent is resigned/terminated.
   checkReuse: staffProcedure

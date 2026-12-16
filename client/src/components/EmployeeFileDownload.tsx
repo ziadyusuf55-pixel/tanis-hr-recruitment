@@ -1,4 +1,5 @@
 import { useRef, useState } from "react";
+import { readWithinBudget } from "@shared/zipStore";
 import * as XLSX from "xlsx";
 import { Download, Loader2 } from "lucide-react";
 import { toast } from "sonner";
@@ -86,8 +87,10 @@ export function EmployeeFileDownload({ traineeCode, employeeName, className }: {
           try {
             const res = await fetch(String(doc.fileUrl ?? ""), { signal: stop.current.signal });
             if (!res.ok) throw new Error(String(res.status));
-            const data = new Uint8Array(await res.arrayBuffer());
-            if (bytes + data.length > ZIP_MAX_BYTES) { tooMuch.push(String(doc.docType ?? "document")); written.push(null); continue; }
+            // Batch 75 (R8): a file that would not fit is refused BEFORE it is read into memory — by its declared size
+            // when the server gives one, and otherwise by stopping the download the moment the budget is used up.
+            const data = await readWithinBudget(res, ZIP_MAX_BYTES - bytes);
+            if (!data) { tooMuch.push(String(doc.docType ?? "document")); written.push(null); continue; }
             bytes += data.length;
             entries.push({ path: paths[i]!, data });
             written.push(paths[i]!);

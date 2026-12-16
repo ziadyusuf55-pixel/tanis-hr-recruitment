@@ -114,7 +114,7 @@ describe("the rule is applied everywhere a number is written", () => {
       const firstWrite = Math.min(...["db.insert(", "db.update(", "db.delete(", "db.select("].map(w => { const i = body.indexOf(w); return i < 0 ? Infinity : i; }));
       expect(filed, `${fn}: filed before the first query`).toBeLessThan(firstWrite);
     }
-    expect(routers).toMatch(/const period = ownership\.periodDays\(r\.performanceMonth\) \? r\.performanceMonth : input\.paymentCycle;/);
+    expect(routers).toMatch(/const period = earned \?\? input\.paymentCycle;/); // Batch 75: and a reused number with no earning month is held
     expect(routers).toMatch(/fileRowsByOwner\(\[\{ crdts: sIn\.crdts \}\], \(\) => sIn\.sessionDate\)/);
   });
 

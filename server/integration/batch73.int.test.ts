@@ -228,8 +228,9 @@ describe.skipIf(!enabled)("Batch 73 integration (real MySQL) — a reused dialer
     await expect(appRouter.createCaller(staff("team_lead")).crdtsArchive.independenceCheck()).rejects.toMatchObject({ code: "FORBIDDEN" });
     const before = await appRouter.createCaller(staff("hr")).crdtsArchive.independenceCheck();
     expect(before.found).toHaveLength(1);
-    expect(before.found[0]).toMatchObject({ number: "114041", moved: 3, clashes: 0 }); // a dry run cannot see the clash yet
-    expect(before.found[0]!.to).toEqual({ "Emma Leaver (T-EM)": 3 });
+    // Batch 75: the preview runs the very same statements and rolls them back, so it shows the clash too.
+    expect(before.found[0]).toMatchObject({ number: "114041", moved: 2, clashes: 1 });
+    expect(before.found[0]!.to).toEqual({ "Emma Leaver (T-EM)": 2 });
     expect(await under("114041")).toEqual({ cycle_stats: 2, commissions: 2 }); // the check changed nothing
 
     await expect(fixReviewed("hr")).rejects.toMatchObject({ code: "FORBIDDEN" });

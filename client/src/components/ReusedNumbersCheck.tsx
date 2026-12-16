@@ -27,6 +27,15 @@ export function ReusedNumbersCheck() {
     },
     onError: (e) => toast.error(getErrorMessage(e, "Nothing was changed.")),
   });
+  // Batch 75 (R1): the first day the present holder really used the number can be corrected here.
+  const [since, setSince] = useState<Record<string, string>>({});
+  const usedSince = trpc.crdtsArchive.setUsedSince.useMutation({
+    onSuccess: (out, sent) => {
+      toast.success(`First day of use for CRDTS ${sent.number} set to ${out.after}${out.before ? ` (was ${out.before})` : ""}. Nothing was moved — the list below is refreshed; review it and apply.`);
+      utils.crdtsArchive.independenceCheck.invalidate();
+    },
+    onError: (e) => toast.error(getErrorMessage(e, "Nothing was changed.")),
+  });
   const found = check.data?.found ?? [];
   const ready = found.filter(r => !r.failed && (r.moved > 0 || r.tied > 0));
   const toMove = ready.reduce((n, r) => n + r.moved + r.tied, 0);
@@ -61,6 +70,28 @@ export function ReusedNumbersCheck() {
                       <td className="p-2 font-mono">{r.number}</td>
                       <td className="p-2">
                         {r.failed && <div className="text-red-800 font-medium">COULD NOT BE CHECKED: {r.failed}. Nothing is known about this number — try again.</div>}
+                        {(r.times ?? []).length > 0 && (
+                          <div className="mb-1 rounded bg-muted/40 p-1.5 text-xs">
+                            <div className="font-medium">Who held it, by the dates the Hub has:</div>
+                            {(r.times ?? []).map(h => {
+                              const key = `${r.number}|${h.traineeCode}`;
+                              return (
+                                <div key={key + (h.to ?? "now")}>
+                                  {h.name} ({h.traineeCode}): {h.from ?? "from the start"} → {h.to ?? "today"}
+                                  {h.from && <span className="text-muted-foreground"> · start = {h.givenRecorded ? "the day the number was entered in the Hub" : "join date / day after the previous holder (not recorded)"}</span>}
+                                  {h.current && (
+                                    <span className="ml-1 inline-flex items-center gap-1">
+                                      <input type="date" aria-label={`First day ${h.name} used ${r.number}`} className="h-6 rounded border px-1 text-xs" value={since[key] ?? ""} onChange={e => setSince(s => ({ ...s, [key]: e.target.value }))} />
+                                      <Button size="sm" variant="outline" className="h-6 px-2 text-xs" title={whoCan("crdtsArchive.setUsedSince")}
+                                        disabled={!canDo("crdtsArchive.setUsedSince") || !since[key] || usedSince.isPending || fix.isPending}
+                                        onClick={() => usedSince.mutate({ traineeCode: h.traineeCode, number: r.number, day: since[key]! })}>Set real first day</Button>
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
                         {r.tables.filter(t => t.moved || t.tied || t.clashes || t.twoPeople).map(t => (
                           <div key={t.name}>
                             {t.name}: {[t.moved ? `${t.moved} to move` : "", t.tied ? `${t.tied} to tie to their owner (not moved)` : "", t.clashes ? `${t.clashes} cannot be moved (owner already has that period)` : "", t.twoPeople ? `${t.twoPeople} cover a hand-over period` : ""].filter(Boolean).join(" · ")}
@@ -69,7 +100,7 @@ export function ReusedNumbersCheck() {
                       </td>
                       <td className="p-2">
                         {Object.entries(r.to).map(([who, n]) => <div key={who}>{who}: {n}</div>)}
-                        {r.unowned > 0 && <div className="text-amber-800">{r.unowned} belong to nobody (dated between two people, or in a period two people share). No employee sees them. If a join date or last working day is wrong, correct it and check again; a shared period has to be split by hand.</div>}
+                        {r.unowned > 0 && <div className="text-amber-800">{r.unowned} belong to nobody (dated between two people, or in a period two people share). No employee sees them. If the present holder really used the number earlier than shown, set the real first day on the left; if a last working day is wrong, correct it and check again. A shared period has to be split by hand.</div>}
                       </td>
                     </tr>
                   ))}

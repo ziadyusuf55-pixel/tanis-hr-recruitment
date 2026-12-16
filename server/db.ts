@@ -2615,19 +2615,36 @@ export async function addPaymentMethodComment(id: number, comment: string) {
   await db.update(agentPaymentMethods).set({ adminComment: comment }).where(eq(agentPaymentMethods.id, id));
 }
 
-export async function deletePaymentMethod(id: number) {
+/** "Vodafone Cash ending 4321" / "CIB account ending 4000" — enough to recognise a method, never the full number. */
+export function maskedPaymentMethod(m: { type?: string | null; walletProvider?: string | null; walletPhone?: string | null; bankName?: string | null; bankAccountOrPhone?: string | null }): string {
+  const tail = (v: string | null | undefined) => { const d = String(v ?? "").replace(/\s/g, ""); return d.length > 4 ? d.slice(-4) : d ? "…" : ""; };
+  if (m.type === "bank") return `${m.bankName || "bank"} account ending ${tail(m.bankAccountOrPhone) || "?"}`;
+  const provider = m.walletProvider === "vodafone_cash" ? "Vodafone Cash" : m.walletProvider === "orange_cash" ? "Orange Cash" : "wallet";
+  return `${provider} ending ${tail(m.walletPhone) || "?"}`;
+}
+/**
+ * Batch 75 (R9): returns what the delete actually left behind — read inside the same transaction — so the screen
+ * can say where the salary will go now instead of "choose another" while the Hub has already chosen.
+ */
+export type PaymentDeleteResult = { wasPreferred: boolean; left: number; nowPreferred: string | null; switched: boolean };
+export async function deletePaymentMethod(id: number): Promise<PaymentDeleteResult> {
+  const none: PaymentDeleteResult = { wasPreferred: false, left: 0, nowPreferred: null, switched: false };
   const db = await getDb();
-  if (!db) return;
+  if (!db) return none;
   const { agentPaymentMethods } = await import("../drizzle/schema");
   const [row] = await db.select({ id: agentPaymentMethods.id, traineeCode: agentPaymentMethods.traineeCode }).from(agentPaymentMethods).where(eq(agentPaymentMethods.id, id)).limit(1);
-  if (!row || row.id !== id || !row.traineeCode) { await db.delete(agentPaymentMethods).where(eq(agentPaymentMethods.id, id)); return; }
+  if (!row || row.id !== id || !row.traineeCode) { await db.delete(agentPaymentMethods).where(eq(agentPaymentMethods.id, id)); return none; }
   // Batch 72 / 74: deleting the preferred method must not leave the person with methods but none preferred — the
   // delete and the check are one transaction on the person's locked rows.
   const code = row.traineeCode;
-  await retryOnLockClash(() => db.transaction(async (tx) => {
-    await tx.select({ id: agentPaymentMethods.id }).from(agentPaymentMethods).where(eq(agentPaymentMethods.traineeCode, code)).for("update");
+  return retryOnLockClash(() => db.transaction(async (tx) => {
+    const before = (await tx.select().from(agentPaymentMethods).where(eq(agentPaymentMethods.traineeCode, code)).for("update")).filter(m => m.traineeCode === code);
+    const wasPreferred = !!before.find(m => m.id === id)?.isPreferred;
     await tx.delete(agentPaymentMethods).where(eq(agentPaymentMethods.id, id));
     await keepOnePreferredPaymentMethod(code, undefined, tx as unknown as DbExec);
+    const after = (await tx.select().from(agentPaymentMethods).where(eq(agentPaymentMethods.traineeCode, code))).filter(m => m.traineeCode === code);
+    const now = after.find(m => !!m.isPreferred);
+    return { wasPreferred, left: after.length, nowPreferred: now ? maskedPaymentMethod(now) : null, switched: wasPreferred && !!now };
   }));
 }
 

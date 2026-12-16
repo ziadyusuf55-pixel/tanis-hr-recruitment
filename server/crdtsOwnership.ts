@@ -11,7 +11,13 @@
  * Batch 74 (engineering audit 16 Dec 2026): intervals are built from when each person's time under the number ENDED,
  * never from who was hired first; an undated record on a reused number is parked, not given to the present holder;
  * the repair reads everything first, refuses on an incomplete read, and applies one number in one transaction.
+ *
+ * Batch 75 (re-audit of Batch 74): when the Hub recorded the day a number was given, THAT day starts the person's
+ * time — for a new hire as well as for someone already employed, and for past holders too. The version a person
+ * reviews is a hash of the exact plan (every row, where it goes, and what happens to it), and the repair applies
+ * that same plan or nothing.
  */
+import { createHash } from "node:crypto";
 import { and, eq, isNotNull } from "drizzle-orm";
 import { isRealDay } from "@shared/realDay";
 import {
@@ -76,9 +82,9 @@ export function periodDays(periodKey: string | null | undefined): { first: strin
  * Each person's time under the number, in the order it was held. Pure.
  * Order = by when each person's time ENDED (the present holder last) — never by who was hired first: an employee of
  * five years can be given a number a newer colleague just gave up.
- * A person's time begins: for the first holder, from the beginning; for a later one, on their join date when they
- * joined after the previous holder had gone (the days between are nobody's); otherwise — they were already employed
- * — on the day the number was given to them if the Hub recorded it, else the day after the previous holder's last.
+ * A person's time begins: for the first holder, from the beginning; for a later one, on the day the number was
+ * given to them when the Hub recorded it (never before their join date). When it did not: on their join date if they
+ * joined after the previous holder had gone, else the day after the previous holder's last.
  * When that day is the previous holder's own last day, the two share it: a record for that single day is nobody's.
  */
 export function tenuresOf(holders: NumberHolder[]): Tenure[] {
@@ -94,11 +100,16 @@ export function tenuresOf(holders: NumberHolder[]): Tenure[] {
     let from: string | null = null;
     if (prev) {
       const after = prev.to ? nextDay(prev.to) : null;
-      if (!after || !prev.to) from = h.givenDay ?? h.startDay;
-      // Joined, or was given the number, on the very day the previous holder's time ended: BOTH may have dialled
-      // that day, so the two times share it and a record for that one day is nobody's (flagged), never a guess.
+      // Batch 75 (R1): the day the number was GIVEN, when the Hub recorded it, is the start — whatever the join
+      // date says (they cannot have used it before they joined, so the later of the two). If that day falls inside
+      // the previous holder's time the dates contradict each other: the two times overlap and those days are nobody's.
+      if (h.givenDay) from = h.startDay && h.startDay > h.givenDay ? h.startDay : h.givenDay;
+      else if (!after || !prev.to) from = h.startDay;
+      // Not recorded (assigned before the Hub kept that day). Joined on or after the previous holder's last day:
+      // from the join date — on the very same day BOTH may have dialled, so that one day is nobody's. Already
+      // employed: from the day after the previous holder's last.
       else if (h.startDay && h.startDay >= prev.to) from = h.startDay;
-      else from = h.givenDay && h.givenDay >= prev.to ? h.givenDay : after;
+      else from = after;
     }
     out.push({ ...h, from, to: h.current ? null : h.endDay });
   }
@@ -160,16 +171,22 @@ export async function loadSnapshot(db: DbExec): Promise<OwnershipSnapshot> {
   let archive: Array<{ crdts: string; previousAgentId: number | null; newAgentId: number | null; archivedAt: number; previousStatus: string | null }> = [];
   try { archive = await db.select({ crdts: crdtsArchive.crdts, previousAgentId: crdtsArchive.previousAgentId, newAgentId: crdtsArchive.newAgentId, archivedAt: crdtsArchive.archivedAt, previousStatus: crdtsArchive.previousStatus }).from(crdtsArchive); }
   catch (error) { if (!isMissingTable(error, "crdts_archive")) throw error; }
-  const given = new Map<string, string>();      // `${num}|${agentId}` → the latest day the number was given to them
+  const given = new Map<string, string[]>();    // `${num}|${agentId}` → every day the number was given to them (a person can get it more than once)
   const handedOver = new Map<string, string>(); // `${num}|${agentId}` → the day a hand-over away from them was recorded
   for (const r of archive) {
     use(r.crdts);
     const d = cairoDayOf(r.archivedAt);
     if (!d || LABEL.test(r.crdts)) continue;
-    if (r.newAgentId != null) { const key = `${r.crdts}|${r.newAgentId}`; if (!given.has(key) || given.get(key)! < d) given.set(key, d); }
+    if (r.newAgentId != null && r.previousStatus === GIVEN) { const key = `${r.crdts}|${r.newAgentId}`; given.set(key, [...(given.get(key) ?? []), d].sort()); }
     if (r.previousAgentId != null && r.previousStatus !== GIVEN) { const key = `${r.crdts}|${r.previousAgentId}`; if (!handedOver.has(key) || handedOver.get(key)! < d) handedOver.set(key, d); }
   }
 
+  /** The day THIS time under the number began: the latest recorded giving that is not after the time ended. */
+  const givenFor = (num: string, agentId: number, endDay: string | null) => {
+    const days = given.get(`${num}|${agentId}`) ?? [];
+    const fit = endDay ? days.filter(d => d <= endDay) : days;
+    return fit.length ? fit[fit.length - 1]! : null;
+  };
   // When a leaver's time ended: their last working day, else when the exit took effect.
   const ends = new Map<string, string>();
   if (roster.some(a => a.crdts && LEFT.includes(String(a.agentStatus ?? "")))) {
@@ -186,11 +203,8 @@ export async function loadSnapshot(db: DbExec): Promise<OwnershipSnapshot> {
       use(entry);
       const num = bareNumber(entry);
       const past = entry !== num || left;
-      add(num, {
-        agentId: a.id, traineeCode: a.traineeCode, fullName: a.fullName, label: entry, current: !past,
-        startDay: startOf(a), givenDay: past ? null : (given.get(`${num}|${a.id}`) ?? null),
-        endDay: past ? (ends.get(a.traineeCode) ?? handedOver.get(`${num}|${a.id}`) ?? cairoDayOf(ms(a.updatedAt))) : null,
-      });
+      const endDay = past ? (ends.get(a.traineeCode) ?? handedOver.get(`${num}|${a.id}`) ?? cairoDayOf(ms(a.updatedAt))) : null;
+      add(num, { agentId: a.id, traineeCode: a.traineeCode, fullName: a.fullName, label: entry, current: !past, startDay: startOf(a), givenDay: givenFor(num, a.id, endDay), endDay });
     }
   }
   // People who stayed employed but had the number taken off them: the hand-over row carries their label.
@@ -198,7 +212,8 @@ export async function loadSnapshot(db: DbExec): Promise<OwnershipSnapshot> {
     if (!LABEL.test(m.crdts) || m.previousAgentId == null || m.previousStatus === RETURNED) continue;
     const who = byId.get(m.previousAgentId);
     if (!who || entriesOf(who.crdts).includes(m.crdts)) continue;
-    add(bareNumber(m.crdts), { agentId: who.id, traineeCode: who.traineeCode, fullName: who.fullName, label: m.crdts, current: false, startDay: startOf(who), endDay: cairoDayOf(m.archivedAt) });
+    const endDay = cairoDayOf(m.archivedAt);
+    add(bareNumber(m.crdts), { agentId: who.id, traineeCode: who.traineeCode, fullName: who.fullName, label: m.crdts, current: false, startDay: startOf(who), givenDay: givenFor(bareNumber(m.crdts), who.id, endDay), endDay });
   }
   // Earlier holders with no trace at all (the number was simply cleared before Batch 73): their SALARY rows under the
   // number, tied to them by id, say who they were and until which pay cycle.
@@ -247,8 +262,8 @@ export async function loadHolders(db: DbExec, numbers?: Iterable<string>): Promi
  * For an upload: returns a function that files one row. The number in the file is always the bare one; a row that
  * already carries a label is respected.
  */
-export async function makeOwnerResolver(db: DbExec, _numbers?: Iterable<string>): Promise<(crdts: string | null | undefined, periodKey: string | null | undefined) => Ownership> {
-  const snap = await loadSnapshot(db);
+export async function makeOwnerResolver(db: DbExec, _numbers?: Iterable<string>, snapshot?: OwnershipSnapshot): Promise<(crdts: string | null | undefined, periodKey: string | null | undefined) => Ownership> {
+  const snap = snapshot ?? await loadSnapshot(db);
   return (crdtsRaw, periodKey) => {
     const raw = String(crdtsRaw ?? "").trim();
     if (!raw) return { crdts: raw, workforceAgentId: null, why: "no-period" };
@@ -298,12 +313,29 @@ export type RefileReport = {
   to: Record<string, number>;
   /** Set when the number could not be read completely: NOTHING was changed for it, and its counts mean nothing. */
   failed?: string;
+  /** Set (with `failed`) when the plan no longer matches the one that was reviewed. */
+  changed?: boolean;
+  /** A hash of the exact plan: every row, where it goes, who it is tied to, and what happens to it. */
+  version?: string;
 };
 const emptyReport = (num: string): RefileReport => ({ number: num, tables: [], moved: 0, tied: 0, clashes: 0, twoPeople: 0, unowned: 0, to: {} });
-/** A short fingerprint of what a check found, so "apply" can refuse when things changed since the person looked. */
-export const reportVersion = (r: RefileReport) => `${r.number}:${r.moved}:${r.tied}:${r.unowned}:${r.twoPeople}`;
+/** The fingerprint a person reviewed. "apply" refuses unless the plan it is about to execute has the same one. */
+export const reportVersion = (r: RefileReport) => r.version ?? "";
 
-type Change = { spec: Spec; id: number; from: string; set: Record<string, unknown>; line: RefileLine; movedTo: string | null; tie: boolean };
+type Outcome = "done" | "clash" | "gone";
+type Change = { spec: Spec; id: number; from: string; set: Record<string, unknown>; line: RefileLine; movedTo: string | null; tie: boolean; period: string | null; outcome?: Outcome };
+/**
+ * Batch 75 (R2): the version is a hash of the plan itself — number, every row's table and id, the label it leaves
+ * and the label / person it gets, the date that decided it, what happened to it (moved, clash, already gone), and
+ * the hand-over rows that would be written. Two plans with the same COUNTS but a different row, owner or date do
+ * not share a version. Pure.
+ */
+export function planVersion(num: string, changes: Array<{ spec: { name: string }; id: number; from: string; set: Record<string, unknown>; period: string | null; outcome?: string }>, ghosts: Array<{ agentId: number; label: string; endDay: string | null }>, unowned: number): string {
+  const rows = changes.map(c => [c.spec.name, c.id, c.from, Object.keys(c.set).sort().map(k => `${k}=${String(c.set[k])}`).join("&"), c.period ?? "", c.outcome ?? "done"].join("|")).sort();
+  const extra = ghosts.map(g => [g.agentId, g.label, g.endDay ?? ""].join("|")).sort();
+  return createHash("sha256").update(JSON.stringify([num, rows, extra, unowned])).digest("hex").slice(0, 32);
+}
+class RolledBack extends Error { constructor(readonly why: "preview" | "changed") { super(why); } }
 
 /**
  * Re-check every record filed under the BARE number `num` (and those parked as nobody's): each is filed under
@@ -314,7 +346,13 @@ type Change = { spec: Spec; id: number; from: string; set: Record<string, unknow
  * transaction — it lands completely or not at all — and only rows that actually changed are counted.
  * Never deletes, never changes an amount, never moves a salary row or a pay adjustment to another label.
  */
-export async function refileNumber(db: DbExec, numRaw: string, opts: { dryRun?: boolean; evenIfOneHolder?: boolean; snapshot?: OwnershipSnapshot } = {}): Promise<RefileReport> {
+export async function refileNumber(db: DbExec, numRaw: string, opts: {
+  dryRun?: boolean; evenIfOneHolder?: boolean; snapshot?: OwnershipSnapshot;
+  /** The version the person reviewed. The plan is executed only if it is exactly that one; otherwise nothing is. */
+  expect?: string;
+  /** Runs INSIDE the transaction after the plan is applied (the audit record): if it throws, nothing is committed. */
+  record?: (tx: DbExec, report: RefileReport) => Promise<void>;
+} = {}): Promise<RefileReport> {
   const num = bareNumber(numRaw);
   const report = emptyReport(num);
   if (!num) return report;
@@ -345,7 +383,8 @@ export async function refileNumber(db: DbExec, numRaw: string, opts: { dryRun?: 
     for (const row of rows) {
       if (typeof row.id !== "number") continue;
       const from = row.__from as string;
-      const own = ownerForPeriod(num, holders, periodDays(spec.period(row)));
+      const period = spec.period(row);
+      const own = ownerForPeriod(num, holders, periodDays(period));
       const stamped = spec.person ? ((row.workforceAgentId as number | null | undefined) ?? null) : null;
       // A record already tied to a person is that person's, whatever the dates say.
       const stampedHolder = stamped != null ? holders.find(h => h.agentId === stamped) : undefined;
@@ -358,38 +397,55 @@ export async function refileNumber(db: DbExec, numRaw: string, opts: { dryRun?: 
       if (label === nobody) report.unowned++;
       if (Object.keys(set).length === 0) continue;
       const to = label !== from ? (label === nobody ? "nobody (dated when the number was between two people, or in a period two people share)" : nameOf(stamped != null ? stampedHolder : own.holder)) : null;
-      plan.push({ spec, id: row.id, from, set, line, movedTo: to, tie: label === from });
+      plan.push({ spec, id: row.id, from, set, line, movedTo: to, tie: label === from, period });
     }
   }
-  const count = (c: Change) => { if (c.tie) { c.line.tied++; report.tied++; } else { c.line.moved++; report.moved++; report.to[c.movedTo!] = (report.to[c.movedTo!] ?? 0) + 1; } };
-  if (opts.dryRun) { plan.forEach(count); return report; }
-  if (plan.length === 0 && ghosts.length === 0) return report;
+  const count = (c: Change) => {
+    if (c.outcome === "clash") { c.line.clashes++; report.clashes++; return; }
+    if (c.outcome === "gone") return; // someone changed it in the meantime: not counted
+    if (c.tie) { c.line.tied++; report.tied++; } else { c.line.moved++; report.moved++; report.to[c.movedTo!] = (report.to[c.movedTo!] ?? 0) + 1; }
+  };
+  if (plan.length === 0 && (ghosts.length === 0 || opts.dryRun)) {
+    report.version = planVersion(num, plan, ghosts, report.unowned);
+    if (!opts.dryRun && opts.expect !== undefined && report.version !== opts.expect) return { ...emptyReport(num), failed: "its records changed since you looked — check again", changed: true };
+    return report;
+  }
 
-  // ── 2. Apply the whole plan for this number in ONE transaction.
-  const applied: Change[] = [];
+  // ── 2. Execute the whole plan for this number in ONE transaction.
+  // A PREVIEW executes the very same statements and then rolls back, so what it shows — including a record that
+  // cannot move because its owner already has that period — is exactly what applying does (Batch 75, R2).
+  const execute = async (tx: DbExec) => {
+    for (const c of plan) {
+      try {
+        const res = await tx.update(c.spec.table).set(c.set).where(and(eq(c.spec.table.id, c.id), eq(c.spec.crdts, c.from)));
+        const affected = (res as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
+        c.outcome = affected === 0 ? "gone" : "done";
+      } catch (error) {
+        // The owner already has a record for that same period under their label: nothing is overwritten.
+        if (!isDuplicate(error)) throw error;
+        c.outcome = "clash";
+      }
+    }
+    return planVersion(num, plan, ghosts, report.unowned);
+  };
+  const transaction = <T>(fn: (tx: DbExec) => Promise<T>) => (db as unknown as { transaction: (f: (tx: DbExec) => Promise<T>) => Promise<T> }).transaction(fn);
   try {
-    await (db as unknown as { transaction: <T>(fn: (tx: DbExec) => Promise<T>) => Promise<T> }).transaction(async (tx) => {
-      for (const g of ghosts) {
+    await transaction(async (tx) => {
+      if (!opts.dryRun) for (const g of ghosts) {
         await tx.insert(crdtsArchive).values({ crdts: g.label, previousAgentId: g.agentId, previousAgentCode: g.traineeCode, previousAgentName: g.fullName, previousStatus: "found from salary records", archivedBy: "Hub", archivedAt: g.endDay ? middayOf(g.endDay) : Date.now() });
       }
-      for (const c of plan) {
-        try {
-          const res = await tx.update(c.spec.table).set(c.set).where(and(eq(c.spec.table.id, c.id), eq(c.spec.crdts, c.from)));
-          const affected = (res as unknown as [{ affectedRows?: number }])[0]?.affectedRows;
-          if (affected === 0) continue; // someone changed it in the meantime: not counted
-          applied.push(c);
-        } catch (error) {
-          // The owner already has a record for that same period under their label: nothing is overwritten.
-          if (!isDuplicate(error)) throw error;
-          c.line.clashes++; report.clashes++;
-        }
-      }
+      report.version = await execute(tx);
+      if (opts.dryRun) throw new RolledBack("preview");
+      if (opts.expect !== undefined && report.version !== opts.expect) throw new RolledBack("changed");
+      plan.forEach(count);
+      if (opts.record) await opts.record(tx, report);
     });
   } catch (error) {
+    if (error instanceof RolledBack && error.why === "preview") { plan.forEach(count); return report; }
+    if (error instanceof RolledBack) return { ...emptyReport(num), failed: "its records changed since you looked — check again", changed: true };
     console.error("[refileNumber] nothing was changed for", num, error);
-    return { ...emptyReport(num), failed: "the changes could not be saved, so none of them were" };
+    return { ...emptyReport(num), failed: opts.dryRun ? "the check could not be completed" : "the changes could not be saved, so none of them were" };
   }
-  applied.forEach(count);
   return report;
 }
 
@@ -495,9 +551,12 @@ export async function numberChanged(db: DbExec, who: { id: number; traineeCode: 
     const past = tenures.filter(h => !h.current && h.agentId !== who.id);
     if (!past.length && !report.moved && !report.twoPeople && !report.clashes) continue; // a number nobody used before: nothing to say
     const since = me?.from ? ` Records count for ${name} from ${me.from}.` : "";
+    // Batch 75 (R1): the Hub knows the day the number was typed in, not the day the client issued it.
+    const typedLate = !!me?.from && !!me.givenDay && me.from === me.givenDay && !!me.startDay && me.startDay < me.givenDay && past.length > 0;
     out.messages.push(`CRDTS ${num} was used before${past.length ? ` by ${list(past.map(h => `${h.fullName ?? h.traineeCode} (${h.traineeCode})`))}` : ""}. Their salary, commission and dialer records stay theirs — nothing is carried over to ${name}.${since}`);
+    if (typedLate) out.messages.push(`The Hub counts ${name}'s use of CRDTS ${num} from the day it was entered here (${me!.from}), not from their join date (${me!.startDay}). If ${name} was already dialling on ${num} before ${me!.from}, open "Reused numbers check" on the Agents page and set the real first day — until then, records dated before ${me!.from} count for nobody.`);
     if (report.moved) out.messages.push(`${plural(report.moved, "older record")} still filed under ${num} ${report.moved === 1 ? "was" : "were"} moved to ${list(Object.entries(report.to).map(([w, n]) => `${w}: ${n}`))}.`);
-    if (report.unowned) out.messages.push(`${plural(report.unowned, "record")} under ${num} ${report.unowned === 1 ? "belongs" : "belong"} to nobody: dated when the number was between two people, or covering a period two people share. ${report.unowned === 1 ? "It counts" : "They count"} for nobody and ${report.unowned === 1 ? "is" : "are"} shown to no employee. If ${name} really started earlier, correct their join date and press "Reused numbers check" on the Agents page.`);
+    if (report.unowned) out.messages.push(`${plural(report.unowned, "record")} under ${num} ${report.unowned === 1 ? "belongs" : "belong"} to nobody: dated when the number was between two people, or covering a period two people share. ${report.unowned === 1 ? "It counts" : "They count"} for nobody and ${report.unowned === 1 ? "is" : "are"} shown to no employee. If ${name} really used the number earlier, set the real first day in "Reused numbers check" on the Agents page.`);
     if (report.clashes) out.messages.push(`${plural(report.clashes, "older record")} under ${num} could not be moved because the previous holder already has a record for the same period. Tell the owner — until it is sorted, ${report.clashes === 1 ? "it shows" : "they show"} under ${name}.`);
   }
   return out;
