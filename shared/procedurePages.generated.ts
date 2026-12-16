@@ -171,6 +171,8 @@ export const PROCEDURE_PAGES: Readonly<Record<string, readonly string[]>> = {
   "contracts.upsert": ["/contracts"],
   "crdtsArchive.archiveHandover": ["/operations"],
   "crdtsArchive.checkReuse": ["/operations"],
+  "crdtsArchive.independenceCheck": ["/operations"],
+  "crdtsArchive.independenceFix": ["/operations"],
   "cycleTracker.deleteStatsForCycle": ["/cycle-tracker"],
   "cycleTracker.deleteStatsForDate": ["/cycle-tracker"],
   "cycleTracker.getAgentDailyStats": ["/performance-reports"],

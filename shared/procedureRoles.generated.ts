@@ -94,6 +94,8 @@ export const PROCEDURE_ROLES: Record<string, readonly string[]> = {
   "contracts.listMissing": ["admin","manager","hr","team_lead"],
   "contracts.upsert": ["admin","manager","hr"],
   "crdtsArchive.archiveHandover": ["admin","manager","hr"],
+  "crdtsArchive.independenceCheck": ["admin","manager","hr"],
+  "crdtsArchive.independenceFix": ["admin"],
   "cycleTracker.deleteStatsForCycle": ["admin","manager","hr","ops_manager"],
   "cycleTracker.deleteStatsForDate": ["admin","manager","hr","ops_manager"],
   "cycleTracker.uploadDeductions": ["admin","manager","hr","ops_manager"],

@@ -3422,18 +3422,20 @@ const workforceRouter = router({
             if (allowed === "no") throw new TRPCError({ code: "BAD_REQUEST", message: `Only Apello agents have a CRDTS. ${before.fullName ?? traineeCode} is on ${clientName} — leave CRDTS empty.` });
             const holder = await rules.crdtsHolder(dbc, typed, before.id);
             if (holder) throw new TRPCError({ code: "CONFLICT", message: `CRDTS ${typed} is held by ${holder.fullName ?? holder.traineeCode} (${holder.traineeCode}). Clear it from them first.` });
-            const history = await rules.crdtsHistoryWarning(dbc, typed, before.id, before.fullName ?? null);
-            if (history) warnings.push(history);
             if (allowed === "unknown") warnings.push(`This agent's campaign has no client set, so the Hub could not check that a CRDTS is allowed here. Set the campaign's client in Operations.`);
           } else if (campaignChanged && allowed === "no" && oldCrdts && (r.crdts === undefined || typed === oldCrdts)) {
             // (a form that resends the same number with the campaign change counts as "not changed")
             // Moved to a client that does not use the dialer: the number is released so it can be given to someone else.
             r.crdts = null;
-            warnings.push(`CRDTS ${oldCrdts} was removed from ${before.fullName ?? traineeCode}: only Apello agents have one, and they are now on ${clientName}. The number is free to give to another agent.`);
+            warnings.push(`CRDTS ${oldCrdts} was removed from ${before.fullName ?? traineeCode}: only Apello agents have one, and they are now on ${clientName}.`);
           }
         }
       }
-      const result = await updateWorkforceAgent(traineeCode, rest);
+      // Batch 73 (owner rule 16 Dec 2026): a number that changes hands never carries anyone's records with it. The
+      // save itself applies the rule; what it did is said here, and stays on screen.
+      const numberNotes: { by?: string | null; changes?: import("./crdtsOwnership").NumberChanges } = { by: ctx.user?.name ?? ctx.user?.email ?? null };
+      const result = await updateWorkforceAgent(traineeCode, rest, numberNotes);
+      for (const m of numberNotes.changes?.messages ?? []) warnings.push(m);
       // Batch 6 item 14: before/after of exactly the fields that changed.
       const _changed = Object.keys(rest).filter(k => (rest as Record<string, unknown>)[k] !== undefined);
       await auditEntry(ctx.user, "update_agent_profile", "agent", traineeCode, undefined, {
@@ -7574,7 +7576,8 @@ const coachingRouter = router({
         // a late-cycle session used to land in the wrong month's bonus.
         const derivedCycle = /^\d{4}-\d{2}-\d{2}/.test(sIn.sessionDate) ? cycleKeyFor(sIn.sessionDate) : input.cycleKey;
         rows.push({
-          crdts: await resolveCrdtsForWrite(sIn.crdts, sIn.agentCode),
+          // Batch 73: filed under whoever held the number on the session's own date (a named employee is respected).
+          crdts: sIn.agentCode ? await resolveCrdtsForWrite(sIn.crdts, sIn.agentCode) : ((await (await import("./db")).fileRowsByOwner([{ crdts: sIn.crdts }], () => sIn.sessionDate))[0]?.crdts ?? sIn.crdts),
           agentCode: sIn.agentCode ?? null,
           alias: sIn.alias ?? null,
           sessionDate: sIn.sessionDate,
@@ -8642,16 +8645,39 @@ const commissionRouter = router({
       // Owner decision 18 Nov 2026: commission is REFERENCE DATA. It is never copied into payroll — the
       // amount is typed on the payroll row by hand, and the Payroll page shows an alarm when the two differ.
       const candidateRows = input.rows.filter(r => r.crdts && r.commissionEgp > 0);
-      const crdtsMap = await batchResolveCrdtsForWrite(candidateRows.map(r => r.crdts));
+      // Batch 73 (owner rule 16 Dec 2026): commission is paid months after it was earned, and by then the client may
+      // have given the number to someone else. Each row is filed under whoever held the number in the month it was
+      // EARNED (the performance month; the payment cycle only when the file gives no performance month).
+      const ownership = await import("./crdtsOwnership");
+      const fileOwner = await ownership.makeOwnerResolver(db, candidateRows.map(r => r.crdts));
+      const legacyMap = await batchResolveCrdtsForWrite(candidateRows.map(r => r.crdts));
+      const ownerOf = new Map<typeof candidateRows[number], import("./crdtsOwnership").Ownership>();
+      const crdtsMap = { get: (raw: string) => legacyMap.get(raw) };
+      for (const r of candidateRows) {
+        const period = ownership.periodDays(r.performanceMonth) ? r.performanceMonth : input.paymentCycle;
+        const own = fileOwner(r.crdts, period);
+        ownerOf.set(r, own);
+        if (own.why === "two-people") {
+          warnings.push({ crdts: r.crdts, type: "number_changed_hands", message: `CRDTS ${r.crdts} changed hands during ${period}: ${own.other?.fullName ?? own.other?.traineeCode ?? "the previous holder"} and ${own.holder?.fullName ?? own.holder?.traineeCode ?? "the present holder"} both worked under it. The file has ONE figure (EGP ${r.commissionEgp}); the Hub cannot split it. It is saved under the number as it is now — check it by hand before anyone is paid from it.` });
+        } else if (own.why === "previous" && own.holder) {
+          warnings.push({ crdts: r.crdts, type: "previous_holder", message: `CRDTS ${r.crdts} for ${period} was earned by ${own.holder.fullName ?? own.holder.traineeCode} (${own.holder.traineeCode}), who held the number then — EGP ${r.commissionEgp} is filed under them, not under the person who holds ${r.crdts} today.` });
+        }
+      }
+      /** What a row is stored under: its owner's label when the Hub knows who held the number then. */
+      const storedAs = (row: typeof candidateRows[number]) => {
+        const own = ownerOf.get(row);
+        return own && (own.why === "previous" || own.why === "current" || own.why === "two-people") ? own.crdts : (legacyMap.get(row.crdts) ?? row.crdts);
+      };
       // Rows that match no agent (current number or a leaver's archived label) are skipped and listed.
       const { workforceAgents: _cuWa } = await import("../drizzle/schema");
       const { crdtsCandidates: _cuCands } = await import("./db");
       const _cuRoster = await db.select({ crdts: _cuWa.crdts }).from(_cuWa);
       const knownIds = new Set<string>();
       for (const a of _cuRoster) if (a.crdts) for (const id of _cuCands(String(a.crdts))) knownIds.add(id);
-      const isKnown = (raw: string) => knownIds.has(String(raw).trim()) || knownIds.has(crdtsMap.get(raw) ?? "");
-      const validRows = candidateRows.filter(r => isKnown(r.crdts));
-      const unmatched = candidateRows.filter(r => !isKnown(r.crdts));
+      // A row for a month in which NOBODY the Hub knows held the number is not saved under today's holder.
+      const isKnown = (row: typeof candidateRows[number]) => ownerOf.get(row)?.why !== "nobody" && (knownIds.has(String(row.crdts).trim()) || knownIds.has(crdtsMap.get(row.crdts) ?? "") || knownIds.has(storedAs(row)));
+      const validRows = candidateRows.filter(r => isKnown(r));
+      const unmatched = candidateRows.filter(r => !isKnown(r));
       for (const r of unmatched) {
         warnings.push({ crdts: r.crdts, type: "unmatched_agent", message: `Skipped: no agent holds "${r.crdts}"${r.alias ? ` (${r.alias})` : ""} — EGP ${r.commissionEgp} was NOT saved. Fix the number on the agent's profile or in the file and upload again.` });
       }
@@ -8661,7 +8687,8 @@ const commissionRouter = router({
       for (let i = 0; i < validRows.length; i += CHUNK) {
         const chunk = validRows.slice(i, i + CHUNK);
         const values = chunk.map(row => ({
-          crdts: crdtsMap.get(row.crdts) ?? row.crdts,
+          crdts: storedAs(row),
+          workforceAgentId: ownerOf.get(row)?.why === "two-people" ? null : (ownerOf.get(row)?.workforceAgentId ?? null),
           alias: row.alias ?? null,
           commissionEgp: String(row.commissionEgp),
           performanceMonth: row.performanceMonth ?? null,
@@ -10337,7 +10364,75 @@ const warningsRouter = router({
     }),
 });
 
+/** Batch 73: every dialer number the Hub has ever seen on a person — the present ones and the set-aside labels. */
+async function everyKnownNumber(db: NonNullable<Awaited<ReturnType<typeof getDb>>>): Promise<string[]> {
+  const { workforceAgents, crdtsArchive } = await import("../drizzle/schema");
+  const { bareNumber } = await import("./crdtsOwnership");
+  const out = new Set<string>();
+  for (const a of await db.select({ crdts: workforceAgents.crdts }).from(workforceAgents)) {
+    for (const e of String(a.crdts ?? "").split(",").map(x => x.trim()).filter(Boolean)) out.add(bareNumber(e));
+  }
+  try { for (const r of await db.select({ crdts: crdtsArchive.crdts }).from(crdtsArchive)) if (r.crdts) out.add(bareNumber(r.crdts)); } catch { /* table absent */ }
+  return Array.from(out).filter(n => /^\d{3,12}$/.test(n)).sort();
+}
+
 const crdtsArchiveRouter = router({
+  /**
+   * Batch 73 (owner rule 16 Dec 2026): read-only. For every dialer number, are there records still filed under the
+   * bare number that belong to someone who held it BEFORE the present holder? Changes nothing.
+   */
+  independenceCheck: roleProcedure("hr", "manager").query(async () => {
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was checked." });
+    const { refileNumber } = await import("./crdtsOwnership");
+    const numbers = await everyKnownNumber(db);
+    const found = [];
+    for (const n of numbers) {
+      const r = await refileNumber(db, n, { dryRun: true });
+      if (r.moved || r.clashes || r.twoPeople || r.unowned) found.push(r);
+    }
+    // Staff codes (T-…): one code must mean one person, and one person should have one record.
+    const { workforceAgents, agentCredentials, batchCandidates } = await import("../drizzle/schema");
+    const people = await db.select({ traineeCode: workforceAgents.traineeCode, candidateId: workforceAgents.candidateId, fullName: workforceAgents.fullName, nationalId: workforceAgents.nationalId, agentStatus: workforceAgents.agentStatus }).from(workforceAgents);
+    const owners = new Map<string, Set<number>>();
+    const claim = (code: string | null, candidateId: number | null) => { if (!code || candidateId == null || candidateId === 0) return; const k = code.trim().toUpperCase(); owners.set(k, (owners.get(k) ?? new Set()).add(candidateId)); };
+    for (const p of people) claim(p.traineeCode, p.candidateId);
+    for (const c of await db.select({ traineeCode: agentCredentials.traineeCode, candidateId: agentCredentials.candidateId }).from(agentCredentials)) claim(c.traineeCode, c.candidateId);
+    for (const b of await db.select({ traineeCode: batchCandidates.traineeCode, candidateId: batchCandidates.candidateId }).from(batchCandidates)) claim(b.traineeCode, b.candidateId);
+    const sharedCodes = Array.from(owners.entries()).filter(([, who]) => who.size > 1).map(([code, who]) => ({ code, people: who.size })).sort((a, b) => a.code.localeCompare(b.code));
+    // The opposite mistake: ONE person entered twice (re-hired as a new record instead of "Rehire"), so their history
+    // is split over two codes. Same national ID is certain; same full name is only a pointer to look at.
+    const groups = new Map<string, { why: "same national ID" | "same name"; rows: typeof people }>();
+    for (const p of people) {
+      const id = String(p.nationalId ?? "").replace(/\D/g, "");
+      const name = String(p.fullName ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+      const key = id.length >= 10 ? `id:${id}` : name ? `name:${name}` : "";
+      if (!key) continue;
+      const g = groups.get(key) ?? { why: id.length >= 10 ? "same national ID" as const : "same name" as const, rows: [] };
+      g.rows.push(p); groups.set(key, g);
+    }
+    const twice = Array.from(groups.values()).filter(g => g.rows.length > 1)
+      .map(g => ({ why: g.why, name: g.rows[0]!.fullName ?? "", records: g.rows.map(r => ({ code: r.traineeCode, status: r.agentStatus ?? "" })) }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    return { checked: numbers.length, found, sharedCodes, twice };
+  }),
+  /** Moves those records to the people they belong to. Owner / admin only; audited; no amount is changed, nothing is deleted. */
+  independenceFix: adminProcedure.mutation(async ({ ctx }) => {
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was changed." });
+    const { refileNumber } = await import("./crdtsOwnership");
+    const numbers = await everyKnownNumber(db);
+    const done = [];
+    for (const n of numbers) {
+      const r = await refileNumber(db, n);
+      if (r.moved || r.tied || r.clashes || r.twoPeople || r.unowned) done.push(r);
+    }
+    await auditEntry(ctx.user, "crdts_independence_fix", "crdts", "ALL", JSON.stringify({
+      checked: numbers.length, moved: done.reduce((n, r) => n + r.moved, 0), tied: done.reduce((n, r) => n + r.tied, 0),
+      clashes: done.reduce((n, r) => n + r.clashes, 0), numbers: done.filter(r => r.moved).map(r => ({ number: r.number, moved: r.moved, to: r.to })),
+    }));
+    return { checked: numbers.length, found: done };
+  }),
   // Is this CRDTS already held by another agent? Flags if that agent is resigned/terminated.
   checkReuse: staffProcedure
     .input(z.object({ crdts: z.string(), excludeCode: z.string().optional() }))
@@ -11107,15 +11202,17 @@ const exitRouter = router({
           const { allowed, clientName } = await (await import("./crdtsRules")).crdtsAllowedForCampaign(dbc, input.campaignId);
           if (allowed === "no") {
             releaseCrdts = true;
-            transferWarnings.push(`CRDTS ${oldCrdts} was removed from ${moving.fullName}: only Apello agents have one, and they are now on ${clientName}. The number is free to give to another agent.`);
+            transferWarnings.push(`CRDTS ${oldCrdts} was removed from ${moving.fullName}: only Apello agents have one, and they are now on ${clientName}.`);
           }
         }
       }
+      const transferNumbers: { by?: string | null; changes?: import("./crdtsOwnership").NumberChanges } = { by: ctx.user?.name ?? ctx.user?.email ?? null };
       await updateWorkforceAgent(input.traineeCode, {
         campaignId: input.campaignId,
         jobTitle: targetPositionBased ? input.jobTitle!.trim() : "",
         ...(releaseCrdts ? { crdts: null as unknown as string } : {}),
-      });
+      }, transferNumbers);
+      for (const m of transferNumbers.changes?.messages ?? []) transferWarnings.push(m);
       // Keep presence in step so the directory shows the new campaign immediately.
       const db = await getDb();
       if (db) {

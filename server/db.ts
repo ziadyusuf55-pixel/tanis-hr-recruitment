@@ -468,6 +468,8 @@ export async function deleteCandidate(id: number, onlyTraineeCode?: string) {
     agentSeparations: sepT, agentAdvances: advT, academyAssignments: aaT, academyProgress: apgT,
     englishScores: esT,
   } = schema;
+  // Batch 73: every staff code this delete removes is retired in the ledger afterwards — never reusable.
+  const retired: string[] = [];
   // ONE transaction: a crash mid-way used to leave orphaned bank details,
   // national IDs and documents pointing at a deleted candidate.
   await db.transaction(async (tx) => {
@@ -478,6 +480,7 @@ export async function deleteCandidate(id: number, onlyTraineeCode?: string) {
         : eq(workforceAgents.candidateId, id));
     for (const wf of wfRows) {
       const code = wf.traineeCode;
+      retired.push(code);
       await tx.delete(agentCredentials).where(eq(agentCredentials.traineeCode, code));
       await tx.delete(breakSchedules).where(eq(breakSchedules.agentCode, code));
       await tx.delete(scheduleChangeRequests).where(eq(scheduleChangeRequests.requesterCode, code));
@@ -504,6 +507,8 @@ export async function deleteCandidate(id: number, onlyTraineeCode?: string) {
     }
     if (id <= 0) return; // synthetic id (management): there is no candidate row or candidate-keyed data to remove
     // Credentials can also be keyed by candidateId (pre-promotion trainees).
+    for (const c of await tx.select({ traineeCode: agentCredentials.traineeCode }).from(agentCredentials).where(eq(agentCredentials.candidateId, id))) if (c.traineeCode) retired.push(c.traineeCode);
+    for (const b of await tx.select({ traineeCode: batchCandidates.traineeCode }).from(batchCandidates).where(eq(batchCandidates.candidateId, id))) if (b.traineeCode) retired.push(b.traineeCode);
     await tx.delete(agentCredentials).where(eq(agentCredentials.candidateId, id));
     // Delete all child records before the candidate row
     await tx.delete(stageNotes).where(eq(stageNotes.candidateId, id));
@@ -517,6 +522,9 @@ export async function deleteCandidate(id: number, onlyTraineeCode?: string) {
     // Finally delete the candidate
     await tx.delete(candidates).where(eq(candidates.id, id));
   });
+  for (const code of Array.from(new Set(retired))) {
+    try { await releaseTraineeCode(code); } catch (error) { console.error("[deleteCandidate] could not retire agent ID", code, error); }
+  }
 }
 
 /** True when a workforce agent has money history (payroll, adjustments, commissions) —
@@ -2217,6 +2225,16 @@ export async function createWorkforceAgent(data: {
     await validateWorkforceTeam(tx, data.teamId, data.campaignId);
     await tx.insert(workforceAgents).values(values);
   });
+  // Batch 73: a new employee created WITH a dialer number starts clean — anything older under it goes to its owner.
+  if (data.crdts) {
+    const ownership = await import("./crdtsOwnership");
+    const [made] = await db.select({ id: workforceAgents.id, traineeCode: workforceAgents.traineeCode, fullName: workforceAgents.fullName, alias: workforceAgents.alias, agentStatus: workforceAgents.agentStatus })
+      .from(workforceAgents).where(eq(workforceAgents.traineeCode, data.traineeCode)).limit(1);
+    if (made && made.traineeCode === data.traineeCode) {
+      await ownership.setAsideLeaversHolding(db, data.crdts, made.id);
+      await ownership.numberChanged(db, made, null, data.crdts, null);
+    }
+  }
   // Promotion = hired: label the pipeline row and close out training.
   try {
     await db.update(candidates).set({ status: "hired", updatedAt: new Date() }).where(eq(candidates.id, data.candidateId));
@@ -2234,7 +2252,25 @@ export async function updateWorkforceAgent(traineeCode: string, data: Partial<{
   nationality: string; maritalStatus: "single" | "married" | "divorced" | "widowed";
   militaryStatus: "completed" | "exempt" | "postponed" | "not_applicable"; city: string; jobTitle: string;
   profileLocked: boolean;
-}>) {
+}>, numbers?: { by?: string | null; changes?: import("./crdtsOwnership").NumberChanges }) {
+  // Batch 73 (owner rule 16 Dec 2026): a reused dialer number never carries the previous person's records. EVERY
+  // save that changes someone's CRDTS — the profile form, a campaign move, a transfer — passes through here, so the
+  // rule cannot be skipped by a route that forgot it.
+  if (data.crdts === undefined) return saveWorkforceAgent(traineeCode, data);
+  const db0 = await getDb();
+  if (!db0) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
+  const { workforceAgents: wa0 } = await import("../drizzle/schema");
+  const [who] = await db0.select({ id: wa0.id, traineeCode: wa0.traineeCode, fullName: wa0.fullName, alias: wa0.alias, agentStatus: wa0.agentStatus, crdts: wa0.crdts })
+    .from(wa0).where(eq(wa0.traineeCode, traineeCode)).limit(1);
+  const ownership = await import("./crdtsOwnership");
+  if (who && who.traineeCode === traineeCode) await ownership.setAsideLeaversHolding(db0, data.crdts, who.id);
+  await saveWorkforceAgent(traineeCode, data);
+  if (!who || who.traineeCode !== traineeCode) return;
+  const changes = await ownership.numberChanged(db0, who, who.crdts, data.crdts, numbers?.by ?? null);
+  if (numbers) numbers.changes = changes;
+}
+
+async function saveWorkforceAgent(traineeCode: string, data: Parameters<typeof updateWorkforceAgent>[1]) {
   const db = await getDb();
   if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "DB unavailable" });
   const { workforceAgents } = await import("../drizzle/schema");
@@ -3581,6 +3617,7 @@ export async function bulkInsertViolations(rows: Array<{
   if (!db) return;
   const { agentViolations } = await import("../drizzle/schema");
   if (rows.length === 0) return;
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   for (const r of rows) {
     const vals = {
@@ -3649,6 +3686,7 @@ export async function bulkUpsertPerformance(rows: Array<{
   const db = await getDb();
   if (!db) return;
   const { agentPerformance } = await import("../drizzle/schema");
+  rows = await fileRowsByOwner(rows, r => r.month); // Batch 73: filed under whoever held the number on the row's own date
   for (const row of rows) {
     const existing = await db.select({ id: agentPerformance.id })
       .from(agentPerformance)
@@ -3699,6 +3737,7 @@ export async function bulkInsertAdherence(rows: Array<{
   if (!db) return;
   const { adherenceLog } = await import("../drizzle/schema");
   if (rows.length === 0) return;
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   for (const r of rows) {
     const vals = {
@@ -3760,6 +3799,7 @@ export async function bulkInsertQuality(rows: Array<{
   if (!db) return;
   const { qualityLog } = await import("../drizzle/schema");
   if (rows.length === 0) return;
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   for (const r of rows) {
     const vals = {
@@ -3855,6 +3895,7 @@ export async function upsertCycleStats(rows: Array<{
 }>) {
   const db = await getDb();
   if (!db || rows.length === 0) return;
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   for (const row of rows) {
     await db.insert(cycleStats).values({
@@ -3894,10 +3935,11 @@ export async function upsertCycleDeductions(rows: Array<{
 }>) {
   const db = await getDb();
   if (!db || rows.length === 0) return;
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   for (const row of rows) {
     await db.insert(cycleDeductions).values({
-      crdts: await resolveCrdtsForWrite(row.crdts, row.agentCode),
+      crdts: row.crdts,
       agentCode: row.agentCode,
       alias: row.alias,
       date: row.date,
@@ -3927,10 +3969,11 @@ export async function upsertCycleOT(rows: Array<{
 }>) {
   const db = await getDb();
   if (!db || rows.length === 0) return;
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   for (const row of rows) {
     await db.insert(cycleOT).values({
-      crdts: await resolveCrdtsForWrite(row.crdts, row.agentCode),
+      crdts: row.crdts,
       agentCode: row.agentCode,
       alias: row.alias,
       date: row.date,
@@ -4007,6 +4050,7 @@ export async function bulkUpsertClientLogouts(rows: Array<{ crdts: string; agent
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   const { clientLogouts } = await import("../drizzle/schema");
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   let inserted = 0; let updated = 0;
   for (const row of rows) {
@@ -4041,6 +4085,7 @@ export async function bulkUpsertAgentQualityFlags(rows: Array<{ crdts: string; a
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   const { agentQualityFlags } = await import("../drizzle/schema");
+  rows = await fileRowsByOwner(rows, r => r.date); // Batch 73: filed under whoever held the number on the row's own date
   const now = Date.now();
   let inserted = 0; let updated = 0;
   for (const row of rows) {
@@ -4170,6 +4215,7 @@ export async function adminDeleteAgent(agentCode: string) {
   await db.delete(scheduleChangeRequests).where(eq(scheduleChangeRequests.requesterCode, agentCode));
   await db.delete(overtimeAvailability).where(eq(overtimeAvailability.traineeCode, agentCode));
   await db.delete(workforceAgents).where(eq(workforceAgents.traineeCode, agentCode));
+  await releaseTraineeCode(agentCode); // Batch 73: a deleted person's ID is retired, never handed to anyone else
 }
 
 export async function getPendingDeletionAgents() {
@@ -4251,6 +4297,7 @@ export async function upsertCommissionLeaderboard(
   const db = await getDb();
   if (!db) throw new Error("Database not available");
   const { commissionLeaderboard } = await import("../drizzle/schema");
+  rows = await fileRowsByOwner(rows, r => r.performanceMonth ?? cycleKey); // Batch 73: filed under whoever held the number on the row's own date
   const { eq } = await import("drizzle-orm");
 
   // Delete existing rows for this cycle first, then insert fresh
@@ -4369,15 +4416,31 @@ export async function allocateTraineeCode(candidateId: number | null, source: st
 export async function reserveTraineeCode(code: string, candidateId: number | null, source: string): Promise<void> {
   const db = await getDb();
   if (!db) throw new Error("Database not available");
-  const { traineeCodeLedger } = await import("../drizzle/schema");
+  const { traineeCodeLedger, workforceAgents, agentCredentials, batchCandidates } = await import("../drizzle/schema");
+  // Batch 73 (owner rule 16 Dec 2026): a staff code is NEVER reused — not after a delete, not by a look-alike.
+  // 1. The code must be written exactly as the Hub writes it (no spaces, capitals): "t-35" and "T-35 " are not new IDs.
+  if (code !== code.trim() || code !== code.toUpperCase() || /\s/.test(code)) {
+    throw new TRPCError({ code: "BAD_REQUEST", message: `"${code}" is not written the way agent IDs are (like T-123: capitals, no spaces). Use the ID the Hub generated.` });
+  }
+  // 2. A look-alike of a code that was ever issued (different capitals or spaces) is the same code to a person.
+  const twins = rowsOf<{ code: string }>(await db.execute(sql`SELECT code FROM ${traineeCodeLedger} WHERE UPPER(TRIM(code)) = ${code} AND code <> ${code} LIMIT 1`));
+  if (twins[0]) throw new TRPCError({ code: "CONFLICT", message: `Agent ID ${code} is the same as "${twins[0].code}", which was already issued. Agent IDs are never reused — generate a new one.` });
   const [row] = await db.select().from(traineeCodeLedger).where(eq(traineeCodeLedger.code, code)).limit(1);
+  // 3. Someone else already carries this code anywhere in the Hub (records from before the ledger existed).
+  const elsewhere = [
+    ...(await db.select({ candidateId: workforceAgents.candidateId }).from(workforceAgents).where(eq(workforceAgents.traineeCode, code)).limit(5)),
+    ...(await db.select({ candidateId: agentCredentials.candidateId }).from(agentCredentials).where(eq(agentCredentials.traineeCode, code)).limit(5)),
+    ...(await db.select({ candidateId: batchCandidates.candidateId }).from(batchCandidates).where(eq(batchCandidates.traineeCode, code)).limit(5)),
+  ].filter(r => r.candidateId != null && r.candidateId !== 0 && r.candidateId !== candidateId);
+  if (elsewhere.length) throw new TRPCError({ code: "CONFLICT", message: `Agent ID ${code} already belongs to another person. Agent IDs are never reused — generate a new one.` });
   if (!row) {
     await db.insert(traineeCodeLedger).values({ code, candidateId, source, assignedAt: Date.now() });
     return;
   }
   if (row.releasedAt) throw new TRPCError({ code: "BAD_REQUEST", message: `Agent ID ${code} was retired and can never be reused — generate a new one.` });
-  if (row.candidateId != null && candidateId != null && row.candidateId !== candidateId) {
-    throw new TRPCError({ code: "CONFLICT", message: `Agent ID ${code} already belongs to another person.` });
+  // 4. A code that belongs to a person cannot be claimed by a request that names nobody, or somebody else.
+  if (row.candidateId != null && row.candidateId !== candidateId) {
+    throw new TRPCError({ code: "CONFLICT", message: `Agent ID ${code} already belongs to another person. Agent IDs are never reused — generate a new one.` });
   }
   if (row.candidateId == null && candidateId != null) {
     await db.update(traineeCodeLedger).set({ candidateId }).where(eq(traineeCodeLedger.code, code));
@@ -4489,7 +4552,18 @@ export async function resolveWorkforceAgentIdForWrite(crdtsRaw: string | null | 
     if (/\(\d+\)\s*$/.test(e)) { if (holders.length !== 1) return null; owners.add(holders[0]!.id); continue; }
     let reuse: Array<{ previousAgentId: number | null; archivedAt: number }> = [];
     try { reuse = await db.select({ previousAgentId: crdtsArchive.previousAgentId, archivedAt: crdtsArchive.archivedAt }).from(crdtsArchive).where(eq(crdtsArchive.crdts, e)); } catch { reuse = []; }
-    if (!reuse.length) { if (holders.length !== 1) return null; owners.add(holders[0]!.id); continue; }
+    if (!reuse.length) {
+      // Batch 73: a file uploaded AFTER a hand-over for a month BEFORE it belongs to whoever held the number then —
+      // never to "whoever holds it now". (People who leave have no hand-over row; their label and exit date do it.)
+      const ownership = await import("./crdtsOwnership");
+      const period = ownership.periodDays(periodKey);
+      if (period && !e.includes(",")) {
+        const own = ownership.ownerForPeriod(e, (await ownership.loadHolders(db, [e])).get(e) ?? [], period);
+        if (own.why === "previous" && own.workforceAgentId != null) { owners.add(own.workforceAgentId); continue; }
+        if (own.why === "nobody" || own.why === "two-people") return null;
+      }
+      if (holders.length !== 1) return null; owners.add(holders[0]!.id); continue;
+    }
     // The number was reused: decide by the PERIOD the row covers, never by "whoever holds it now".
     const span = periodSpanMs(periodKey);
     if (!span) return null;
@@ -4529,7 +4603,11 @@ const CRDTS_DATA_TABLES = [
   "adherenceLog", "qualityLog", "cycleStats", "cycleDeductions", "cycleOT",
   "clientLogouts", "commissions", "commissionLeaderboard", "payrollAdjustments",
   "trainerSalaries",
+  // Batch 73: these three were never moved when someone left, so they followed the number to its next holder.
+  "agentQualityFlags", "coachingCases", "academyAssignments",
 ];
+/** The column a table keeps the dialer number in (one table calls it agentCrdts). */
+const crdtsColumnOf = (tbl: any) => tbl?.crdts ?? tbl?.agentCrdts;
 
 /**
  * Auto-archive an agent's CRDTS. Each of the agent's numbers (comma-split) is
@@ -4566,17 +4644,21 @@ export async function archiveAgentCrdts(traineeCode: string, exec?: DbExec): Pro
       }
       for (const t of CRDTS_DATA_TABLES) {
         const tbl: any = (schema as any)[t];
-        if (!tbl || !tbl.crdts) continue;
+        const col = crdtsColumnOf(tbl);
+        if (!tbl || !col) continue;
         // Batch 6 item 13: attribute the leaver's history to their IMMUTABLE workforce id while we still
         // know who held the number — before it can be reused.
         if (tbl.workforceAgentId && leaverId != null) {
-          await tx.update(tbl).set({ workforceAgentId: leaverId }).where(and(eq(tbl.crdts, num), isNull(tbl.workforceAgentId)));
+          await tx.update(tbl).set({ workforceAgentId: leaverId }).where(and(eq(col, num), isNull(tbl.workforceAgentId)));
         }
         // Financial history is NEVER relabelled any more: payslips, payroll and adjustments resolve
         // ownership by workforceAgentId. Operational tables still get the legacy "(k)" label until
         // their reads are moved to workforceAgentId (documented in the Batch 6 report).
         if (FINANCIAL_HISTORY_TABLES.has(t)) continue;
-        await tx.update(tbl).set({ crdts: label }).where(eq(tbl.crdts, num));
+        // A record already tied to SOMEONE ELSE is not the leaver's and is left for its owner.
+        await tx.update(tbl).set({ [col.name]: label }).where(tbl.workforceAgentId && leaverId != null
+          ? and(eq(col, num), or(isNull(tbl.workforceAgentId), eq(tbl.workforceAgentId, leaverId)))
+          : eq(col, num));
       }
       newNums.push(label);
     }
@@ -4632,6 +4714,23 @@ export async function resolveCrdtsForWrite(crdtsRaw: string, agentCode?: string 
   const archived = rows.flatMap(r => labelsOf(r.crdts));
   if (archived.length) return archived.sort((a, b) => b.k - a.k)[0].label;
   return num;
+}
+
+/**
+ * Batch 73 (owner rule 16 Dec 2026): an uploaded file always carries the BARE dialer number. Each row is filed under
+ * whoever held that number on the row's own date — the present holder from their first day, a previous holder's label
+ * before that — so a file uploaded after a hand-over can never put one person's figures on another.
+ */
+export async function fileRowsByOwner<T extends { crdts?: string | null }>(rows: T[], periodOf: (row: T) => string | null | undefined, exec?: DbExec): Promise<T[]> {
+  const db = exec ?? await getDb();
+  if (!db || rows.length === 0) return rows;
+  const { makeOwnerResolver } = await import("./crdtsOwnership");
+  const file = await makeOwnerResolver(db, rows.map(r => String(r.crdts ?? "")).filter(Boolean));
+  return rows.map(r => {
+    if (!r.crdts) return r;
+    const own = file(r.crdts, periodOf(r));
+    return { ...r, crdts: own.crdts, ...(own.workforceAgentId != null ? { workforceAgentId: own.workforceAgentId } : {}) };
+  });
 }
 
 /** Schedule a resignation for a future effective date. The agent stays fully

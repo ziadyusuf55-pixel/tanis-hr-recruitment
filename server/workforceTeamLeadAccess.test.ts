@@ -120,7 +120,7 @@ describe("workforce create/update — team-lead access and existing writers", ()
     expect(getWorkforceAgentByCode).toHaveBeenCalledTimes(1);
     expect(getWorkforceAgentByCode).toHaveBeenCalledWith(traineeCode);
     expect(updateWorkforceAgent).toHaveBeenCalledTimes(1);
-    expect(updateWorkforceAgent).toHaveBeenCalledWith(traineeCode, { fullName: "Renamed agent" });
+    expect(updateWorkforceAgent).toHaveBeenCalledWith(traineeCode, { fullName: "Renamed agent" }, expect.objectContaining({ by: expect.anything() }));
     expect(writeAudit).toHaveBeenCalledTimes(1);
     expect(writeAudit).toHaveBeenCalledWith(
       expect.objectContaining({ role }), "update_agent_profile", "agent", traineeCode, undefined,

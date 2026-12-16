@@ -51,6 +51,7 @@ import {
   Shuffle,
 } from "lucide-react";
 import { EmployeeFileDownload } from "@/components/EmployeeFileDownload";
+import { ReusedNumbersCheck } from "@/components/ReusedNumbersCheck";
 import { toast } from "sonner";
 import { useAuth } from "@/_core/hooks/useAuth";
 
@@ -1788,6 +1789,7 @@ export default function Operations() {
                 <Download className="h-3.5 w-3.5" /> Export...
               </Button>
               <EmployeeFileDownload />
+              <ReusedNumbersCheck />
               <Button size="sm" variant="outline" className="gap-1.5" onClick={() => { setBulkCredResults([]); setBulkCredDialog(true); }}>
                 <RefreshCw className="h-3.5 w-3.5" /> Generate Credentials
               </Button>

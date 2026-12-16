@@ -161,8 +161,10 @@ describe("a CRDTS is for Apello agents only", () => {
     tables.set(clients, [{ id: 2, name: "Quantum", positionBased: false }]);
     const out = await appRouter.createCaller(staff("hr")).exit.transferCampaign({ traineeCode: "T-9", campaignId: 4 });
     expect(out.ok).toBe(true);
-    expect(out.warnings).toHaveLength(1);
+    // Batch 73: the release now also says that the person's own records under the number were set aside.
+    expect(out.warnings).toHaveLength(2);
     expect(out.warnings[0]).toContain("CRDTS 114098 was removed");
+    expect(out.warnings[1]).toMatch(/whoever is given 114098 next starts (clean|with nothing)/i);
     expect(writes.find(w => w.op === "update" && w.table === workforceAgents)!.values).toMatchObject({ crdts: null });
     void apello;
   });

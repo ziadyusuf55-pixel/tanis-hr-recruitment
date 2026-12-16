@@ -108,7 +108,7 @@ describe("team leads change the team lead, shift and off days only", () => {
     expect(src).toContain('const TEAM_LEAD_EDITABLE = new Set(["teamLeader", "shiftHours", "offDay1", "offDay2"]);');
     const rule = src.indexOf('if (ctx.user?.role === "team_lead") {');
     expect(rule).toBeGreaterThan(src.indexOf("const _before = await getWorkforceAgentByCode(input.traineeCode);"));
-    expect(rule).toBeLessThan(src.indexOf("const result = await updateWorkforceAgent(traineeCode, rest);"));
+    expect(rule).toBeLessThan(src.indexOf("const result = await updateWorkforceAgent(traineeCode, rest, numberNotes);"));
     // The profile's Edit Info form no longer sends an untouched nesting status.
     expect(read("../client/src/pages/AgentProfilePage.tsx")).toContain('?? "active") ? editForm.nestingStatus : undefined,');
   });
