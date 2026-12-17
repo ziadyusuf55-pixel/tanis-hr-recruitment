@@ -151,7 +151,7 @@ describe("the rule is applied everywhere a number is written", () => {
     const own = read("./crdtsOwnership.ts");
     expect(own).toMatch(/name: "Salary rows", table: payrollRecords,[^\n]*financial: true/);
     expect(own).toMatch(/name: "Pay adjustments", table: payrollAdjustments,[^\n]*financial: true/);
-    expect(own).toMatch(/const label = spec\.financial \? num : stamped != null/);
+    expect(own).toMatch(/if \(spec\.financial\) \{\n[^\n]*\n        label = num;/); // Batch 76: same rule, written out
     expect(own).not.toMatch(/\.delete\(/);
   });
 });

@@ -10476,7 +10476,7 @@ const crdtsArchiveRouter = router({
   independenceCheck: roleProcedure("hr", "manager").query(async () => {
     const db = await getDb();
     if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database, so nothing was checked." });
-    const { refileNumber, loadSnapshot, reportVersion, holdersIn, tenuresOf } = await import("./crdtsOwnership");
+    const { refileNumber, loadSnapshot, reportVersion, holdersIn, tenuresOf, preloadRows } = await import("./crdtsOwnership");
     const numbers = await everyKnownNumber(db);
     // Batch 74 (engineering audit P1, S3): who held what is read ONCE for the whole check; a number that cannot be
     // read is listed as failed, never as clean; the preview shows everything the repair would do, ties included.
@@ -10484,10 +10484,22 @@ const crdtsArchiveRouter = router({
     try { snapshot = await loadSnapshot(db); }
     catch (error) { console.error("[independenceCheck]", error); throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not read who held which number, so nothing was checked. This is not the same as finding nothing — try again." }); }
     for (const n of Array.from(snapshot.untraced.keys())) if (!numbers.includes(n)) numbers.push(n);
+    // Batch 76: the live check took 75 seconds reading number by number. Only a number more than one person has
+    // held can carry someone else's records, so only those are examined; their rows are read ONCE per table; and
+    // the previews (each its own rolled-back transaction, on disjoint rows) run four at a time.
+    const reusedNumbers = numbers.filter(n => { const h = holdersIn(snapshot, n); return h.holders.length + h.ghosts.length > 1; });
+    let rows: Awaited<ReturnType<typeof preloadRows>> | undefined;
+    try { rows = await preloadRows(db, snapshot, reusedNumbers); }
+    catch (error) { console.error("[independenceCheck] preload", error); rows = undefined; } // fall back to reading per number, where a failed table marks only that number
+    const reports: Array<Awaited<ReturnType<typeof refileNumber>>> = new Array(reusedNumbers.length);
+    let next = 0;
+    await Promise.all(Array.from({ length: Math.min(4, reusedNumbers.length) }, async () => {
+      for (;;) { const at = next++; if (at >= reusedNumbers.length) return; reports[at] = await refileNumber(db, reusedNumbers[at]!, { dryRun: true, snapshot, rows }); }
+    }));
     const found = [];
-    for (const n of numbers) {
-      const r = await refileNumber(db, n, { dryRun: true, snapshot });
-      if (!(r.failed || r.moved || r.tied || r.clashes || r.twoPeople || r.unowned)) continue;
+    for (const r of reports) {
+      const n = r.number;
+      if (!(r.failed || r.moved || r.tied || r.clashes || r.twoPeople || r.unowned || r.aside)) continue;
       // Batch 75 (R1): the dates the rule is using for this number are shown, so a wrong one can be seen and corrected.
       const { holders, ghosts } = holdersIn(snapshot, n);
       const times = tenuresOf(holders.concat(ghosts)).map(h => ({ agentId: h.agentId, traineeCode: h.traineeCode, name: h.fullName ?? h.traineeCode, from: h.from, to: h.to, current: h.current, joined: h.startDay, givenRecorded: !!h.givenDay }));
@@ -10550,7 +10562,7 @@ const crdtsArchiveRouter = router({
             await tx.insert(auditLog).values({
               actorName: ctx.user?.name ?? "system", actorOpenId: ctx.user?.openId ?? null, actorRole: ctx.user?.role ?? null,
               action: "crdts_independence_fix", targetType: "crdts", targetId: item.number, requestId: currentRequestId(), createdAt: Date.now(),
-              detail: JSON.stringify({ version: report.version, moved: report.moved, tied: report.tied, clashes: report.clashes, unowned: report.unowned, twoPeople: report.twoPeople, to: report.to, tables: report.tables.filter(x => x.moved || x.tied || x.clashes) }),
+              detail: JSON.stringify({ version: report.version, moved: report.moved, tied: report.tied, setAside: report.aside, clashes: report.clashes, unowned: report.unowned, twoPeople: report.twoPeople, to: report.to, tables: report.tables.filter(x => x.moved || x.tied || x.clashes || x.aside) }),
             } as never);
           },
         });
