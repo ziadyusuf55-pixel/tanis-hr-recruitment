@@ -117,23 +117,25 @@ describe.skipIf(!enabled)("Batch 76 integration (real MySQL) — what the live c
     const seen = (await check()).found.find(f => f.number === "114041")!;
     // Yassmin's label held 3 days that were Adam's: one moves to him, two are copies of days he already has.
     // Mariam's number holds one more copy of an Adam day. Yassmin's own day and Mariam's own day are only tied / left.
-    expect({ moved: seen.moved, aside: seen.aside, clashes: seen.clashes }).toEqual({ moved: 1, aside: 3, clashes: 0 });
+    // Batch 77: the copies are COMPARED with the record the owner keeps. The −200 day is identical (50 = 50): a copy.
+    // The two −150 copies say 61 where Adam's record says 60: set aside too, but apart, as "differs".
+    expect({ moved: seen.moved, aside: seen.aside, differs: seen.differs, clashes: seen.clashes }).toEqual({ moved: 1, aside: 1, differs: 2, clashes: 0 });
     expect(seen.to).toEqual({ "Adam First (T-22)": 1 });
-    expect(seen.tables.find(x => x.name === "Daily dialer figures")).toMatchObject({ moved: 1, aside: 3, clashes: 0 });
+    expect(seen.tables.find(x => x.name === "Daily dialer figures")).toMatchObject({ moved: 1, aside: 1, differs: 2, clashes: 0 });
     const before = await where();
     expect((await check()).found.find(f => f.number === "114041")!.version).toBe(seen.version); // looking twice changes nothing
     expect(await where()).toEqual(before);
 
     const done = await fixReviewed();
     expect(done.skipped).toEqual([]);
-    expect(done.found[0]).toMatchObject({ number: "114041", moved: 1, aside: 3, clashes: 0 });
+    expect(done.found[0]).toMatchObject({ number: "114041", moved: 1, aside: 1, differs: 2, clashes: 0 });
     expect(await where()).toEqual([
       `${cairoDay(-200)} 114041 (1) ${adam}`,
       `${cairoDay(-200)} 114041 (1) copy -`,
       `${cairoDay(-180)} 114041 (1) ${adam}`,          // the day only Yassmin's label had: back with Adam, tied to Adam
       `${cairoDay(-150)} 114041 (1) ${adam}`,
-      `${cairoDay(-150)} 114041 (1) copy -`,
-      `${cairoDay(-150)} 114041 (1) copy 2 -`,         // two copies of the same day: both kept, under different copy labels
+      `${cairoDay(-150)} 114041 (1) differs -`,
+      `${cairoDay(-150)} 114041 (1) differs 2 -`,      // two clashing records for the same day: both kept, each under its own label
       `${cairoDay(-63)} 114041 (2) ${yas}`,
       `${cairoDay(-2)} 114041 ${mia}`,
     ].sort());
@@ -143,7 +145,7 @@ describe.skipIf(!enabled)("Batch 76 integration (real MySQL) — what the live c
     // Adam's kept record still has HIS figure, not the copy's.
     expect(Number((await q<{ revenue: string }>("SELECT revenue FROM cycle_stats WHERE crdts='114041 (1)' AND date=?", [cairoDay(-150)]))[0]!.revenue)).toBe(60);
     // The audit record says how many were set aside; a second look finds nothing left for this number.
-    expect(JSON.parse((await q<{ detail: string }>("SELECT detail FROM audit_log WHERE action='crdts_independence_fix'"))[0]!.detail)).toMatchObject({ moved: 1, setAside: 3 });
+    expect(JSON.parse((await q<{ detail: string }>("SELECT detail FROM audit_log WHERE action='crdts_independence_fix'"))[0]!.detail)).toMatchObject({ moved: 1, setAside: 1, setAsideDifferentFigures: 2 });
     expect((await check()).found).toEqual([]);
     // Yassmin's history is now only her own five days' worth; Mariam's number carries only Mariam's day.
     expect(await statDays("114041 (2)")).toEqual([cairoDay(-63)]);

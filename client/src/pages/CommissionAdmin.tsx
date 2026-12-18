@@ -9,6 +9,7 @@ import { Badge } from "@/components/ui/badge";
 import { Upload, Download, FileSpreadsheet, CheckCircle2, Clock, AlertTriangle, Info, DollarSign, Pencil, Check, X, Trash2, Trophy, Copy, MessageSquare, CalendarDays } from "lucide-react";
 import { toast } from "sonner";
 import * as XLSX from "xlsx";
+import { toCsv } from "@/lib/paymentCsv";
 
 // ─── Types ─────────────────────────────────────────────────────────────────────
 type ParsedCommRow = {
@@ -16,6 +17,7 @@ type ParsedCommRow = {
   alias?: string;
   commissionEgp: number;
   performanceMonth?: string;
+  row?: number; // Batch 77: the row in the workbook's "Manus Upload" tab
 };
 
 type ParsedLeaderboardRow = {
@@ -184,6 +186,20 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
   const [parsedLeaderboard, setParsedLeaderboard] = useState<ParsedLeaderboardRow[]>([]);
   const [parseError, setParseError] = useState<string | null>(null);
   const [uploadWarnings, setUploadWarnings] = useState<Warning[]>([]);
+  // Batch 77 (audit findings 2 and 3): what the page left out before sending, and the rows the Hub did not save.
+  const [leftOut, setLeftOut] = useState<{ rows: number; egp: number }>({ rows: 0, egp: 0 });
+  type UploadException = { row: number | null; crdts: string; alias: string | null; egp: number; month: string | null; status: string; reason: string };
+  const [uploadExceptions, setUploadExceptions] = useState<UploadException[]>([]);
+  const [uploadSummaryText, setUploadSummaryText] = useState("");
+  const [savedCount, setSavedCount] = useState(0);
+  const [exceptionsKept, setExceptionsKept] = useState(false);
+  const downloadExceptions = () => {
+    const rows: unknown[][] = [["Payment cycle", "Workbook row", "CRDTS", "Alias", "Amount (EGP)", "Performance month in file", "Status", "Reason", "What the Hub said"]];
+    for (const e of uploadExceptions) rows.push([payCycle, e.row ?? "", e.crdts, e.alias ?? "", e.egp, e.month ?? "", e.status, e.reason, uploadWarnings.find(w => w.crdts === e.crdts)?.message ?? ""]);
+    const url = URL.createObjectURL(new Blob([toCsv(rows)], { type: "text/csv" }));
+    const a = document.createElement("a"); a.href = url; a.download = `commission-not-saved-${payCycle}-${new Date().toISOString().slice(0, 10)}.csv`; a.click(); URL.revokeObjectURL(url);
+    setExceptionsKept(true);
+  };
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Edit commission state
@@ -266,21 +282,35 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
 
   const uploadMutation = trpc.commission.upload.useMutation({
     onSuccess: (data) => {
-      const d = data as { count: number; warnings: Warning[]; summary?: { rows: number; fileEgp: number; saved: number; savedEgp: number; held: number; heldEgp: number; rejected: number; rejectedEgp: number; ignored: number; balanced: boolean } };
+      const d = data as {
+        count: number; warnings: Warning[]; exceptions?: UploadException[]; exceptionsRecorded?: boolean;
+        summary?: { rows: number; fileEgp: number; saved: number; savedEgp: number; savedNew: number; savedNewEgp: number; savedReplaced: number; savedReplacedEgp: number; replacedWasEgp: number; savedUnchanged: number; repeated: number; held: number; heldEgp: number; rejected: number; rejectedEgp: number; ignored: number; ledgerRows: number | null; ledgerEgp: number | null; balanced: boolean };
+      };
       const warns = d.warnings ?? [];
-      // Batch 75 (R3): the file is reconciled on screen — saved, held for Finance and not saved, with amounts.
       const s = d.summary;
-      if (s && (s.held > 0 || s.rejected > 0 || !s.balanced)) {
-        const egp = (n: number) => `EGP ${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+      const egp = (n: number) => `EGP ${n.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
+      // Batch 77: one reconciliation line — against the workbook, and against what the ledger holds after the upload.
+      const line = s ? `Workbook: ${s.rows} rows, ${egp(s.fileEgp)}. SAVED: ${s.saved} (${egp(s.savedEgp)}) — ${s.savedNew} new, ${s.savedReplaced} replaced an amount on file${s.savedReplaced ? ` (was ${egp(s.replacedWasEgp)}, now ${egp(s.savedReplacedEgp)})` : ""}, ${s.savedUnchanged} unchanged.`
+        + ` HELD for Finance: ${s.held} (${egp(s.heldEgp)}). Not saved: ${s.rejected} (${egp(s.rejectedEgp)}).`
+        + `${s.repeated ? ` Repeated rows saved once: ${s.repeated}.` : ""}${s.ignored ? ` Ignored (no number, or zero amount): ${s.ignored}.` : ""}`
+        + ` Ledger now holds ${s.ledgerRows ?? "?"} of these rows, ${s.ledgerEgp == null ? "amount could not be read back" : egp(s.ledgerEgp)}.` : "";
+      setUploadSummaryText(line);
+      setSavedCount(d.count);
+      setUploadExceptions(d.exceptions ?? []);
+      setExceptionsKept((d.exceptions ?? []).length === 0);
+      const problem = !!s && (s.held > 0 || s.rejected > 0 || !s.balanced);
+      if (s && problem) {
         toast.warning(
-          `File: ${s.rows} rows, ${egp(s.fileEgp)}. Saved: ${s.saved} (${egp(s.savedEgp)}). HELD for Finance: ${s.held} (${egp(s.heldEgp)}). Not saved: ${s.rejected} (${egp(s.rejectedEgp)}).${s.ignored ? ` Ignored (no number or zero amount): ${s.ignored}.` : ""}`
-          + ` Saved here means recorded for reference — it does not mean paid. Held and not-saved rows are listed below with the reason; no employee sees them.${s.balanced ? "" : " WARNING: these counts do not add up to the file — tell the owner before relying on this upload."}`,
+          line + ` Saved means recorded for reference — it does not mean paid. No employee sees a held or not-saved row.`
+          + `${s.balanced ? "" : " NOT RECONCILED: what the ledger holds does not match what this upload says it saved — tell the owner before relying on it."}`
+          + `${d.exceptionsRecorded === false ? " The list of unsaved rows could NOT be written to the audit log — download it now." : ""}`,
           { duration: Infinity, closeButton: true },
         );
       }
+      if (d.count === 0 && (warns.length > 0 || problem)) toast.error("Nothing was saved from this file. See the reasons listed in the upload window.", { duration: Infinity, closeButton: true });
       if (warns.length > 0) {
         setUploadWarnings(warns);
-        toast.success(`Uploaded ${d.count} commission records — ${warns.length} warning${warns.length > 1 ? "s" : ""}`);
+        if (d.count > 0) toast.success(`Saved ${d.count} commission record${d.count === 1 ? "" : "s"} — ${warns.length} note${warns.length > 1 ? "s" : ""} to read`);
       } else {
         toast.success(`Uploaded ${d.count} commission records for ${formatMonthLabel(payCycle)}`);
         setUploadDialog(false);
@@ -428,7 +458,7 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
               revenue: cleanNum(revenueRaw),
               profit: cleanNum(profitRaw),
               commissionEgp: cleanNum(commRaw),
-              performanceMonth: cleanStr(perfMonthRaw) || performanceMonth || undefined,
+              performanceMonth: cleanStr(perfMonthRaw) || undefined, // Batch 77: the picker's month is applied when sending, not frozen in at parse time
             });
           }
         }
@@ -449,12 +479,18 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
             defval: null,
             rawNumbers: false,
           });
-          paymentRows = raw.map((r) => ({
+          const all = raw.map((r, i) => ({
             crdts: cleanStr(getCol(r, "CRDTS", "crdts")),
             alias: cleanStr(getCol(r, "Alias", "alias", "Name")) || undefined,
             commissionEgp: cleanNum(getCol(r, "Commission (EGP)", "Commission(EGP)", "Commission")),
-            performanceMonth: cleanStr(getCol(r, "Performance Month", "PerformanceMonth")) || performanceMonth || undefined,
-          })).filter(r => isValidCrdts(r.crdts) && r.commissionEgp > 0);
+            performanceMonth: cleanStr(getCol(r, "Performance Month", "PerformanceMonth")) || undefined,
+            row: i + 2, // row 1 is the header
+          }));
+          paymentRows = all.filter(r => isValidCrdts(r.crdts) && r.commissionEgp > 0);
+          // Batch 77 (finding 2): rows with any content that are NOT sent are counted, so the upload reconciles
+          // against the workbook. A completely empty line is not a row.
+          const dropped = all.filter(r => !(isValidCrdts(r.crdts) && r.commissionEgp > 0) && (r.crdts || r.commissionEgp));
+          setLeftOut({ rows: dropped.length, egp: dropped.reduce((n, r) => n + (Number(r.commissionEgp) || 0), 0) });
         }
 
         if (paymentRows.length === 0 && leaderboardRows.length === 0) {
@@ -976,11 +1012,12 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
             {/* Warnings */}
             {uploadWarnings.length > 0 && (
               <div className="space-y-2">
-                <div className="flex items-center gap-2 text-sm font-medium text-amber-600 bg-amber-50 rounded-md px-3 py-2">
-                  <AlertTriangle className="h-4 w-4" />
-                  Upload succeeded with {uploadWarnings.length} warning{uploadWarnings.length > 1 ? "s" : ""}:
+                <div className={`flex items-center gap-2 text-sm font-medium rounded-md px-3 py-2 ${savedCount === 0 ? "text-red-800 bg-red-50" : "text-amber-700 bg-amber-50"}`}>
+                  <AlertTriangle className="h-4 w-4 shrink-0" />
+                  {savedCount === 0 ? "NOTHING was saved from this file." : `${savedCount} record${savedCount === 1 ? "" : "s"} saved.`} {uploadExceptions.length > 0 ? `${uploadExceptions.length} row${uploadExceptions.length === 1 ? " was" : "s were"} NOT saved.` : ""} {uploadWarnings.length} note{uploadWarnings.length > 1 ? "s" : ""}:
                 </div>
-                <ul className="text-xs text-muted-foreground space-y-1 pl-4 max-h-32 overflow-y-auto">
+                {uploadSummaryText && <p className="text-xs rounded-md border px-3 py-2">{uploadSummaryText}</p>}
+                <ul className="text-xs text-muted-foreground space-y-1 pl-4 max-h-56 overflow-y-auto">
                   {uploadWarnings.map((w, i) => (
                     <li key={i} className="flex gap-2">
                       <span className="text-amber-500">•</span>
@@ -988,7 +1025,16 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                     </li>
                   ))}
                 </ul>
-                <Button size="sm" onClick={() => { setUploadDialog(false); setUploadWarnings([]); setParsedRows([]); }}>
+                {uploadExceptions.length > 0 && (
+                  <div className="rounded-md border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-900 space-y-2">
+                    <div>The rows that were not saved are also written to the audit log (action "commission_upload_exceptions"). The Hub has no review queue yet: <b>download the list and give it to whoever in Finance will sort it</b> before closing this window.</div>
+                    <Button size="sm" variant="outline" className="gap-1.5" onClick={downloadExceptions}><Download className="h-3.5 w-3.5" /> Download the {uploadExceptions.length} row{uploadExceptions.length === 1 ? "" : "s"} not saved</Button>
+                    {!exceptionsKept && (
+                      <label className="flex items-center gap-2"><input type="checkbox" onChange={e => setExceptionsKept(e.target.checked)} /> I have noted these rows another way and do not need the file.</label>
+                    )}
+                  </div>
+                )}
+                <Button size="sm" disabled={!exceptionsKept} title={exceptionsKept ? "" : "Download the list of rows that were not saved first"} onClick={() => { setUploadDialog(false); setUploadWarnings([]); setUploadExceptions([]); setUploadSummaryText(""); setParsedRows([]); }}>
                   Close
                 </Button>
               </div>
@@ -1005,6 +1051,19 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                     {parsedLeaderboard.length > 0 && <> · <strong>{parsedLeaderboard.length} leaderboard rows</strong></>}
                   </span>
                 </div>
+                {/* Batch 77 (finding 5): a blank month cell takes the month picked above — said out loud, and only at send time. */}
+                {(() => {
+                  const blank = parsedRows.filter(r => !r.performanceMonth).length;
+                  const own = parsedRows.length - blank;
+                  if (blank === 0) return null;
+                  return (
+                    <div className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                      {blank} of {parsedRows.length} payment row{parsedRows.length === 1 ? "" : "s"} {blank === 1 ? "has" : "have"} no Performance Month in the file and will be saved as earned in <b>{performanceMonth || "the month you pick above"}</b>.
+                      {own > 0 ? ` The other ${own} carry their own month. If the blank rows were not ALL earned in that month, put the month on each row in the file — on a reused number the month decides whose commission it is.` : " If they were not all earned in that month, put the month on each row in the file."}
+                      {leftOut.rows > 0 ? ` ${leftOut.rows} row${leftOut.rows === 1 ? "" : "s"} of the tab ${leftOut.rows === 1 ? "is" : "are"} not sent (no usable number, or an amount of zero or less).` : ""}
+                    </div>
+                  );
+                })()}
 
                 {/* Payment rows preview */}
                 {parsedRows.length > 0 && (
@@ -1115,7 +1174,9 @@ Check your commission details on the *Tanis Hub Agent Portal* 👉 hub.tanis-eg.
                             alias: r.alias,
                             commissionEgp: r.commissionEgp,
                             performanceMonth: r.performanceMonth || performanceMonth,
+                            row: r.row,
                           })),
+                          leftOutByPage: leftOut,
                         });
                       } else {
                         // Only leaderboard, no payment rows — close dialog

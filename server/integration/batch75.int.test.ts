@@ -259,7 +259,7 @@ describe.skipIf(!enabled)("Batch 75 integration (real MySQL) — re-audit of Bat
       expect.stringMatching(/an earning month the Hub cannot read \("May"\).*EGP 300/),
       expect.stringMatching(/cannot read \("2026-13"\).*EGP 250/),
     ]);
-    expect(up.summary).toEqual({ rows: 7, fileEgp: 3120, saved: 2, savedEgp: 1300, held: 3, heldEgp: 1750, rejected: 1, rejectedEgp: 70, ignored: 1, balanced: true });
+    expect(up.summary).toMatchObject({ rows: 7, fileEgp: 3120, saved: 2, savedEgp: 1300, held: 3, heldEgp: 1750, rejected: 1, rejectedEgp: 70, ignored: 1, balanced: true });
     expect(up.count).toBe(2);
     expect((await q<{ crdts: string; workforceAgentId: number; commissionEgp: string }>("SELECT crdts, workforceAgentId, commissionEgp FROM commissions ORDER BY commissionEgp")).map(r => [r.crdts, r.workforceAgentId, Number(r.commissionEgp)]))
       .toEqual([["123456 (1)", aya, 400], ["777001", solo, 900]]);

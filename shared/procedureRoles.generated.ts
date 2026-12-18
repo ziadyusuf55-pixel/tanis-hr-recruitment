@@ -96,6 +96,7 @@ export const PROCEDURE_ROLES: Record<string, readonly string[]> = {
   "crdtsArchive.archiveHandover": ["admin","manager","hr"],
   "crdtsArchive.independenceCheck": ["admin","manager","hr"],
   "crdtsArchive.independenceFix": ["admin"],
+  "crdtsArchive.setAsideReview": ["admin","manager","hr"],
   "crdtsArchive.setUsedSince": ["admin","manager","hr"],
   "cycleTracker.deleteStatsForCycle": ["admin","manager","hr","ops_manager"],
   "cycleTracker.deleteStatsForDate": ["admin","manager","hr","ops_manager"],

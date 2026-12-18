@@ -8651,7 +8651,11 @@ const commissionRouter = router({
         alias: z.string().optional(),
         commissionEgp: z.number(),
         performanceMonth: z.string().optional(),
+        row: z.number().int().min(1).max(100000).optional(), // Batch 77: its row in the workbook, so a held row can be found again
       })).max(2000),
+      // Batch 77 (finding 2): rows the page left out before sending (no usable number, or an amount of zero or less),
+      // so the reconciliation is against the workbook, not against what the browser chose to send.
+      leftOutByPage: z.object({ rows: z.number().int().min(0).max(100000), egp: z.number() }).optional(),
       uploadedBy: z.string().optional(),
     }))
     .mutation(async ({ input, ctx }) => {
@@ -8686,7 +8690,9 @@ const commissionRouter = router({
       const ownerOf = new Map<typeof candidateRows[number], import("./crdtsOwnership").Ownership>();
       const crdtsMap = { get: (raw: string) => legacyMap.get(raw) };
       for (const r of candidateRows) {
-        const earned = /^\d{4}-\d{2}$/.test(String(r.performanceMonth ?? "").trim()) && ownership.periodDays(String(r.performanceMonth).trim()) ? String(r.performanceMonth).trim() : null;
+        // Batch 77 (findings 1 and 5): ONE reader of the earning month, shared with the repair. It understands what
+        // the page really sends — "March 2026" — which Batch 75 refused, holding every row of a reused number.
+        const earned = ownership.earningMonthKey(r.performanceMonth);
         const period = earned ?? input.paymentCycle;
         const own = fileOwner(r.crdts, period);
         ownerOf.set(r, own);
@@ -8722,7 +8728,7 @@ const commissionRouter = router({
       const decided = candidateRows.filter(r => !undecided(r));
       const heldBack = candidateRows.filter(undecided);
       // A row already on file for the same number and cycle that is tied to a DIFFERENT person is never overwritten.
-      const onFile = await db.select({ crdts: commissions.crdts, paymentCycle: commissions.paymentCycle, workforceAgentId: commissions.workforceAgentId }).from(commissions).where((await import("drizzle-orm")).eq(commissions.paymentCycle, input.paymentCycle));
+      const onFile = await db.select({ crdts: commissions.crdts, paymentCycle: commissions.paymentCycle, workforceAgentId: commissions.workforceAgentId, commissionEgp: commissions.commissionEgp }).from(commissions).where((await import("drizzle-orm")).eq(commissions.paymentCycle, input.paymentCycle));
       const otherOwner = (row: typeof candidateRows[number]) => {
         const mineId = ownerOf.get(row)?.workforceAgentId ?? null;
         const there = onFile.find(o => o.crdts === storedAs(row) && o.paymentCycle === input.paymentCycle);
@@ -8730,8 +8736,27 @@ const commissionRouter = router({
       };
       const conflicting = decided.filter(r => isKnown(r) && otherOwner(r));
       for (const r of conflicting) warnings.push({ crdts: r.crdts, type: "owner_conflict", message: `NOT SAVED: a commission for CRDTS ${r.crdts} in ${input.paymentCycle} is already on file for a different person. EGP ${r.commissionEgp} was not saved and the existing record was not changed — check both by hand.` });
-      const validRows = decided.filter(r => isKnown(r) && !otherOwner(r));
+      const accepted = decided.filter(r => isKnown(r) && !otherOwner(r));
       const unmatched = decided.filter(r => !isKnown(r));
+      // Batch 77 (finding 2): the ledger holds ONE commission per number and payment cycle. Two rows of the file that
+      // land on the same one used to be counted as two saved amounts while the second silently replaced the first.
+      // Same amount and month → one is saved, the repeats are counted as repeats. Different → none is saved.
+      const rowNo = (r: typeof candidateRows[number]) => (r.row != null ? `Row ${r.row}: ` : "");
+      const sameTarget = new Map<string, typeof accepted>();
+      for (const r of accepted) sameTarget.set(storedAs(r), [...(sameTarget.get(storedAs(r)) ?? []), r]);
+      const repeats: typeof accepted = [], disagreeing: typeof accepted = [];
+      for (const [label, group] of Array.from(sameTarget)) {
+        if (group.length < 2) continue;
+        const first = group[0]!;
+        if (group.every(g => Number(g.commissionEgp) === Number(first.commissionEgp) && (ownership.earningMonthKey(g.performanceMonth) ?? "") === (ownership.earningMonthKey(first.performanceMonth) ?? ""))) repeats.push(...group.slice(1));
+        else {
+          disagreeing.push(...group);
+          warnings.push({ crdts: label, type: "duplicate_rows", message: `NOT SAVED — Finance must check: ${group.length} rows of this file are for the same commission (CRDTS ${label}, ${input.paymentCycle})${group.some(g => g.row != null) ? ` — rows ${group.map(g => g.row ?? "?").join(", ")}` : ""} with different amounts or months: EGP ${group.map(g => g.commissionEgp).join(", ")}. The Hub keeps one commission per number and payment cycle, so none of them was saved. Keep the right row (or one row with the total) and upload again.` });
+        }
+      }
+      for (const r of repeats) warnings.push({ crdts: r.crdts, type: "repeated_row", message: `${rowNo(r)}CRDTS ${r.crdts} appears more than once in this file with the same amount (EGP ${r.commissionEgp}). It was saved ONCE, not added twice.` });
+      const validRows = accepted.filter(r => !repeats.includes(r) && !disagreeing.includes(r));
+      heldBack.push(...disagreeing);
       for (const r of unmatched) {
         warnings.push({ crdts: r.crdts, type: "unmatched_agent", message: `Skipped: no agent holds "${r.crdts}"${r.alias ? ` (${r.alias})` : ""} — EGP ${r.commissionEgp} was NOT saved. Fix the number on the agent's profile or in the file and upload again.` });
       }
@@ -8779,15 +8804,46 @@ const commissionRouter = router({
       const saved = validRows.filter(r => !failedToWrite.includes(r));
       const rejected = [...unmatched, ...conflicting, ...failedToWrite];
       const ignored = input.rows.filter(r => !candidateRows.includes(r));
+      // Batch 77 (finding 2): "saved" is checked against what is actually in the ledger now, not against what was sent.
+      // Each saved row is new, replaces an amount that was on file, or leaves the same amount as before.
+      const before = new Map(onFile.map(o => [o.crdts, Number(o.commissionEgp)]));
+      const isNew = saved.filter(r => !before.has(storedAs(r)));
+      const replaced = saved.filter(r => before.has(storedAs(r)) && before.get(storedAs(r)) !== Number(r.commissionEgp));
+      const unchanged = saved.filter(r => before.has(storedAs(r)) && before.get(storedAs(r)) === Number(r.commissionEgp));
+      let ledgerEgp: number | null = null, ledgerRows: number | null = null;
+      try {
+        const labels = Array.from(new Set(saved.map(storedAs)));
+        const { and: andOp, eq: eqOp, inArray: inArr } = await import("drizzle-orm");
+        let there: Array<{ crdts: string; commissionEgp: string | null }> = [];
+        for (let i = 0; i < labels.length; i += 200) there = there.concat(await db.select({ crdts: commissions.crdts, commissionEgp: commissions.commissionEgp }).from(commissions).where(andOp(eqOp(commissions.paymentCycle, input.paymentCycle), inArr(commissions.crdts, labels.slice(i, i + 200)))));
+        ledgerRows = there.length;
+        ledgerEgp = Math.round(there.reduce((n, r) => n + (Number(r.commissionEgp) || 0), 0) * 100) / 100;
+      } catch (error) { console.error("[commission upload] read-back", error); }
+      const counted = saved.length + repeats.length + heldBack.length + rejected.length + ignored.length === input.rows.length;
+      const inLedger = ledgerEgp != null && ledgerRows === saved.length && Math.abs(ledgerEgp - egp(saved)) < 0.005;
       const summary = {
-        rows: input.rows.length, fileEgp: egp(input.rows),
+        rows: input.rows.length + (input.leftOutByPage?.rows ?? 0), fileEgp: Math.round((egp(input.rows) + (input.leftOutByPage?.egp ?? 0)) * 100) / 100,
         saved: saved.length, savedEgp: egp(saved),
+        savedNew: isNew.length, savedNewEgp: egp(isNew),
+        savedReplaced: replaced.length, savedReplacedEgp: egp(replaced), replacedWasEgp: Math.round(replaced.reduce((n, r) => n + (before.get(storedAs(r)) ?? 0), 0) * 100) / 100,
+        savedUnchanged: unchanged.length, savedUnchangedEgp: egp(unchanged),
+        repeated: repeats.length, repeatedEgp: egp(repeats), // the same row twice in the file: saved once
         held: heldBack.length, heldEgp: egp(heldBack),
         rejected: rejected.length, rejectedEgp: egp(rejected),
-        ignored: ignored.length, // no number, or an amount of zero or less
-        balanced: saved.length + heldBack.length + rejected.length + ignored.length === input.rows.length,
+        ignored: ignored.length + (input.leftOutByPage?.rows ?? 0), // no number, or an amount of zero or less
+        ledgerRows, ledgerEgp, // what the ledger holds for the saved rows, read back after the upload
+        balanced: counted && inLedger,
       };
-      return { count, skipped: unmatched.length + heldBack.length + conflicting.length, warnings, summary };
+      // Batch 77 (finding 3): rows that were not saved must not vanish when the window is closed. Until there is a
+      // review queue, each upload's exceptions are written to the audit log — row, number, amount and reason.
+      const exceptions = [
+        ...heldBack.map(r => ({ r, status: "held" })), ...rejected.map(r => ({ r, status: "not saved" })),
+      ].map(({ r, status }) => ({ row: r.row ?? null, crdts: r.crdts, alias: r.alias ?? null, egp: r.commissionEgp, month: r.performanceMonth ?? null, status, reason: warnings.find(w => w.crdts === r.crdts || w.crdts === storedAs(r))?.type ?? "see warnings" }));
+      let exceptionsRecorded = exceptions.length === 0;
+      if (exceptions.length) {
+        exceptionsRecorded = await (await import("./audit")).writeAudit(ctx.user, "commission_upload_exceptions", "commission", input.paymentCycle, JSON.stringify({ paymentCycle: input.paymentCycle, held: heldBack.length, heldEgp: egp(heldBack), notSaved: rejected.length, notSavedEgp: egp(rejected), rows: exceptions.slice(0, 400) })).then(ok => ok === true, () => false);
+      }
+      return { count, skipped: unmatched.length + heldBack.length + conflicting.length, warnings, summary, exceptions, exceptionsRecorded };
     }),
 
   // Update a single commission record amount. Reference data only — payroll is never touched (owner decision 18 Nov 2026).
@@ -8930,20 +8986,37 @@ const commissionRouter = router({
       // been reused, an untied row could be anyone's and is shown to no one until the repair ties it.
       const ownership = await import("./crdtsOwnership");
       const myNumbers = Array.from(new Set(String(crdts).split(",").map(x => x.trim()).filter(Boolean).concat(ctx.agent.traineeCode)));
-      let snap: Awaited<ReturnType<typeof ownership.loadSnapshot>> | null = null;
-      try { snap = await ownership.loadSnapshot(db); } catch (error) { console.error("[getMyUpcomingCommission] ownership", error); }
-      const single = (label: string | null | undefined) => {
-        const raw = String(label ?? "").trim();
-        if (!snap || !raw) return false; // cannot tell: an untied row is not shown
-        const h = ownership.holdersIn(snap, ownership.bareNumber(raw));
-        const all = h.holders.concat(h.ghosts);
-        return all.length <= 1 && all.every(x => x.agentId === agent?.id);
+      // Batch 77 (performance): every portal request used to read the whole roster, every separation, the hand-over
+      // list and the salary history just to answer "has anyone else ever held my number?". That is now asked for
+      // this person's own numbers only, with three narrow reads, and only when an untied row has to be judged.
+      const { workforceAgents: wa, crdtsArchive: ca, payrollRecords: pr } = await import("../drizzle/schema");
+      const { like: likeOp, and: andHolder, ne: neOp, isNotNull: notNull } = await import("drizzle-orm");
+      const singleCache = new Map<string, boolean>();
+      const onlyMine = async (num: string): Promise<boolean> => {
+        if (!num) return false;
+        try {
+          const roster = await db.select({ id: wa.id, crdts: wa.crdts }).from(wa).where(likeOp(wa.crdts, `%${num}%`));
+          if (roster.some(a => a.id !== agent?.id && String(a.crdts ?? "").split(",").some(e => ownership.bareNumber(e.trim()) === num))) return false;
+          const handed = await db.select({ crdts: ca.crdts, previousAgentId: ca.previousAgentId, newAgentId: ca.newAgentId }).from(ca).where(likeOp(ca.crdts, `${num}%`));
+          if (handed.some(h => ownership.bareNumber(String(h.crdts)) === num && [h.previousAgentId, h.newAgentId].some(id => id != null && id !== agent?.id))) return false;
+          const paid = await db.select({ id: pr.id }).from(pr).where(andHolder(eq(pr.crdts, num), notNull(pr.workforceAgentId), ...(agent?.id != null ? [neOp(pr.workforceAgentId, agent.id)] : []))).limit(1);
+          return paid.length === 0;
+        } catch (error) { console.error("[getMyUpcomingCommission] holder check", error); return false; } // cannot tell: an untied row is not shown
+      };
+      const single = (label: string | null | undefined) => singleCache.get(ownership.bareNumber(String(label ?? "").trim())) === true;
+      const judge = async (rows: Array<{ workforceAgentId?: number | null; crdts?: string | null }>) => {
+        for (const r of rows) {
+          const n = ownership.bareNumber(String(r.crdts ?? "").trim());
+          if (r.workforceAgentId == null && n && !singleCache.has(n)) singleCache.set(n, await onlyMine(n));
+        }
       };
       const mine = <T extends { workforceAgentId?: number | null; crdts?: string | null }>(r: T) =>
         r.workforceAgentId != null ? (agent?.id != null && r.workforceAgentId === agent.id) : (myNumbers.includes(String(r.crdts ?? "").trim()) && single(r.crdts));
       const { inArray: inArr, and: andOp } = await import("drizzle-orm");
       const match = agent?.id != null ? or(inArr(commissions.crdts, myNumbers), eq(commissions.workforceAgentId, agent.id)) : inArr(commissions.crdts, myNumbers);
-      const rows = (await db.select().from(commissions).where(match).orderBy(commissions.paymentCycle)).filter(mine);
+      const found = await db.select().from(commissions).where(match).orderBy(commissions.paymentCycle);
+      await judge(found);
+      const rows = found.filter(mine);
       // Batch 10 (FIN-07): a commission is "upcoming" only until the payroll month it rides on is paid.
       // Nothing marks commission rows paid, so without this every past commission showed as "due" forever.
       const { payrollRecords } = await import("../drizzle/schema");
@@ -8951,8 +9024,10 @@ const commissionRouter = router({
       if (!months.length) return rows;
       // The paid salary row is matched by the person too: someone else's paid salary never hides this person's
       // commission, and their own still counts after their number changed.
-      const paid = (await db.select({ month: payrollRecords.month, crdts: payrollRecords.crdts, workforceAgentId: payrollRecords.workforceAgentId }).from(payrollRecords)
-        .where(andOp(inArr(payrollRecords.month, months), eq(payrollRecords.paymentStatus, "paid")))).filter(mine);
+      const paidRows = await db.select({ month: payrollRecords.month, crdts: payrollRecords.crdts, workforceAgentId: payrollRecords.workforceAgentId }).from(payrollRecords)
+        .where(andOp(inArr(payrollRecords.month, months), eq(payrollRecords.paymentStatus, "paid"), agent?.id != null ? or(inArr(payrollRecords.crdts, myNumbers), eq(payrollRecords.workforceAgentId, agent.id)) : inArr(payrollRecords.crdts, myNumbers)));
+      await judge(paidRows);
+      const paid = paidRows.filter(mine);
       const paidMonths = new Set(paid.map(p => p.month));
       return rows
         .filter(r => !paidMonths.has(r.paymentCycle))
@@ -10499,7 +10574,7 @@ const crdtsArchiveRouter = router({
     const found = [];
     for (const r of reports) {
       const n = r.number;
-      if (!(r.failed || r.moved || r.tied || r.clashes || r.twoPeople || r.unowned || r.aside)) continue;
+      if (!(r.failed || r.moved || r.tied || r.clashes || r.twoPeople || r.unowned || r.aside || r.differs || r.review)) continue;
       // Batch 75 (R1): the dates the rule is using for this number are shown, so a wrong one can be seen and corrected.
       const { holders, ghosts } = holdersIn(snapshot, n);
       const times = tenuresOf(holders.concat(ghosts)).map(h => ({ agentId: h.agentId, traineeCode: h.traineeCode, name: h.fullName ?? h.traineeCode, from: h.from, to: h.to, current: h.current, joined: h.startDay, givenRecorded: !!h.givenDay }));
@@ -10562,7 +10637,7 @@ const crdtsArchiveRouter = router({
             await tx.insert(auditLog).values({
               actorName: ctx.user?.name ?? "system", actorOpenId: ctx.user?.openId ?? null, actorRole: ctx.user?.role ?? null,
               action: "crdts_independence_fix", targetType: "crdts", targetId: item.number, requestId: currentRequestId(), createdAt: Date.now(),
-              detail: JSON.stringify({ version: report.version, moved: report.moved, tied: report.tied, setAside: report.aside, clashes: report.clashes, unowned: report.unowned, twoPeople: report.twoPeople, to: report.to, tables: report.tables.filter(x => x.moved || x.tied || x.clashes || x.aside) }),
+              detail: JSON.stringify({ version: report.version, moved: report.moved, tied: report.tied, setAside: report.aside, setAsideDifferentFigures: report.differs, commissionForFinance: report.review, clashes: report.clashes, unowned: report.unowned, twoPeople: report.twoPeople, to: report.to, tables: report.tables.filter(x => x.moved || x.tied || x.clashes || x.aside || x.differs || x.review) }),
             } as never);
           },
         });
@@ -10577,6 +10652,20 @@ const crdtsArchiveRouter = router({
    * TYPED IN; when the person was using it before that (HR entered it late), those days are otherwise nobody's.
    * HR, manager, admin, owner; audited. It moves nothing — "Reused numbers check" then shows what it changes.
    */
+  /**
+   * Batch 77 (finding 6): are the records already set aside really copies? Compares each with its owner's record
+   * for the same period. Read-only; HR, manager, admin, owner.
+   */
+  setAsideReview: roleProcedure("hr", "manager").query(async () => {
+    const db = await getDb();
+    if (!db) throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The Hub could not reach its database. Nothing was compared — try again." });
+    const { reviewSetAside } = await import("./crdtsOwnership");
+    try { return await reviewSetAside(db); }
+    catch (error) {
+      console.error("[setAsideReview]", error);
+      throw new TRPCError({ code: "INTERNAL_SERVER_ERROR", message: "The set-aside records could not be read, so nothing was compared. This is NOT the same as \"all identical\" — try again." });
+    }
+  }),
   setUsedSince: roleProcedure("hr", "manager")
     .input(z.object({ traineeCode: z.string().min(1).max(40), number: z.string().regex(/^\d{3,12}$/), day: DAY_KEY }))
     .mutation(async ({ ctx, input }) => {

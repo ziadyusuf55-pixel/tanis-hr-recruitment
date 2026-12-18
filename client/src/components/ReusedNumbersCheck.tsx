@@ -22,7 +22,14 @@ export function ReusedNumbersCheck() {
       const moved = out.found.reduce((n, r) => n + r.moved, 0);
       const clashes = out.found.reduce((n, r) => n + r.clashes, 0);
       const aside = out.found.reduce((n, r) => n + r.aside, 0);
-      toast.success(moved || aside ? `${moved} record(s) moved to the people they belong to${aside ? `; ${aside} second cop${aside === 1 ? "y" : "ies"} set aside (nothing deleted)` : ""}.` : "Nothing needed moving.");
+      const tied = out.found.reduce((n, r) => n + r.tied, 0);
+      const differs = out.found.reduce((n, r) => n + r.differs, 0);
+      const review = out.found.reduce((n, r) => n + r.review, 0);
+      // Batch 77 (finding 6): the notice says everything that happened — a tie-only run is not "nothing".
+      const did = [moved ? `${moved} moved to the people they belong to` : "", aside ? `${aside} exact cop${aside === 1 ? "y" : "ies"} set aside` : "", differs ? `${differs} set aside with DIFFERENT figures` : "", tied ? `${tied} tied to their owner (not moved)` : ""].filter(Boolean);
+      toast.success(did.length ? `Done in ${out.found.length} number(s): ${did.join("; ")}. Nothing was deleted.${out.skipped.length ? ` ${out.skipped.length} number(s) were skipped — see the warnings.` : ""}` : `Nothing was changed${out.skipped.length ? ` — ${out.skipped.length} number(s) were skipped, see the warnings` : ""}.`, { duration: 15000 });
+      if (differs) toast.warning(`${differs} record(s) were set aside although their figures are NOT the same as the record the owner keeps. One of the two may be the corrected total — open "Set-aside records" below and download the differences.`, { duration: Infinity, closeButton: true });
+      if (review) toast.warning(`${review} commission record(s) were left exactly as they are for Finance: no readable earning month on a reused number, or tied to one person while the earning month names another.`, { duration: Infinity, closeButton: true });
       for (const s of out.skipped) toast.warning(`CRDTS ${s.number} was NOT changed: ${s.why}.`, { duration: Infinity, closeButton: true });
       if (clashes) toast.warning(`${clashes} record(s) could not be moved because the owner already has a record for the same period. They are listed below — sort them by hand.`, { duration: Infinity, closeButton: true });
       utils.crdtsArchive.independenceCheck.invalidate();
@@ -38,10 +45,19 @@ export function ReusedNumbersCheck() {
     },
     onError: (e) => toast.error(getErrorMessage(e, "Nothing was changed.")),
   });
+  // Batch 77 (finding 6): the records already set aside, compared with the ones their owners keep. Runs on demand.
+  const [compare, setCompare] = useState(false);
+  const aside = trpc.crdtsArchive.setAsideReview.useQuery(undefined, { enabled: open && compare, refetchOnWindowFocus: false });
+  const downloadDifferences = () => {
+    const rows: unknown[][] = [["Table", "Set-aside label", "Owner's label", "Period", "Field", "Owner's kept value", "Set-aside value"]];
+    for (const d of aside.data?.differences ?? []) for (const f of d.fields) rows.push([d.table, d.label, d.owner, d.period ?? "", f.field, f.kept, f.setAside]);
+    const url = URL.createObjectURL(new Blob([toCsv(rows)], { type: "text/csv" }));
+    const a = document.createElement("a"); a.href = url; a.download = `set-aside-differences-${new Date().toISOString().slice(0, 10)}.csv`; a.click(); URL.revokeObjectURL(url);
+  };
   const found = check.data?.found ?? [];
-  const ready = found.filter(r => !r.failed && (r.moved > 0 || r.tied > 0 || r.aside > 0));
-  const total = (k: "moved" | "tied" | "aside" | "clashes" | "unowned") => found.reduce((n, r) => n + (r.failed ? 0 : r[k]), 0);
-  const toApply = total("moved") + total("tied") + total("aside");
+  const ready = found.filter(r => !r.failed && (r.moved > 0 || r.tied > 0 || r.aside > 0 || r.differs > 0));
+  const total = (k: "moved" | "tied" | "aside" | "clashes" | "unowned" | "differs" | "review") => found.reduce((n, r) => n + (r.failed ? 0 : r[k]), 0);
+  const toApply = total("moved") + total("tied") + total("aside") + total("differs");
   // Batch 76: one line per number; the detail opens on demand. The live list was 16 numbers in a 170-pixel box.
   const [openRows, setOpenRows] = useState<Record<string, boolean>>({});
   const download = () => {
@@ -87,6 +103,8 @@ export function ReusedNumbersCheck() {
                   <Tile n={total("tied")} label="records only tied to their owner (stay where they are)" tone="bg-muted/40" />
                   <Tile n={total("unowned")} label="belong to nobody (between two people, or a shared period)" tone="bg-muted/40" />
                 </div>
+                {total("differs") > 0 && <div className="rounded-md border border-amber-400 bg-amber-50 p-2 text-sm text-amber-900">{total("differs")} record(s) clash with a record their owner already has for the same day, and the FIGURES ARE NOT THE SAME. Applying sets them aside too (no employee sees them, nothing is deleted), under a separate "differs" label so they can be compared afterwards — one of the two may be the corrected total.</div>}
+                {total("review") > 0 && <div className="rounded-md border border-amber-400 bg-amber-50 p-2 text-sm text-amber-900">{total("review")} commission record(s) need Finance and are NOT changed by applying: they have no readable earning month on a reused number, or they are tied to one person while the earning month names another. The Hub never decides a commission from its payment month.</div>}
                 {total("clashes") > 0 && <div className="rounded-md border border-red-300 bg-red-50 p-2 text-sm text-red-900">{total("clashes")} record(s) could neither be moved nor set aside. They stay where they are — tell the owner.</div>}
                 <div className="flex items-center justify-between">
                   <div className="text-xs text-muted-foreground">Press a number to see who held it when, and what happens table by table.</div>
@@ -109,6 +127,8 @@ export function ReusedNumbersCheck() {
                             {r.failed && <span className="rounded bg-red-100 px-1.5 py-0.5 font-medium text-red-900">could not be checked</span>}
                             {r.moved > 0 && <span className="rounded bg-amber-100 px-1.5 py-0.5 text-amber-900">{r.moved} to move</span>}
                             {r.aside > 0 && <span className="rounded bg-amber-100 px-1.5 py-0.5 text-amber-900">{r.aside} copies to set aside</span>}
+                            {r.differs > 0 && <span className="rounded bg-amber-200 px-1.5 py-0.5 font-medium text-amber-950">{r.differs} differ</span>}
+                            {r.review > 0 && <span className="rounded bg-amber-200 px-1.5 py-0.5 font-medium text-amber-950">{r.review} commission for Finance</span>}
                             {r.tied > 0 && <span className="rounded bg-muted px-1.5 py-0.5">{r.tied} to tie</span>}
                             {r.unowned > 0 && <span className="rounded bg-muted px-1.5 py-0.5">{r.unowned} nobody's</span>}
                             {r.clashes > 0 && <span className="rounded bg-red-100 px-1.5 py-0.5 text-red-900">{r.clashes} stuck</span>}
@@ -144,10 +164,10 @@ export function ReusedNumbersCheck() {
                             <div>
                               <div className="mb-1 text-xs font-medium uppercase tracking-wide text-muted-foreground">What applying does</div>
                               <table className="w-full text-xs">
-                                <thead><tr className="text-left text-muted-foreground"><th className="py-1 pr-2 font-normal">Records</th><th className="px-1 text-right font-normal">Move</th><th className="px-1 text-right font-normal">Set aside</th><th className="px-1 text-right font-normal">Tie</th><th className="px-1 text-right font-normal">Stuck</th></tr></thead>
+                                <thead><tr className="text-left text-muted-foreground"><th className="py-1 pr-2 font-normal">Records</th><th className="px-1 text-right font-normal">Move</th><th className="px-1 text-right font-normal">Set aside</th><th className="px-1 text-right font-normal">Differs</th><th className="px-1 text-right font-normal">Tie</th><th className="px-1 text-right font-normal">Finance</th><th className="px-1 text-right font-normal">Stuck</th></tr></thead>
                                 <tbody>
-                                  {r.tables.filter(x => x.moved || x.tied || x.clashes || x.twoPeople || x.aside).map(x => (
-                                    <tr key={x.name} className="border-t"><td className="py-1 pr-2">{x.name}{x.twoPeople ? ` (${x.twoPeople} cover a hand-over)` : ""}</td><td className="px-1 text-right">{x.moved || ""}</td><td className="px-1 text-right">{x.aside || ""}</td><td className="px-1 text-right">{x.tied || ""}</td><td className="px-1 text-right text-red-800">{x.clashes || ""}</td></tr>
+                                  {r.tables.filter(x => x.moved || x.tied || x.clashes || x.twoPeople || x.aside || x.differs || x.review).map(x => (
+                                    <tr key={x.name} className="border-t"><td className="py-1 pr-2">{x.name}{x.twoPeople ? ` (${x.twoPeople} cover a hand-over)` : ""}</td><td className="px-1 text-right">{x.moved || ""}</td><td className="px-1 text-right">{x.aside || ""}</td><td className="px-1 text-right">{x.differs || ""}</td><td className="px-1 text-right">{x.tied || ""}</td><td className="px-1 text-right">{x.review || ""}</td><td className="px-1 text-right text-red-800">{x.clashes || ""}</td></tr>
                                   ))}
                                 </tbody>
                               </table>
@@ -165,6 +185,28 @@ export function ReusedNumbersCheck() {
             )}
             {check.data && (
               <div className="space-y-2 text-sm">
+                <div className="font-medium">Set-aside records — are they really copies?</div>
+                {!compare ? (
+                  <div className="flex flex-wrap items-center gap-2 rounded-md border p-2">
+                    <span className="text-muted-foreground">Compares every record that was set aside with the one its owner keeps for the same day. Changes nothing.</span>
+                    <Button size="sm" variant="outline" className="h-7 text-xs" title={whoCan("crdtsArchive.setAsideReview")} disabled={!canDo("crdtsArchive.setAsideReview")} onClick={() => setCompare(true)}>Compare now</Button>
+                  </div>
+                ) : aside.isLoading ? (
+                  <div className="flex items-center gap-2 rounded-md border p-2"><Loader2 className="h-4 w-4 animate-spin" /> Comparing…</div>
+                ) : aside.error ? (
+                  <div className="rounded-md border border-red-300 bg-red-50 p-2 text-red-900">{getErrorMessage(aside.error, "The comparison could not run.")}</div>
+                ) : aside.data && (
+                  <div className={`rounded-md border p-2 ${aside.data.different ? "border-amber-400 bg-amber-50 text-amber-900" : "border-emerald-300 bg-emerald-50 text-emerald-900"}`}>
+                    <div><b>{aside.data.identical}</b> are exact copies of the record their owner keeps. <b>{aside.data.different}</b> have DIFFERENT figures. {aside.data.alone ? <><b>{aside.data.alone}</b> have no matching record under their owner any more.</> : null}</div>
+                    {aside.data.tables.length > 0 && <div className="mt-1 text-xs">{aside.data.tables.map(x => `${x.name}: ${x.identical} identical, ${x.different} different${x.alone ? `, ${x.alone} alone` : ""}`).join(" · ")}</div>}
+                    {aside.data.different > 0 && (
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
+                        <span className="text-xs">Where figures differ, the owner's record is the one every screen shows. The set-aside one may be an older or a corrected total — Operations should compare them.</span>
+                        <Button size="sm" variant="outline" className="h-7 gap-1 text-xs" onClick={downloadDifferences}><Download className="h-3 w-3" /> Download the differences{aside.data.truncated ? " (first 500)" : ""}</Button>
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="font-medium">Staff codes (T-…)</div>
                 {check.data.sharedCodes.length === 0 ? (
                   <div className="rounded-md border border-emerald-300 bg-emerald-50 p-2 text-emerald-900">No staff code is used by more than one person. A code is never issued twice, and a deleted person's code is retired.</div>

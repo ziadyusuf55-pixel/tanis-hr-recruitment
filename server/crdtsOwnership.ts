@@ -22,9 +22,17 @@
  * (2) for dialer / quality / commission records the DATE decides whose a record is, even when an old exit stamped it
  * with someone else; (3) a record that cannot move because its owner already has one for that day is a second copy —
  * it is SET ASIDE under a "copy" label no employee sees (owner decision 17 Dec), never left under the present holder.
+ *
+ * Batch 77 (audit of Batches 75–76, 18 Dec 2026): (1) a COMMISSION is never re-dated by its payment month and a
+ * commission already tied to a person never changes owner — conflicts and unverified months are listed for Finance;
+ * (2) one function, `earningMonthKey`, reads the earning month for the upload AND the repair, and understands the
+ * labels the Commission page really stores ("March 2026"); (3) before the reviewed plan is executed, every row in
+ * it and the number's hand-over history are re-read under lock and compared with what was reviewed; (4) a record
+ * that clashes with its owner's is compared with it — an exact copy is set aside as a copy, one with DIFFERENT
+ * figures is set aside under a "differs" label and listed for comparison.
  */
 import { createHash } from "node:crypto";
-import { and, eq, inArray, isNotNull } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, like, or } from "drizzle-orm";
 import { isRealDay } from "@shared/realDay";
 import {
   adherenceLog, agentPerformance, agentQualityFlags, agentSeparations, agentViolations, clientLogouts, coachingCases, coachingSessions,
@@ -73,6 +81,30 @@ export type Ownership = {
 };
 
 /** [first day, last day] a record covers: "YYYY-MM-DD" = that REAL day, "YYYY-MM" = the 26th→25th pay cycle. */
+const MONTHS = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+/**
+ * The month a commission was EARNED, as "YYYY-MM", or null when the text does not say one. The ONE reader for the
+ * upload and the repair (Batch 77). Understands what the Commission page stores — "March 2026", "Mar 2026",
+ * "Commission (March 2026 performance)" — as well as 2026-03, 2026/03 and 03/2026. Never guesses from a payment month.
+ */
+export function earningMonthKey(raw: string | null | undefined): string | null {
+  let s = String(raw ?? "").trim();
+  if (!s) return null;
+  s = s.replace(/^commission\s*\(/i, "").replace(/\s*performance\s*\)$/i, "").trim();
+  const key = (y: number, m: number) => (y >= 2000 && y <= 2100 && m >= 1 && m <= 12 ? `${y}-${String(m).padStart(2, "0")}` : null);
+  let m = /^(\d{4})[-/.](\d{1,2})$/.exec(s);
+  if (m) return key(Number(m[1]), Number(m[2]));
+  m = /^(\d{1,2})[-/.](\d{4})$/.exec(s);
+  if (m) return key(Number(m[2]), Number(m[1]));
+  m = /^([A-Za-z]{3,9})\.?,?[\s-]+(\d{4})$/.exec(s);
+  if (m) {
+    const name = m[1]!.toLowerCase();
+    const at = MONTHS.findIndex(x => x === name || (name.length === 3 && x.startsWith(name)) || (name === "sept" && x === "september"));
+    return at < 0 ? null : key(Number(m[2]), at + 1);
+  }
+  return null;
+}
+
 export function periodDays(periodKey: string | null | undefined): { first: string; last: string } | null {
   const k = String(periodKey ?? "").trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(k)) return isRealDay(k) ? { first: k, last: k } : null; // 30 February is not a day
@@ -289,12 +321,18 @@ type Spec = {
   name: string; table: any; crdts: any; period: (row: Record<string, unknown>) => string | null; person: boolean; financial: boolean;
   /** Dialer / quality / attendance records: a second copy of a day its owner already has is set aside. Commission is NOT — two commissions for one cycle may be two different amounts, so those are left and reported. */
   setAside?: boolean;
+  /** Commission tables: the period is the EARNING month read by earningMonthKey — never the payment month. */
+  earned?: boolean;
+  /** Commission (money owed): a row tied to a person never changes owner in the repair; a disagreement is listed for Finance. */
+  keepOwner?: boolean;
 };
 const day = (k: string) => (r: Record<string, unknown>) => (typeof r[k] === "string" ? (r[k] as string) : null);
 /** Every table that stores a record under a dialer number, and which field says WHEN the record is for. */
 export const NUMBER_TABLES: Spec[] = [
-  { name: "Commission", table: commissions, crdts: commissions.crdts, period: r => (periodDays(r.performanceMonth as string) ? (r.performanceMonth as string) : (r.paymentCycle as string) ?? null), person: true, financial: false },
-  { name: "Commission leaderboard", table: commissionLeaderboard, crdts: commissionLeaderboard.crdts, period: r => (periodDays(r.performanceMonth as string) ? (r.performanceMonth as string) : (r.cycleKey as string) ?? null), person: true, financial: false },
+  // Batch 77: the earning month only. The payment cycle (and the leaderboard's cycleKey, which the page fills with the
+  // PAY cycle) says when it was paid, not who earned it — on a reused number it would hand it to whoever holds it now.
+  { name: "Commission", table: commissions, crdts: commissions.crdts, period: r => earningMonthKey(r.performanceMonth as string), person: true, financial: false, earned: true, keepOwner: true },
+  { name: "Commission leaderboard", table: commissionLeaderboard, crdts: commissionLeaderboard.crdts, period: r => earningMonthKey(r.performanceMonth as string), person: true, financial: false, earned: true },
   { name: "Monthly performance", table: agentPerformance, crdts: agentPerformance.crdts, period: day("month"), person: true, financial: false, setAside: true },
   { name: "Daily dialer figures", table: cycleStats, crdts: cycleStats.crdts, period: day("date"), person: true, financial: false, setAside: true },
   { name: "Cycle deductions", table: cycleDeductions, crdts: cycleDeductions.crdts, period: day("date"), person: true, financial: false, setAside: true },
@@ -311,10 +349,29 @@ export const NUMBER_TABLES: Spec[] = [
   { name: "Pay adjustments", table: payrollAdjustments, crdts: payrollAdjustments.crdts, period: day("month"), person: true, financial: true },
 ];
 
-export type RefileLine = { name: string; moved: number; tied: number; clashes: number; twoPeople: number; aside: number };
+export type RefileLine = { name: string; moved: number; tied: number; clashes: number; twoPeople: number; aside: number; differs: number; review: number };
 /** Where a second copy of a record its owner already has is parked: "114041 (1) copy", "… copy 2". No one holds such a number, so no screen of any employee shows it. */
 export const copyLabel = (ownerLabel: string, n = 1) => `${ownerLabel} copy${n > 1 ? ` ${n}` : ""}`;
 export const isCopyLabel = (label: string) => /\(\d+\) copy( \d+)?$|^\d+ copy( \d+)?$/.test(label.trim());
+/** Batch 77: a clashing record whose FIGURES are not the same as its owner's is parked apart from the exact copies, to be compared. */
+export const differsLabel = (ownerLabel: string, n = 1) => `${ownerLabel} differs${n > 1 ? ` ${n}` : ""}`;
+export const isDiffersLabel = (label: string) => / differs( \d+)?$/.test(label.trim());
+/** The label a set-aside record was parked from: "114041 (1) copy 2" → "114041 (1)". */
+export const ownerOfSetAside = (label: string) => label.trim().replace(/ (copy|differs)( \d+)?$/, "");
+const NOT_FIGURES = new Set(["id", "crdts", "agentCrdts", "workforceAgentId", "uploadedAt", "uploadedBy", "createdAt", "updatedAt", "__from"]);
+const sameValue = (a: unknown, b: unknown) => {
+  if (a == null && b == null) return true;
+  if (a == null || b == null) return false;
+  const x = a instanceof Date ? a.getTime() : a, y = b instanceof Date ? b.getTime() : b;
+  if (x === y) return true;
+  const sx = String(x).trim(), sy = String(y).trim();
+  if (sx === sy) return true;
+  return sx !== "" && sy !== "" && Number.isFinite(Number(sx)) && Number.isFinite(Number(sy)) && Number(sx) === Number(sy); // "1.00" is 1
+};
+/** Which business fields differ between two records (label, owner tie and upload stamps are not figures). Pure. */
+export function differingFields(a: Record<string, unknown>, b: Record<string, unknown>): string[] {
+  return Array.from(new Set([...Object.keys(a), ...Object.keys(b)])).filter(k => !NOT_FIGURES.has(k) && !sameValue(a[k], b[k])).sort();
+}
 const COPY_TRIES = 6;
 export type RefileReport = {
   number: string;
@@ -323,6 +380,10 @@ export type RefileReport = {
   moved: number; tied: number; clashes: number; twoPeople: number;
   /** Second copies of a record the owner already has for that period: set aside under a "copy" label, shown to nobody. */
   aside: number;
+  /** Clashing records whose figures are NOT the same as the owner's: set aside under a "differs" label, to be compared. */
+  differs: number;
+  /** Commissions the repair will not decide: no readable earning month on a reused number, or tied to one person while the earning month names another. Nothing is changed for them — Finance decides. */
+  review: number;
   /** Records under this number that are nobody's: in a gap between two holders, in a period two people share, or undated. */
   unowned: number;
   /** Who the moved records went to, for the message: "Yassmin Marwan (T-46820)" → count. */
@@ -334,11 +395,11 @@ export type RefileReport = {
   /** A hash of the exact plan: every row, where it goes, who it is tied to, and what happens to it. */
   version?: string;
 };
-const emptyReport = (num: string): RefileReport => ({ number: num, tables: [], moved: 0, tied: 0, clashes: 0, twoPeople: 0, aside: 0, unowned: 0, to: {} });
+const emptyReport = (num: string): RefileReport => ({ number: num, tables: [], moved: 0, tied: 0, clashes: 0, twoPeople: 0, aside: 0, differs: 0, review: 0, unowned: 0, to: {} });
 /** The fingerprint a person reviewed. "apply" refuses unless the plan it is about to execute has the same one. */
 export const reportVersion = (r: RefileReport) => r.version ?? "";
 
-type Outcome = "done" | "clash" | "gone" | "aside";
+type Outcome = "done" | "clash" | "gone" | "aside" | "differs";
 /** Rows read once for a whole check: table name → label → rows. */
 export type PreloadedRows = Map<string, Map<string, Array<Record<string, unknown>>>>;
 /** Every label a number's records can sit under: the bare number, nobody's, and each holder's. */
@@ -361,17 +422,19 @@ export async function preloadRows(db: DbExec, snap: OwnershipSnapshot, numbers: 
   }
   return out;
 }
-type Change = { spec: Spec; id: number; from: string; set: Record<string, unknown>; line: RefileLine; movedTo: string | null; tie: boolean; period: string | null; outcome?: Outcome };
+type Change = { spec: Spec; id: number; from: string; set: Record<string, unknown>; line: RefileLine; movedTo: string | null; tie: boolean; period: string | null; outcome?: Outcome; stamped: number | null; row: Record<string, unknown> };
+/** Who held a number and when, as text: if this differs between review and apply, the plan is stale. */
+const holdersKey = (holders: NumberHolder[]) => JSON.stringify(holders.map(h => [h.agentId, h.label, h.startDay, h.endDay, h.givenDay ?? null, h.current]).sort());
 /**
  * Batch 75 (R2): the version is a hash of the plan itself — number, every row's table and id, the label it leaves
  * and the label / person it gets, the date that decided it, what happened to it (moved, clash, already gone), and
  * the hand-over rows that would be written. Two plans with the same COUNTS but a different row, owner or date do
  * not share a version. Pure.
  */
-export function planVersion(num: string, changes: Array<{ spec: { name: string }; id: number; from: string; set: Record<string, unknown>; period: string | null; outcome?: string }>, ghosts: Array<{ agentId: number; label: string; endDay: string | null }>, unowned: number): string {
-  const rows = changes.map(c => [c.spec.name, c.id, c.from, Object.keys(c.set).sort().map(k => `${k}=${String(c.set[k])}`).join("&"), c.period ?? "", c.outcome ?? "done"].join("|")).sort();
+export function planVersion(num: string, changes: Array<{ spec: { name: string }; id: number; from: string; set: Record<string, unknown>; period: string | null; outcome?: string; stamped?: number | null }>, ghosts: Array<{ agentId: number; label: string; endDay: string | null }>, unowned: number, review = 0, holders = ""): string {
+  const rows = changes.map(c => [c.spec.name, c.id, c.from, c.stamped ?? "", Object.keys(c.set).sort().map(k => `${k}=${String(c.set[k])}`).join("&"), c.period ?? "", c.outcome ?? "done"].join("|")).sort();
   const extra = ghosts.map(g => [g.agentId, g.label, g.endDay ?? ""].join("|")).sort();
-  return createHash("sha256").update(JSON.stringify([num, rows, extra, unowned])).digest("hex").slice(0, 32);
+  return createHash("sha256").update(JSON.stringify([num, rows, extra, unowned, review, holders])).digest("hex").slice(0, 32);
 }
 class RolledBack extends Error { constructor(readonly why: "preview" | "changed") { super(why); } }
 
@@ -411,7 +474,7 @@ export async function refileNumber(db: DbExec, numRaw: string, opts: {
   const plan: Change[] = [];
   const labelled = holders.filter(h => h.label !== num).map(h => h.label);
   for (const spec of NUMBER_TABLES) {
-    const line: RefileLine = { name: spec.name, moved: 0, tied: 0, clashes: 0, twoPeople: 0, aside: 0 };
+    const line: RefileLine = { name: spec.name, moved: 0, tied: 0, clashes: 0, twoPeople: 0, aside: 0, differs: 0, review: 0 };
     report.tables.push(line);
     // Money rows are never moved to another label, so only the bare number is read for them. Everything else is
     // read under the bare number, under nobody's label AND under each holder's own label (Batch 76).
@@ -440,6 +503,15 @@ export async function refileNumber(db: DbExec, numRaw: string, opts: {
         // A salary row or pay adjustment tied to a person is that person's, whatever the dates say; it never moves.
         label = num;
         if (stamped == null && own.workforceAgentId != null) set.workforceAgentId = own.workforceAgentId;
+      } else if (spec.earned && (period == null || (spec.keepOwner && stamped != null))) {
+        // Batch 77 — commission. (a) Tied to a person: that person keeps it; it is only filed under their own label.
+        // If a readable earning month names someone else, that is a disagreement for Finance, not something the
+        // repair settles. (b) No readable earning month: nothing is inferred from the payment month — it stays
+        // exactly where it is (a leaderboard entry already tied to a holder is still filed under that holder).
+        label = stampedHolder ? stampedHolder.label : from; toWhom = stampedHolder;
+        const disagree = period != null && stamped != null && own.workforceAgentId != null && own.workforceAgentId !== stamped;
+        const undated = period == null && stamped == null && holders.length > 1 && !underLabel;
+        if (disagree || undated) { line.review++; report.review++; }
       } else if (own.workforceAgentId != null) {
         // The date names exactly one holder: the record is theirs — even if an old exit stamped it with the leaver
         // (exits used to sweep an earlier holder's leftovers onto whoever was leaving).
@@ -465,17 +537,19 @@ export async function refileNumber(db: DbExec, numRaw: string, opts: {
       if (label === nobody) report.unowned++;
       if (Object.keys(set).length === 0) continue;
       const to = label !== from ? (label === nobody ? "nobody (dated when the number was between two people, or in a period two people share)" : label === num && !toWhom ? "the number itself (dated after the last holder left — it waits for the next one)" : nameOf(toWhom)) : null;
-      plan.push({ spec, id: row.id, from, set, line, movedTo: to, tie: label === from, period });
+      plan.push({ spec, id: row.id, from, set, line, movedTo: to, tie: label === from, period, stamped, row });
     }
   }
   const count = (c: Change) => {
     if (c.outcome === "clash") { c.line.clashes++; report.clashes++; return; }
     if (c.outcome === "aside") { c.line.aside++; report.aside++; return; }
+    if (c.outcome === "differs") { c.line.differs++; report.differs++; return; }
     if (c.outcome === "gone") return; // someone changed it in the meantime: not counted
     if (c.tie) { c.line.tied++; report.tied++; } else { c.line.moved++; report.moved++; report.to[c.movedTo!] = (report.to[c.movedTo!] ?? 0) + 1; }
   };
+  const heldBy = holdersKey(holders);
   if (plan.length === 0 && (ghosts.length === 0 || opts.dryRun)) {
-    report.version = planVersion(num, plan, ghosts, report.unowned);
+    report.version = planVersion(num, plan, ghosts, report.unowned, report.review, heldBy);
     if (!opts.dryRun && opts.expect !== undefined && report.version !== opts.expect) return { ...emptyReport(num), failed: "its records changed since you looked — check again", changed: true };
     return report;
   }
@@ -483,6 +557,32 @@ export async function refileNumber(db: DbExec, numRaw: string, opts: {
   // ── 2. Execute the whole plan for this number in ONE transaction.
   // A PREVIEW executes the very same statements and then rolls back, so what it shows — including a record that
   // cannot move because its owner already has that period — is exactly what applying does (Batch 75, R2).
+  const ownersRows = new Map<string, Array<Record<string, unknown>>>();
+  /**
+   * Batch 77 (finding 4): the plan was made from rows and a hand-over history read BEFORE this transaction. Before
+   * anything is written for a reviewed repair, every row in the plan is read again under lock and must still have
+   * the label, the tie and the date it was planned with; and who-held-the-number-when is read again and must be
+   * what was reviewed. Any difference — an owner, a date, a last working day — stops the number: nothing is written.
+   */
+  const stillAsReviewed = async (tx: DbExec): Promise<boolean> => {
+    const bySpec = new Map<Spec, Change[]>();
+    for (const c of plan) bySpec.set(c.spec, [...(bySpec.get(c.spec) ?? []), c]);
+    for (const [spec, changes] of Array.from(bySpec)) {
+      const now = new Map<number, Record<string, unknown>>();
+      for (let i = 0; i < changes.length; i += 300) {
+        const ids = changes.slice(i, i + 300).map(c => c.id);
+        for (const r of await (tx.select().from(spec.table).where(inArray(spec.table.id, ids)) as unknown as { for: (m: string) => Promise<Array<Record<string, unknown>>> }).for("update")) now.set(r.id as number, r);
+      }
+      for (const c of changes) {
+        const r = now.get(c.id);
+        if (!r || String(r[spec.crdts.name] ?? "") !== c.from) return false;
+        if (spec.person && ((r.workforceAgentId as number | null | undefined) ?? null) !== c.stamped) return false;
+        if (spec.period(r) !== c.period) return false;
+      }
+    }
+    const fresh = holdersIn(await loadSnapshot(tx), num);
+    return holdersKey(fresh.holders.concat(fresh.ghosts)) === heldBy;
+  };
   const execute = async (tx: DbExec) => {
     for (const c of plan) {
       try {
@@ -498,22 +598,30 @@ export async function refileNumber(db: DbExec, numRaw: string, opts: {
         // Nothing is deleted and no figure is changed. A tie-only change (the label stays) is never set aside.
         const target = c.set[c.spec.crdts.name];
         if (typeof target !== "string" || !c.spec.setAside) continue;
+        // Batch 77 (finding 6): is it really a copy? It is compared, field by field, with the owner's record(s) for
+        // the same period. Identical → "copy". Different figures → "differs": equally hidden from every employee,
+        // but kept apart and listed, because the hidden one may be the corrected total.
+        const key = `${c.spec.name}|${target}`;
+        if (!ownersRows.has(key)) ownersRows.set(key, await tx.select().from(c.spec.table).where(eq(c.spec.crdts, target)) as Array<Record<string, unknown>>);
+        const twins = ownersRows.get(key)!.filter(r => r.id !== c.id && c.spec.period(r) === c.period);
+        const exact = twins.some(r => differingFields(r, c.row).length === 0);
         for (let n = 1; n <= COPY_TRIES; n++) {
           try {
-            const aside: Record<string, unknown> = { [c.spec.crdts.name]: copyLabel(target, n) };
+            const aside: Record<string, unknown> = { [c.spec.crdts.name]: exact ? copyLabel(target, n) : differsLabel(target, n) };
             if (c.spec.person) aside.workforceAgentId = null;
             const res = await tx.update(c.spec.table).set(aside).where(and(eq(c.spec.table.id, c.id), eq(c.spec.crdts, c.from)));
-            c.outcome = (res as unknown as [{ affectedRows?: number }])[0]?.affectedRows === 0 ? "gone" : "aside";
+            c.outcome = (res as unknown as [{ affectedRows?: number }])[0]?.affectedRows === 0 ? "gone" : exact ? "aside" : "differs";
             break;
           } catch (again) { if (!isDuplicate(again)) throw again; }
         }
       }
     }
-    return planVersion(num, plan, ghosts, report.unowned);
+    return planVersion(num, plan, ghosts, report.unowned, report.review, heldBy);
   };
   const transaction = <T>(fn: (tx: DbExec) => Promise<T>) => (db as unknown as { transaction: (f: (tx: DbExec) => Promise<T>) => Promise<T> }).transaction(fn);
   try {
     await transaction(async (tx) => {
+      if (!opts.dryRun && opts.expect !== undefined && !(await stillAsReviewed(tx))) throw new RolledBack("changed");
       if (!opts.dryRun) for (const g of ghosts) {
         await tx.insert(crdtsArchive).values({ crdts: g.label, previousAgentId: g.agentId, previousAgentCode: g.traineeCode, previousAgentName: g.fullName, previousStatus: "found from salary records", archivedBy: "Hub", archivedAt: g.endDay ? middayOf(g.endDay) : Date.now() });
       }
@@ -642,6 +750,48 @@ export async function numberChanged(db: DbExec, who: { id: number; traineeCode: 
     if (report.unowned) out.messages.push(`${plural(report.unowned, "record")} under ${num} ${report.unowned === 1 ? "belongs" : "belong"} to nobody: dated when the number was between two people, or covering a period two people share. ${report.unowned === 1 ? "It counts" : "They count"} for nobody and ${report.unowned === 1 ? "is" : "are"} shown to no employee. If ${name} really used the number earlier, set the real first day in "Reused numbers check" on the Agents page.`);
     if (report.aside) out.messages.push(`${plural(report.aside, "older record")} under ${num} ${report.aside === 1 ? "was a second copy" : "were second copies"} of ${report.aside === 1 ? "a record" : "records"} an earlier holder already has. ${report.aside === 1 ? "It was" : "They were"} set aside — nothing was deleted, and no employee sees ${report.aside === 1 ? "it" : "them"}.`);
     if (report.clashes) out.messages.push(`${plural(report.clashes, "older record")} under ${num} could not be moved because the previous holder already has a record for the same period. Tell the owner — until it is sorted, ${report.clashes === 1 ? "it shows" : "they show"} under ${name}.`);
+  }
+  return out;
+}
+
+/**
+ * Batch 77 (finding 6): the records already set aside — are they really copies? Every record under a "copy" or
+ * "differs" label is compared with its owner's record(s) for the same period. Read-only.
+ */
+export type SetAsideReview = {
+  identical: number; different: number; alone: number;
+  tables: Array<{ name: string; identical: number; different: number; alone: number }>;
+  /** Up to `limit` records whose figures are not the same as the owner's kept record, with the fields that differ. */
+  differences: Array<{ table: string; label: string; owner: string; period: string | null; fields: Array<{ field: string; kept: string; setAside: string }> }>;
+  truncated: boolean;
+};
+export async function reviewSetAside(db: DbExec, limit = 500): Promise<SetAsideReview> {
+  const out: SetAsideReview = { identical: 0, different: 0, alone: 0, tables: [], differences: [], truncated: false };
+  const text = (v: unknown) => (v == null ? "" : v instanceof Date ? v.toISOString() : String(v));
+  for (const spec of NUMBER_TABLES) {
+    if (!spec.setAside) continue;
+    const parked = (await db.select().from(spec.table).where(or(like(spec.crdts, "% copy%"), like(spec.crdts, "% differs%"))) as Array<Record<string, unknown>>)
+      .filter(r => { const l = String(r[spec.crdts.name] ?? ""); return isCopyLabel(l) || isDiffersLabel(l); });
+    const line = { name: spec.name, identical: 0, different: 0, alone: 0 };
+    const owners = Array.from(new Set(parked.map(r => ownerOfSetAside(String(r[spec.crdts.name])))));
+    const kept = new Map<string, Array<Record<string, unknown>>>();
+    for (let i = 0; i < owners.length; i += 200) {
+      for (const r of await db.select().from(spec.table).where(inArray(spec.crdts, owners.slice(i, i + 200))) as Array<Record<string, unknown>>) {
+        const k = String(r[spec.crdts.name]); kept.set(k, [...(kept.get(k) ?? []), r]);
+      }
+    }
+    for (const r of parked) {
+      const label = String(r[spec.crdts.name]), owner = ownerOfSetAside(label), period = spec.period(r);
+      const twins = (kept.get(owner) ?? []).filter(k => spec.period(k) === period);
+      if (twins.length === 0) { line.alone++; continue; } // the owner has no record for that period any more
+      const closest = twins.map(k => ({ k, d: differingFields(k, r) })).sort((a, b) => a.d.length - b.d.length)[0]!;
+      if (closest.d.length === 0) { line.identical++; continue; }
+      line.different++;
+      if (out.differences.length < limit) out.differences.push({ table: spec.name, label, owner, period, fields: closest.d.map(f => ({ field: f, kept: text(closest.k[f]), setAside: text(r[f]) })) });
+      else out.truncated = true;
+    }
+    out.identical += line.identical; out.different += line.different; out.alone += line.alone;
+    if (line.identical || line.different || line.alone) out.tables.push(line);
   }
   return out;
 }

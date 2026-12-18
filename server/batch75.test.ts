@@ -119,14 +119,16 @@ describe("R3 / R4 — commission", () => {
     expect(routers).toMatch(/if \(!earned && reused\(r\.crdts\)\) \{\n          noEarningMonth\.add\(r\);/);
     expect(routers).toMatch(/type: "earning_month_missing", message: `NOT SAVED — Finance must check: /);
     expect(routers).toMatch(/paymentCycle: z\.string\(\)\.regex\(\/\^\\d\{4\}-\(0\[1-9\]\|1\[0-2\]\)\$\//);
-    expect(routers).toMatch(/balanced: saved\.length \+ heldBack\.length \+ rejected\.length \+ ignored\.length === input\.rows\.length/);
+    expect(routers).toMatch(/const counted = saved\.length \+ repeats\.length \+ heldBack\.length \+ rejected\.length \+ ignored\.length === input\.rows\.length;/); // Batch 77: and checked against the ledger
     expect(read("../client/src/pages/CommissionAdmin.tsx")).toMatch(/HELD for Finance: \$\{s\.held\}/);
   });
   it("the portal reads commission by the person; an untied row on a reused number is shown to nobody", () => {
     const portal = routers.slice(routers.indexOf("getMyUpcomingCommission: agentProcedure"), routers.indexOf("getLeaderboardCycles:"));
     expect(portal).toMatch(/eq\(commissions\.workforceAgentId, agent\.id\)/);
-    expect(portal).toMatch(/return all\.length <= 1 && all\.every\(x => x\.agentId === agent\?\.id\);/);
-    expect(portal).toMatch(/if \(!snap \|\| !raw\) return false;/);
+    // Batch 77: the same question, asked for this person's numbers only (three narrow reads, not the whole roster).
+    expect(portal).toMatch(/const single = \(label: string \| null \| undefined\) => singleCache\.get\(/);
+    expect(portal).toMatch(/return false; \} \/\/ cannot tell: an untied row is not shown/);
+    expect(portal).not.toMatch(/loadSnapshot/);
   });
 });
 
